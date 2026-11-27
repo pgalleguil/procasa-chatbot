@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#143a32">
+  <title>PROCASA · Buscador inmobiliario</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="PROCASA buscador local">
+      <span class="brand-mark" aria-hidden="true">P</span>
+      <span><strong>PROCASA</strong><small>BUSCADOR INMOBILIARIO</small></span>
+    </a>
+    <div class="top-status">
+      <span class="status-dot" id="status-dot"></span>
+      <span id="top-status-text">Iniciando motor local…</span>
+      <button class="icon-button" id="refresh-catalog" title="Actualizar catálogo" aria-label="Actualizar catálogo local">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5.6 9a7 7 0 0 1 11.7-2L20 12M4 12l2.7 5a7 7 0 0 0 11.7-2"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="welcome-row">
+      <div>
+        <p class="eyebrow">HERRAMIENTA COMERCIAL LOCAL</p>
+        <h1>Encuentra la propiedad adecuada</h1>
+        <p class="subheading">Busca en lenguaje natural y ajusta los criterios inmobiliarios desde un solo lugar.</p>
+      </div>
+      <div class="engine-badge"><span class="engine-icon">✦</span><span><strong>BGE-M3 + BM25</strong><small>Cross-Encoder · CUDA local</small></span></div>
+    </section>
+
+    <section class="query-panel panel" aria-label="Búsqueda en lenguaje natural">
+      <label for="query" class="query-label">¿Qué está buscando tu cliente?</label>
+      <div class="query-row">
+        <div class="query-field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></svg>
+          <input id="query" type="text" maxlength="1200" autocomplete="off" placeholder="Ej.: departamento en Las Condes, 2 dormitorios, hasta 8.000 UF">
+        </div>
+        <button class="button primary" id="search-button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
+          <span id="search-button-label">Revisar criterios</span>
+        </button>
+      </div>
+      <div class="query-footer">
+        <span>El texto se procesa en este equipo. No se conecta al chatbot ni al CRM.</span>
+        <label class="result-limit-label" for="result-limit">Alternativas solicitadas
+          <select id="result-limit"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select>
+        </label>
+        <span class="offline-label"><i></i> Motor local · anuncios públicos en solo lectura</span>
+      </div>
+      <div id="demand-review" class="demand-review hidden" role="status"></div>
+    </section>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <section class="panel filter-panel">
+          <div class="panel-heading"><div><p class="eyebrow">CRITERIOS</p><h2>Filtros de búsqueda</h2></div><button class="text-button" id="clear-filters">Limpiar</button></div>
+          <label class="field-label" for="operation">Operación</label>
+          <select id="operation" class="select-control">
+            <option value="">Seleccionar operación</option>
+            <option value="venta">Venta</option>
+            <option value="arriendo">Arriendo</option>
+          </select>
+          <label class="field-label" for="region-filter">Región <small>solo si está confirmada</small></label>
+          <input class="select-control text-control" id="region-filter" type="text" placeholder="Ej.: Región Metropolitana">
+
+          <fieldset class="choice-group"><legend>Comunas <span id="commune-count"></span></legend><div id="commune-options" class="check-list empty-list">Cargando catálogo…</div></fieldset>
+          <fieldset class="choice-group"><legend>Tipo de propiedad</legend><div id="type-options" class="check-list empty-list">Cargando catálogo…</div></fieldset>
+
+          <fieldset class="choice-group"><legend>Fuentes <span class="legend-hint">selecciona una o varias</span></legend><div id="source-options" class="check-list compact-list empty-list">Cargando catálogo…</div></fieldset>
+          <fieldset class="choice-group priority-group"><legend>Prioridad de origen</legend>
+            <p class="priority-note">Desmarca para excluir. Usa ↑ ↓ para cambiar el orden.</p>
+            <div id="source-priority-options" class="source-priority-list">Cargando clasificación…</div>
+          </fieldset>
+
+          <div class="field-label budget-label">Rango de precio <small>unidad</small></div>
+          <select id="price-currency" class="select-control"><option value="CLP">CLP</option><option value="UF">UF</option></select>
+          <div class="two-inputs">
+            <label class="input-wrap"><span>Mínimo</span><input id="price-min" type="number" min="1" step="1000000" placeholder="Sin mínimo"></label>
+            <label class="input-wrap"><span>Máximo</span><input id="price-max" type="number" min="1" step="1000000" placeholder="Sin máximo"></label>
+          </div>
+
+          <fieldset class="choice-group attribute-group"><legend>Características mínimas</legend>
+            <div class="attribute-grid">
+              <label class="input-wrap"><span>Dormitorios</span><input data-attr-min="bedrooms" type="number" min="0" step="1" placeholder="—"></label>
+              <label class="input-wrap"><span>Baños</span><input data-attr-min="bathrooms" type="number" min="0" step="1" placeholder="—"></label>
+              <label class="input-wrap"><span>Estacionamientos</span><input data-attr-min="parking" type="number" min="0" step="1" placeholder="—"></label>
+              <label class="input-wrap"><span>Bodegas</span><input data-attr-min="storage" type="number" min="0" step="1" placeholder="—"></label>
+              <label class="input-wrap"><span>Sup. útil (m²)</span><input data-attr-min="usable_surface_m2" type="number" min="0" step="1" placeholder="—"></label>
+              <label class="input-wrap"><span>Sup. total (m²)</span><input data-attr-min="total_surface_m2" type="number" min="0" step="1" placeholder="—"></label>
+            </div>
+          </fieldset>
+          <details class="max-filter-details"><summary>Límites máximos opcionales</summary>
+            <div class="attribute-grid maximum-grid">
+              <label class="input-wrap"><span>Dormitorios</span><input data-attr-max="bedrooms" type="number" min="0" step="1" placeholder="Sin límite"></label>
+              <label class="input-wrap"><span>Baños</span><input data-attr-max="bathrooms" type="number" min="0" step="1" placeholder="Sin límite"></label>
+              <label class="input-wrap"><span>Estacionamientos</span><input data-attr-max="parking" type="number" min="0" step="1" placeholder="Sin límite"></label>
+              <label class="input-wrap"><span>Bodegas</span><input data-attr-max="storage" type="number" min="0" step="1" placeholder="Sin límite"></label>
+              <label class="input-wrap"><span>Sup. útil (m²)</span><input data-attr-max="usable_surface_m2" type="number" min="0" step="1" placeholder="Sin límite"></label>
+              <label class="input-wrap"><span>Sup. total (m²)</span><input data-attr-max="total_surface_m2" type="number" min="0" step="1" placeholder="Sin límite"></label>
+            </div>
+          </details>
+          <label class="field-label" for="required-features">Requisitos obligatorios <small>separados por coma</small></label>
+          <input class="select-control text-control" id="required-features" type="text" placeholder="Terraza, piscina…">
+          <label class="field-label" for="preferred-features">Preferencias flexibles <small>mejoran el orden</small></label>
+          <input class="select-control text-control" id="preferred-features" type="text" placeholder="Idealmente con jardín…">
+          <label class="field-label" for="excluded-features">Características a excluir</label>
+          <input class="select-control text-control" id="excluded-features" type="text" placeholder="Por ejemplo: sin estacionamiento">
+          <p class="filter-note">Los datos ausentes quedan marcados para revisión. Un anuncio externo no se considera disponible o verificado.</p>
+        </section>
+
+        <section class="panel history-panel">
+          <div class="panel-heading"><div><p class="eyebrow">LOCAL</p><h2>Historial reciente</h2></div><button id="history-refresh" class="icon-button small-icon" title="Actualizar historial" aria-label="Actualizar historial">↻</button></div>
+          <div id="history-list" class="history-list"><p class="muted">Todavía no hay búsquedas.</p></div>
+          <p class="history-note">El historial se guarda en SQLite en este computador.</p>
+        </section>
+      </aside>
+
+      <section class="results-column">
+        <section class="panel processing-panel" id="processing-panel">
+          <div class="processing-line"><span class="spinner"></span><div><strong id="processing-title">Preparando el buscador local</strong><p id="processing-text">Cargando el catálogo, los modelos y la caché incremental…</p></div></div>
+          <div class="progress-track"><div id="progress-fill"></div></div>
+          <div class="progress-meta"><span id="progress-stage">Inicializando</span><span id="progress-value">0%</span></div>
+        </section>
+
+        <div id="query-summary" class="query-summary hidden"></div>
+        <section class="panel result-panel">
+          <div class="results-heading">
+            <div><p class="eyebrow">ALTERNATIVAS</p><h2 id="results-title">Tus resultados aparecerán aquí</h2><p id="results-subtitle" class="muted">Describe la búsqueda y aplica los filtros necesarios.</p></div>
+            <div class="result-actions"><button class="button secondary" id="export-button" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>Exportar <span id="selected-count">0</span></button></div>
+          </div>
+          <div id="empty-state" class="empty-state">
+            <div class="empty-illustration" aria-hidden="true"><svg viewBox="0 0 96 96"><path d="m12 43 36-29 36 29M20 38v43h56V38M39 81V55h18v26M29 48h10M58 48h10"/><circle cx="72" cy="23" r="9"/><path d="m78.5 29.5 7 7"/></svg></div>
+            <h3>Una mejor búsqueda empieza con los detalles</h3><p>Prueba con operación, tipo, comuna, presupuesto y características. Puedes seleccionar las alternativas que quieras compartir.</p>
+          </div>
+          <div id="results-toolbar" class="results-toolbar hidden">
+            <div class="result-tabs"><button class="result-tab active" data-result-tab="all">Todas <span id="tab-all-count">0</span></button><button class="result-tab" data-result-tab="compatible">Compatibles <span id="tab-compatible-count">0</span></button><button class="result-tab" data-result-tab="review">Por revisar <span id="tab-review-count">0</span></button><button class="text-button select-visible" id="select-visible">Seleccionar visibles</button></div>
+            <div class="view-switch"><button class="view-button active" data-view="list" aria-label="Vista de lista" title="Lista"><svg viewBox="0 0 24 24"><path d="M9 5h11M9 12h11M9 19h11M4 5h.01M4 12h.01M4 19h.01"/></svg></button><button class="view-button" data-view="map" aria-label="Vista de plano" title="Plano de ubicaciones verificadas"><svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg></button></div>
+          </div>
+          <div id="results-list" class="results-list"></div>
+          <div id="map-view" class="map-view hidden"></div>
+          <div id="result-footnote" class="result-footnote hidden">Relevancia ordenada con BGE-M3 + BM25 y Cross-Encoder. La puntuación ordena resultados y no reemplaza la revisión comercial.</div>
+        </section>
+        <footer class="page-footer"><span>Uso local · PROCASA</span><span id="catalog-info">Esperando catálogo</span>
+          <span id="verification-summary" title="Conteo de caché local de verificación">Vigencia: pendiente</span>
+          <button class="link-button" id="archive-search" disabled>Consultar catálogo histórico (separado)</button>
+          <button class="link-button" id="yapo-force-search" disabled>Forzar nueva búsqueda Yapo</button>
+          <button class="link-button" id="verification-refresh">Actualizar vigencia progresivamente</button>
+          <button class="link-button" id="reload-catalog-bottom">Actualizar catálogo local</button>
+          <button class="link-button" id="sync-procasa-catalog">Sincronizar cartera PROCASA</button>
+          <button class="link-button stop-link" id="stop-app">Detener buscador</button></footer>
+        <details class="verification-details" id="verification-details"><summary>Conteo de verificación por portal</summary><div id="verification-report" class="verification-report">Pendiente</div></details>
+      </section>
+    </div>
+  </main>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

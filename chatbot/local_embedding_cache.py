@@ -13,7 +13,7 @@ class EmbeddingCache:
         self.namespace = namespace
         self.batch_size = batch_size
 
-    def load_or_encode(self, keys, texts, embedder):
+    def load_or_encode(self, keys, texts, embedder, progress=None):
         import numpy as np
         if len(keys) != len(texts):
             raise ValueError("keys and texts differ")
@@ -22,13 +22,16 @@ class EmbeddingCache:
         vectors = {}
         with sqlite3.connect(self.path, timeout=30) as db:
             db.execute("CREATE TABLE IF NOT EXISTS vectors (namespace TEXT, digest TEXT, dim INTEGER, vector BLOB, PRIMARY KEY(namespace,digest))")
-            for digest in set(hashes):
+            unique_hashes = list(set(hashes))
+            for offset, digest in enumerate(unique_hashes, 1):
                 row = db.execute("SELECT dim,vector FROM vectors WHERE namespace=? AND digest=?",
                                  (self.namespace, digest)).fetchone()
                 if row:
                     vector = np.frombuffer(row[1], dtype="<f4").copy()
                     if row[0] == vector.size and self._valid(vector, np):
                         vectors[digest] = vector
+                if progress and (offset % 256 == 0 or offset == len(unique_hashes)):
+                    progress("cache", offset, len(unique_hashes), len(vectors))
             missing = {}
             for digest, text in zip(hashes, texts):
                 if digest not in vectors:
@@ -46,6 +49,9 @@ class EmbeddingCache:
                     db.execute("INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
                                (self.namespace, digest, vector.size, vector.tobytes()))
                 db.commit()  # retain completed batches after interruption
+                if progress:
+                    progress("embedding", min(offset + len(batch), len(items)), len(items),
+                             len(vectors))
             if not hashes:
                 return np.empty((0, 0), dtype=np.float32)
             if len({vectors[d].size for d in hashes}) != 1:

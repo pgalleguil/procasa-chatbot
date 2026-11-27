@@ -40,18 +40,24 @@ def test_external_with_unknown_publication_stays_in_review():
     assert "EXTERNAL_HUMAN_VERIFICATION" in result["review"][0]["review_reasons"]
 
 
-def test_unverified_or_stale_price_cannot_exclude_as_over_budget():
+def test_missing_commune_stays_in_review_without_inventing_location():
+    result = LocalPropertyIndex([row("no-commune", commune="")]).search(PROFILE, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
+    assert result["review"][0]["listing_key"] == "no-commune"
+    assert "COMMUNE_UNKNOWN" in result["review"][0]["review_reasons"]
+    assert result["excluded"] == {}
+
+
+def test_known_over_budget_price_is_excluded_even_when_unverified_or_stale():
     unverified = row("unverified", price_clp=200_000_000, price_valid=False,
                      last_price_verified_at=None)
     stale = row("stale", price_clp=200_000_000,
                 last_price_verified_at=NOW.replace(day=23))
     result = LocalPropertyIndex([unverified, stale]).search(PROFILE, now=NOW)
     assert result["compatible_count"] == 0
-    assert result["review_count"] == 2
-    assert result["excluded"] == {}
-    reasons = {entry["listing_key"]: entry["review_reasons"] for entry in result["review"]}
-    assert "PRICE_UNVERIFIED" in reasons["unverified"]
-    assert "PRICE_STALE" in reasons["stale"]
+    assert result["review_count"] == 0
+    assert result["excluded"] == {"OVER_BUDGET": 2}
 
 
 def test_structured_features_and_negations_are_hard_requirements():
@@ -88,9 +94,54 @@ def test_rental_budget():
     p = {**PROFILE, "operation": "ARRIENDO", "max_price_clp": 500_000}
     assert LocalPropertyIndex([row("r", operation="ARRIENDO", price_clp=490_000)]).search(p, now=NOW)["compatible_count"] == 1
 
-def test_uf_price_uses_snapshot_conversion_rate_for_clp_filtering():
+def test_source_and_minimum_budget_filters_apply_to_all_known_prices():
+    profile = {**PROFILE, "source_portals": ["Yapo"], "min_price_clp": 90_000_000}
+    rows = [row("included", source_portal="Yapo", price_clp=95_000_000),
+            row("other-source", source_portal="TocToc", price_clp=95_000_000),
+            row("below-min", source_portal="Yapo", price_clp=80_000_000),
+            row("unverified", source_portal="Yapo", price_clp=80_000_000, price_valid=False,
+                last_price_verified_at=None)]
+    result = LocalPropertyIndex(rows).search(profile, now=NOW)
+    assert result["compatible_count"] == 1
+    assert result["review"] == []
+    assert result["excluded"] == {"SOURCE": 1, "UNDER_MINIMUM_PRICE": 2}
+
+
+def test_source_groups_use_only_explicit_metadata_and_can_be_prioritized():
+    from chatbot.local_property_search import property_source_group, SOURCE_PRIORITY_ORDER
+    assert property_source_group(row("sucre", procasa_office="PROCASA SUCRE")) == "procasa_sucre"
+    assert property_source_group(row("branch", procasa_office="PROCASA LAS CONDES")) == "procasa_other"
+    assert property_source_group(row("unknown")) == "procasa_unknown_office"
+    assert property_source_group(row("owner", source_type="EXTERNAL", advertiser_type="private_owner")) == "private_owner"
+    assert property_source_group(row("broker", source_type="EXTERNAL", advertiser_type="agency")) == "other_broker"
+    rows = [row("sucre", source_type="PROCASA", procasa_office="PROCASA SUCRE", description="patio amplio"),
+            row("branch", source_type="PROCASA", procasa_office="PROCASA LAS CONDES", description="patio amplio")]
+    profile = {**PROFILE, "source_order": ["procasa_other", *[x for x in SOURCE_PRIORITY_ORDER if x != "procasa_other"]]}
+    result = LocalPropertyIndex(rows).search(profile, now=NOW, limit=2)
+    assert [item["listing_key"] for item in result["compatible"]] == ["branch", "sucre"]
+    selected = {**profile, "source_groups": ["procasa_sucre"]}
+    result = LocalPropertyIndex(rows).search(selected, now=NOW, limit=2)
+    assert [item["listing_key"] for item in result["compatible"]] == ["sucre"]
+
+
+def test_deduplicate_only_when_stable_listing_identity_exists():
+    from chatbot.local_property_search import deduplicate_property_rows
+    first = row("a", source_type="EXTERNAL", source_portal="yapo",
+                canonical_url="https://www.yapo.cl/venta/123456", photos=["https://img.example/a.jpg"])
+    duplicate = row("b", source_type="EXTERNAL", source_portal="yapo",
+                    canonical_url="https://www.yapo.cl/venta-republicada/123456")
+    generic_a = row("generic-a", source_type="EXTERNAL", source_portal="yapo",
+                    canonical_url="https://www.yapo.cl/buscar/casas")
+    generic_b = row("generic-b", source_type="EXTERNAL", source_portal="yapo",
+                    canonical_url="https://www.yapo.cl/buscar/casas")
+    deduped = deduplicate_property_rows([first, duplicate, generic_a, generic_b])
+    assert len(deduped) == 3
+    identified = next(item for item in deduped if item["listing_key"] == "a")
+    assert "https://www.yapo.cl/venta-republicada/123456" in identified["alternate_urls"]
+
+def test_uf_price_uses_explicit_dated_conversion_rate_for_clp_filtering():
     converted = row("uf", price_clp=None, price_currency="UF", price_uf=2_500,
-                    price_conversion_uf_clp=40_000, price_valid=True)
+                    price_conversion_uf_clp=40_000, price_conversion_date="2026-11-26", price_valid=True)
     p = {**PROFILE, "max_price_clp": 100_000_000}
     result = LocalPropertyIndex([converted]).search(p, now=NOW)
     assert result["compatible_count"] == 1

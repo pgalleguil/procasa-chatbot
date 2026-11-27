@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 import webbrowser
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chatbot.local_property_search import LocalPropertyIndex, public_text, validate_profile
+from chatbot.local_property_search import (LocalPropertyIndex, SOURCE_GROUP_LABELS, deduplicate_property_rows,
+    property_source_group, public_text, validate_profile)
 from chatbot.local_embedding_cache import EmbeddingCache, model_namespace
 from scripts.run_local_property_search import LocalEmbeddings, LocalReranker
 
@@ -25,6 +26,7 @@ LABELS = {"bedrooms":"Dormitorios", "bathrooms":"Baños", "parking":"Estacionami
 REASONS = {"PRICE_UNKNOWN":"Precio ausente", "PRICE_UNVERIFIED":"Precio no validado",
            "PRICE_STALE":"Precio sin verificación reciente",
            "LOCATION_REVIEW_REQUIRED":"Ubicación por verificar", "EXTERNAL_HUMAN_VERIFICATION":"Anuncio externo: autorización y vigencia pendientes",
+           "COMMUNE_UNKNOWN":"Comuna no verificada",
            "AVAILABILITY_UNKNOWN":"Disponibilidad desconocida", "LAST_PRICE_VERIFIED_AT_STALE":"Precio sin verificación reciente",
            "LAST_AVAILABILITY_VERIFIED_AT_STALE":"Disponibilidad sin verificación reciente"}
 FEATURE_LABELS = {
@@ -112,7 +114,7 @@ def safe_url(value):
 def classify_result(item, verified):
     reasons = item.get("review_reasons") or []
     price_pending = any(r in {"PRICE_UNKNOWN", "PRICE_UNVERIFIED", "PRICE_STALE"} for r in reasons)
-    incomplete = any(r == "LOCATION_REVIEW_REQUIRED" or r.startswith("UNKNOWN_") for r in reasons)
+    incomplete = any(r in {"LOCATION_REVIEW_REQUIRED", "COMMUNE_UNKNOWN"} or r.startswith("UNKNOWN_") for r in reasons)
     fit = "Precio por verificar" if price_pending else (
         "Datos obligatorios pendientes" if incomplete else "Cumple filtros registrados")
     return {"ajuste": fit,
@@ -129,13 +131,16 @@ def result_rows(result, catalog):
                            if public_text(original.get(k))), "")
             rows.append({**item, **classify_result(item, group == "compatible"),
                          "rank":rank, "grupo":group,
+                         "source_group":property_source_group(original),
+                         "source_group_label":SOURCE_GROUP_LABELS[property_source_group(original)],
                          "title":public_text(original.get("title") or original.get("property_type")),
                          "property_type":public_text(original.get("property_type")),
                          "operation":public_text(original.get("operation")),
                          "commune":public_text(original.get("commune")), "sector":sector,
                          "region":public_text(original.get("region")),
                          "display_sector":sector or "Sector no informado",
-                         "source_portal":public_text(original.get("source_portal")), "url":safe_url(item.get("url")),
+                         "source_portal":public_text(original.get("source_portal") or original.get("source_type")), "url":safe_url(item.get("url")),
+                         "alternate_urls":[safe_url(value) for value in original.get("alternate_urls", []) if safe_url(value)],
                          "description":public_text(original.get("description"))[:4000],
                          "attributes_display":" · ".join(
                              f"{LABELS.get(k,k)}: {v}" for k,v in (item.get("attributes") or {}).items()),
@@ -162,17 +167,66 @@ class DesktopEngine:
         self.embedder = None
         self.reranker = None
         self.cache = None
+        self.model_component_loads = 0
+        self.index_build_count = 0
 
-    def reload(self):
+    def reload(self, progress=None):
         args = self.args
+        if progress:
+            progress("catalog", 0, 1, 0)
         raw = args.catalog.read_bytes()
         import hashlib
-        signature = hashlib.sha256(raw).hexdigest()
-        if signature == self.signature and self.index is not None:
-            return len(self.rows), signature, True
-        rows = json.loads(raw.decode("utf-8-sig"))
+        sqlite_catalog = raw.startswith(b"SQLite format 3\0")
+        if sqlite_catalog:
+            from chatbot.local_procasa_catalog import search_rows
+            rows = search_rows(args.catalog)
+            # Hash the normalized SQLite contents below, not the whole database
+            # file: SQLite page/WAL bookkeeping can change without a catalog edit.
+            signature_material = b"sqlite-catalog-v1"
+        else:
+            rows = json.loads(raw.decode("utf-8-sig"))
+            signature_material = raw
         if not isinstance(rows, list) or not rows or any(not isinstance(x, dict) for x in rows):
-            raise ValueError("El catálogo debe ser una lista JSON no vacía de fichas normalizadas.")
+            raise ValueError("El catálogo local debe contener fichas normalizadas no vacías.")
+        external_rows = []
+        if getattr(args, "operational_search", False):
+            # Legacy external snapshots are retained for audit/history, but only
+            # current PROCASA inventory and demand-sourced Yapo ads are searchable.
+            own_rows = []
+            for item in rows:
+                state = str(item.get("operational_state") or "").upper()
+                if (str(item.get("source_type") or "").casefold() == "procasa"
+                        and state in {"ACTIVE", "PENDING"}):
+                    normalized = dict(item)
+                    if not normalized.get("source_portal"):
+                        normalized["source_portal"] = "procasa"
+                    own_rows.append(normalized)
+            demand_path = getattr(args, "demand_path", None)
+            if demand_path:
+                from chatbot.demand_sourcing_local import DemandStore
+                external_rows = DemandStore(Path(demand_path)).external_rows(approved_only=True)
+            rows = own_rows + external_rows
+            if not rows:
+                raise ValueError("No hay inventario PROCASA activo ni anuncios Yapo validados en el catálogo operativo.")
+        raw_count = len(rows)
+        rows = deduplicate_property_rows(rows)
+        signature_rows = []
+        for item in rows:
+            stable = dict(item)
+            if sqlite_catalog:
+                # Observation time changes on read and must not rebuild an
+                # otherwise identical index or trigger embedding work.
+                stable.pop("source_observed_at", None)
+            signature_rows.append(stable)
+        if not sqlite_catalog:
+            signature_material = raw
+        signature_material += b"\0" + json.dumps(signature_rows, ensure_ascii=False, sort_keys=True,
+                                                   separators=(",", ":"), allow_nan=False).encode("utf-8")
+        signature = hashlib.sha256(signature_material).hexdigest()
+        if signature == self.signature and self.index is not None:
+            if progress:
+                progress("ready", 1, 1, len(self.rows))
+            return len(self.rows), signature, True
         if self.embedder is None:
             import sentence_transformers
             namespace = model_namespace(args.model, args.revision, version=sentence_transformers.__version__)
@@ -181,15 +235,23 @@ class DesktopEngine:
             self.cache = EmbeddingCache(args.cache, namespace)
             self.embedder = LocalEmbeddings(args.model,args.device,args.allow_model_download,args.revision,
                                             batch_size=args.batch_size)
+            self.model_component_loads += 1
             self.reranker = LocalReranker(args.reranker,args.device,args.allow_model_download,
                                           args.reranker_revision,batch_size=args.reranker_batch_size)
+            self.model_component_loads += 1
         if self.reranker is None:
             self.reranker = LocalReranker(args.reranker,args.device,args.allow_model_download,
                                           args.reranker_revision,batch_size=args.reranker_batch_size)
-        index = LocalPropertyIndex(rows,self.embedder,cache=self.cache,reranker=self.reranker,rerank_pool=args.rerank_pool)
+            self.model_component_loads += 1
+        index = LocalPropertyIndex(rows,self.embedder,cache=self.cache,reranker=self.reranker,
+                                   rerank_pool=args.rerank_pool,embedding_progress=progress)
         self.index = index
+        self.index_build_count += 1
         self.rows = {x["listing_key"]:x for x in rows}
         self.signature = signature
+        self.duplicate_rows_removed = raw_count - len(rows)
+        if progress:
+            progress("ready", 1, 1, len(rows))
         return len(rows), signature, False
 
     def search_many(self, profiles, top, progress=None):

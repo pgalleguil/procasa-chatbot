@@ -12,6 +12,18 @@ import unicodedata
 from datetime import datetime, timezone
 
 ATTRIBUTES = ("bedrooms", "bathrooms", "parking", "usable_surface_m2", "total_surface_m2", "storage")
+SOURCE_PRIORITY_ORDER = (
+    "procasa_sucre", "procasa_other", "procasa_unknown_office",
+    "private_owner", "other_broker", "unclassified",
+)
+SOURCE_GROUP_LABELS = {
+    "procasa_sucre": "PROCASA Sucre",
+    "procasa_other": "Otras oficinas PROCASA",
+    "procasa_unknown_office": "Oficina PROCASA no identificada",
+    "private_owner": "Propietarios particulares",
+    "other_broker": "Otras corredoras",
+    "unclassified": "Anunciantes sin clasificación",
+}
 BROKERS = {"CORREDOR_SEGURO", "CORREDOR_PROBABLE", "BROKER_CONFIRMED"}
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _CHILEAN_PHONE = re.compile(
@@ -61,16 +73,142 @@ def number(value):
 
 def normalized_price_clp(row):
     """Return an explicit CLP value or a snapshot-rate UF conversion."""
+    currency = str(row.get("price_currency") or "").strip().upper()
+    if currency == "UF":
+        uf = number(row.get("price_uf"))
+        rate = number(row.get("price_conversion_uf_clp"))
+        if uf and rate and row.get("price_conversion_date"):
+            return int(round(uf * rate))
+        return None
     clp = number(row.get("price_clp"))
     if clp is not None and clp > 0:
         return int(round(clp))
-    if str(row.get("price_currency") or "").strip().upper() != "UF":
+    return None
+
+
+def price_in_profile_range(row, profile):
+    """Compare in the request's stated currency, using only dated explicit FX."""
+    max_uf = number(profile.get("max_price_uf"))
+    min_uf = number(profile.get("min_price_uf"))
+    if max_uf or min_uf:
+        currency = str(row.get("price_currency") or "").upper()
+        if currency == "UF":
+            value = number(row.get("price_uf"))
+        elif currency == "CLP":
+            clp = number(row.get("price_clp"))
+            rate = number(row.get("price_conversion_uf_clp"))
+            value = clp / rate if clp and rate and row.get("price_conversion_date") else None
+        else:
+            value = None
+        if value is None:
+            return None, "PRICE_CURRENCY_COMPARISON_UNKNOWN"
+        if max_uf and value > max_uf:
+            return False, "OVER_BUDGET"
+        if min_uf and value < min_uf:
+            return False, "UNDER_MINIMUM_PRICE"
+        return True, None
+    max_clp = number(profile.get("max_price_clp"))
+    min_clp = number(profile.get("min_price_clp"))
+    if not max_clp and not min_clp:
+        return True, None
+    price = normalized_price_clp(row)
+    if price is None:
+        return None, "PRICE_UNKNOWN"
+    if max_clp and price > max_clp:
+        return False, "OVER_BUDGET"
+    if min_clp and price < min_clp:
+        return False, "UNDER_MINIMUM_PRICE"
+    return True, None
+
+
+def property_source_group(row):
+    """Classify only from explicit office or advertiser metadata."""
+    source_type = fold(row.get("source_type"))
+    portal = fold(row.get("source_portal"))
+    office = fold(row.get("procasa_office") or row.get("office") or row.get("branch"))
+    if source_type == "procasa" or portal == "procasa":
+        if office and "sucre" in office:
+            return "procasa_sucre"
+        if office:
+            return "procasa_other"
+        # Keep internal stock distinct from third-party ads with no seller class.
+        return "procasa_unknown_office"
+    advertiser = fold(row.get("advertiser_type") or row.get("publisher_type") or row.get("seller_type"))
+    if advertiser in {"owner", "private_owner", "particular", "particular_owner", "propietario", "dueno", "duena"}:
+        return "private_owner"
+    if advertiser in {"broker", "agency", "real_estate_agency", "corredora", "corredor", "inmobiliaria"}:
+        return "other_broker"
+    # Toctoc uses explicit "particular" route families for owner publications.
+    url = str(row.get("canonical_url") or "").casefold()
+    if portal == "toctoc" and "particular" in url:
+        return "private_owner"
+    return "unclassified"
+
+
+def _catalog_identity(row):
+    """Stable listing identity; a generic search/category URL is not an ID."""
+    from urllib.parse import parse_qs, unquote, urlsplit
+    code = str(row.get("property_code") or "").strip()
+    if code and fold(row.get("source_type")) == "procasa":
+        # One Prop360 code can publish both a sale and a rental listing. Keep
+        # the operation in the identity so deduplication cannot drop either.
+        operation = fold(row.get("operation"))
+        return ("procasa", code, operation) if operation else ("procasa", code)
+    try:
+        parsed = urlsplit(str(row.get("canonical_url") or ""))
+    except ValueError:
         return None
-    uf = number(row.get("price_uf"))
-    rate = number(row.get("price_conversion_uf_clp"))
-    if uf is None or uf <= 0 or rate is None or rate <= 0:
-        return None
-    return int(round(uf * rate))
+    host = (parsed.hostname or "").casefold()
+    path = unquote(parsed.path).rstrip("/")
+    source = fold(row.get("source_portal"))
+    identity = None
+    if source == "yapo" or host.endswith("yapo.cl"):
+        match = re.search(r"/([0-9]{5,})$", path)
+        identity, source = (match.group(1) if match else None), "yapo"
+    elif source == "chilepropiedades" or host.endswith("chilepropiedades.cl"):
+        match = re.search(r"/([0-9]{5,})$", path)
+        identity, source = (match.group(1) if match else None), "chilepropiedades"
+    elif source == "toctoc" or host.endswith("toctoc.com"):
+        match = re.search(r"/(?:b_)?([a-f0-9]{32,64})$", path, re.I)
+        identity, source = (match.group(1).casefold() if match else None), "toctoc"
+    elif source == "economicos" or host.endswith("economicos.cl"):
+        match = re.search(r"cod([A-Z0-9-]{6,})", path, re.I)
+        identity, source = (match.group(1).upper() if match else None), "economicos"
+    elif host.endswith("procasa.prop360.cl"):
+        values = parse_qs(parsed.query).get("i", [])
+        identity, source = (values[0] if len(values) == 1 else None), "procasa_internal"
+    return (source, identity) if identity else None
+
+
+def deduplicate_property_rows(rows):
+    """Collapse exact listing IDs and preserve alternate links for the same code."""
+    winners = {}
+    unkeyed = []
+
+    def quality(row):
+        return (fold(row.get("source_type")) == "procasa", row.get("price_valid") is True,
+                row.get("operational_state") == "ACTIVE", str(row.get("source_updated_at") or ""),
+                bool(row.get("photos")))
+
+    for row in rows:
+        identity = _catalog_identity(row)
+        if identity is None:
+            unkeyed.append(dict(row))
+            continue
+        previous = winners.get(identity)
+        if previous is None:
+            winners[identity] = dict(row)
+            continue
+        keep, other = (dict(row), previous) if quality(row) > quality(previous) else (previous, row)
+        urls = []
+        for candidate in (keep.get("canonical_url"), *keep.get("alternate_urls", []),
+                          other.get("canonical_url"), *other.get("alternate_urls", [])):
+            if isinstance(candidate, str) and candidate and candidate not in urls:
+                urls.append(candidate)
+        if urls:
+            keep["alternate_urls"] = urls
+        winners[identity] = keep
+    return unkeyed + list(winners.values())
 
 def property_text(row):
     attrs = row.get("attributes") or {}
@@ -183,22 +321,45 @@ def filter_property(profile, row, now):
         return "excluded", ["NOT_AVAILABLE"]
     if fold(row.get("operation")) != fold(profile["operation"]):
         return "excluded", ["OPERATION"]
-    if fold(row.get("commune")) not in {fold(x) for x in profile["comunas"]}:
+    missing = []
+    requested_region = fold(profile.get("region"))
+    row_region = fold(row.get("region"))
+    if requested_region and row_region and requested_region != row_region:
+        return "excluded", ["REGION"]
+    if requested_region and not row_region:
+        missing.append("REGION_UNKNOWN")
+    row_commune = fold(row.get("commune"))
+    selected_communes = {fold(x) for x in profile["comunas"]}
+    if row_commune and row_commune not in selected_communes:
         return "excluded", ["COMMUNE"]
+    if not row_commune:
+        # Keep source records with no verified commune in human review instead
+        # of inventing a location or silently dropping potentially useful stock.
+        missing.append("COMMUNE_UNKNOWN")
     if fold(row.get("property_type")) not in {fold(x) for x in profile["property_types"]}:
         return "excluded", ["TYPE"]
+    selected_sources = {fold(x) for x in profile.get("source_portals", [])}
+    if selected_sources or profile.get("source_portals_filter_enabled"):
+        source = fold(row.get("source_portal") or row.get("source_type"))
+        if source not in selected_sources:
+            return "excluded", ["SOURCE"]
+    selected_groups = set(profile.get("source_groups", SOURCE_PRIORITY_ORDER))
+    if property_source_group(row) not in selected_groups:
+        return "excluded", ["SOURCE_GROUP"]
     if str(row.get("property_code") or "") in {str(x) for x in profile.get("excluded_property_codes", [])}:
         return "excluded", ["BUYER_EXCLUDED"]
-    missing = []
-    price = normalized_price_clp(row)
-    if not price:
+    in_range, price_reason = price_in_profile_range(row, profile)
+    if in_range is False:
+        return "excluded", [price_reason]
+    if in_range is None:
+        missing.append(price_reason)
+    if row.get("price_currency") in {"CLP", "UF"} or number(row.get("price_clp")) or number(row.get("price_uf")):
+        if row.get("price_valid") is not True:
+            missing.append("PRICE_UNVERIFIED")
+        elif not _recent(row.get("last_price_verified_at"), 48, now):
+            missing.append("PRICE_STALE")
+    else:
         missing.append("PRICE_UNKNOWN")
-    elif row.get("price_valid") is not True:
-        missing.append("PRICE_UNVERIFIED")
-    elif not _recent(row.get("last_price_verified_at"), 48, now):
-        missing.append("PRICE_STALE")
-    elif price > profile["max_price_clp"]:
-        return "excluded", ["OVER_BUDGET"]
     for key, minimum in (profile.get("minimum_attributes") or {}).items():
         actual = number((row.get("attributes") or {}).get(key))
         if actual is None:
@@ -223,7 +384,7 @@ def filter_property(profile, row, now):
             return "excluded", [_feature_reason("FORBIDDEN_FEATURE_", term)]
         if evidence is None:
             missing.append(_feature_reason("UNKNOWN_FORBIDDEN_FEATURE_", term))
-    if row.get("published") is not True:
+    if row.get("source_type") != "PROCASA" and row.get("published") is not True:
         missing.append("PUBLICATION_STATUS_UNKNOWN")
     if profile.get("location_targets") or profile.get("verified_location"):
         target = profile.get("verified_location") or {}
@@ -271,13 +432,37 @@ def validate_profile(profile):
             raise ValueError("missing or invalid " + key)
     if not number(profile.get("max_price_clp")):
         raise ValueError("positive max_price_clp required")
+    for key in ("min_price_uf", "max_price_uf"):
+        value = profile.get(key)
+        if value is not None and (not number(value) or value <= 0):
+            raise ValueError(key + " must be positive when supplied")
+    if profile.get("max_price_uf") and profile.get("max_price_clp") not in (None, 100_000_000_000):
+        raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
+    if (profile.get("max_price_uf") or profile.get("min_price_uf")) and profile.get("min_price_clp") is not None:
+        raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
+    minimum_price = profile.get("min_price_clp")
+    if minimum_price is not None and (not number(minimum_price) or minimum_price <= 0):
+        raise ValueError("min_price_clp must be positive when supplied")
+    if minimum_price is not None and minimum_price > profile["max_price_clp"]:
+        raise ValueError("min_price_clp exceeds max_price_clp")
+    sources = profile.get("source_portals", [])
+    if not isinstance(sources, list) or not all(isinstance(x, str) and x.strip() for x in sources):
+        raise ValueError("invalid source_portals")
+    source_groups = profile.get("source_groups", list(SOURCE_PRIORITY_ORDER))
+    source_order = profile.get("source_order", list(SOURCE_PRIORITY_ORDER))
+    if (not isinstance(source_groups, list) or any(x not in SOURCE_PRIORITY_ORDER for x in source_groups)
+            or len(source_groups) != len(set(source_groups))):
+        raise ValueError("invalid source_groups")
+    if (not isinstance(source_order, list) or len(source_order) != len(SOURCE_PRIORITY_ORDER)
+            or set(source_order) != set(SOURCE_PRIORITY_ORDER)):
+        raise ValueError("source_order must contain each source group exactly once")
     for key, value in (profile.get("minimum_attributes") or {}).items():
         if key not in ATTRIBUTES or number(value) is None:
             raise ValueError("invalid minimum attribute: " + key)
     for key, value in (profile.get("maximum_attributes") or {}).items():
         if key not in ATTRIBUTES or number(value) is None:
             raise ValueError("invalid maximum attribute: " + key)
-    for key in ("required_features", "excluded_features"):
+    for key in ("required_features", "excluded_features", "preferred_features"):
         values = profile.get(key, [])
         if not isinstance(values, list) or not all(isinstance(x, str) and x.strip() for x in values):
             raise ValueError("invalid " + key)
@@ -287,7 +472,8 @@ def validate_profile(profile):
             raise ValueError("minimum exceeds maximum for " + key)
 
 class LocalPropertyIndex:
-    def __init__(self, rows, embedder=None, *, cache=None, reranker=None, rerank_pool=50):
+    def __init__(self, rows, embedder=None, *, cache=None, reranker=None, rerank_pool=50,
+                 embedding_progress=None):
         self.rows = list(rows)
         keys = [r.get("listing_key") for r in self.rows]
         if any(not isinstance(k, str) or not k for k in keys) or len(set(keys)) != len(keys):
@@ -305,7 +491,7 @@ class LocalPropertyIndex:
         self.text_by_key = dict(zip(keys, self.texts))
         self.vectors = None
         if embedder and self.rows:
-            self.vectors = (cache.load_or_encode(keys, self.texts, embedder)
+            self.vectors = (cache.load_or_encode(keys, self.texts, embedder, progress=embedding_progress)
                             if cache else embedder.encode(self.texts))
 
     def _bm25(self, i, terms):
@@ -350,6 +536,7 @@ class LocalPropertyIndex:
             row = self.rows[i]
             score = (1 / (60 + lex_rank[i]) if i in lex_rank else 0) + (1 / (60 + dense_rank[i]) if i in dense_rank else 0)
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
+                "source_group": property_source_group(row),
                 "url": public_url(row.get("canonical_url")), "price_clp": normalized_price_clp(row),
                 "price_uf": row.get("price_uf"), "price_currency": row.get("price_currency"),
                 "price_conversion_date": row.get("price_conversion_date"),
@@ -365,7 +552,12 @@ class LocalPropertyIndex:
                 "source_updated_at": row.get("source_updated_at"),
                 "score": score, "bm25": lexical, "cosine": dense, "review_reasons": reasons})
         for group in groups.values():
-            group.sort(key=lambda x: (-x["score"], x["price_clp"] if number(x["price_clp"]) else math.inf, x["listing_key"]))
+            source_order = {key: index for index, key in enumerate(
+                profile.get("source_order", SOURCE_PRIORITY_ORDER))}
+            group.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                      -x["score"],
+                                      x["price_clp"] if number(x["price_clp"]) else math.inf,
+                                      x["listing_key"]))
             if self.reranker and group and terms:
                 # Rerank separately within each safety tier. Never promote
                 # an unverified row to compatible or reintroduce exclusions.
@@ -376,7 +568,8 @@ class LocalPropertyIndex:
                     raise ValueError("invalid reranker scores")
                 for item, score in zip(head, scores):
                     item["reranker_score"] = float(score)
-                head.sort(key=lambda x: (-x["reranker_score"], -x["score"], x["listing_key"]))
+                head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                         -x["reranker_score"], -x["score"], x["listing_key"]))
                 group[:len(head)] = head
         return {"mode": "hybrid" if query_vector is not None else "lexical",
                 "reranked": self.reranker is not None and bool(terms),

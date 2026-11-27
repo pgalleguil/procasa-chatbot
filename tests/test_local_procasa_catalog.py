@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from chatbot.local_procasa_catalog import (
+    SOURCE_PROJECTION,
+    _require_read_only_role,
+    catalog_stats,
+    normalize_procasa_document,
+    search_rows,
+    sync_documents,
+)
+
+
+def procasa_doc(code="P-1", *, sale=True, rent=False, available=True, office_id=7,
+                office="PROCASA SUCRE", price="90.000.000", currency="CLP"):
+    return {
+        "_id": f"object-{code}", "codigo": code, "oficina_id": office_id,
+        "oficina_nombre": office, "disponible_prop360": available,
+        "ultima_version_at": "2026-11-20T12:00:00+00:00",
+        "estado": {"oficina": office, "estado_prop360": "Activa" if available else "Pasiva",
+                   "disponible_prop360": available},
+        "tipo_operacion": {
+            "venta": sale, "arriendo": rent,
+            "precio_venta": {"moneda_publicada": currency, "precio_publicado": price,
+                             "precio_clp": 90_000_000 if currency == "CLP" else None,
+                             "precio_uf": 2200 if currency == "UF" else None},
+            "precio_arriendo": {"moneda_publicada": "CLP", "precio_publicado": "1.200.000",
+                                "precio_clp": 1_200_000},
+        },
+        "resumen": {"oficina": office, "moneda_publicacion": currency,
+                    "monto_publicacion": 90_000_000,
+                    "snapshot_listado": {"operacion": "Venta", "precio": f"{currency} {price}",
+                                         "comuna": "Las Condes", "region": "Metropolitana",
+                                         "tipo": "Casa"}},
+        "metadata": {"fecha_scraping": "2026-11-20T12:00:00+00:00", "tipo_propiedad": "Casa"},
+        "ubicacion": {"region": "Metropolitana", "comuna": "Las Condes"},
+        "caracteristicas": {"dormitorios": 3, "banos": 2, "estacionamientos": 1,
+                             "superficie_total": 120, "extra": {"patio": True}},
+        "observaciones": {"titulo": "Casa con patio", "descripcion": "Casa familiar"},
+        "publicaciones": {"procasa": {"url_procasa": "https://www.procasa.cl/propiedad/123",
+            "publicaciones": {"V": {"url": "https://www.procasa.cl/venta/123", "publicada": True},
+                              "A": {"url": "https://www.procasa.cl/arriendo/123", "publicada": True}}}},
+        # Must not enter local normalized records or the source projection.
+        "datos_propietario": {"email": "private@example.cl"},
+        "ejecutivo_nombre": "Executive Name",
+    }
+
+
+def test_projection_omits_commercial_and_personal_fields():
+    assert "datos_propietario" not in SOURCE_PROJECTION
+    assert "ejecutivo_nombre" not in SOURCE_PROJECTION
+    assert not any(key.startswith("crm") or "vector" in key for key in SOURCE_PROJECTION)
+
+
+def test_online_sync_role_guard_rejects_any_write_capability():
+    class FakeAdmin:
+        def __init__(self, roles):
+            self.roles = roles
+            self.admin = self
+
+        def command(self, command):
+            assert command == {"connectionStatus": 1, "showPrivileges": False}
+            return {"authInfo": {"authenticatedUserRoles": self.roles}}
+
+    _require_read_only_role(FakeAdmin([{"role": "read", "db": "URLS"}]))
+    _require_read_only_role(FakeAdmin([{"role": "readAnyDatabase", "db": "admin"}]))
+    with pytest.raises(PermissionError):
+        _require_read_only_role(FakeAdmin([{"role": "atlasAdmin", "db": "admin"}]))
+    with pytest.raises(PermissionError):
+        _require_read_only_role(FakeAdmin([{"role": "read", "db": "URLS"},
+                                           {"role": "readWrite", "db": "URLS"}]))
+
+
+def test_sale_and_rent_are_distinct_rows_and_share_property(tmp_path):
+    path = tmp_path / "operativo.sqlite"
+    doc = procasa_doc(sale=True, rent=True)
+    report = sync_documents(path, [doc], expected_count=1)
+    rows = search_rows(path)
+    assert report["new_properties"] == 1
+    assert {row["operation"] for row in rows} == {"VENTA", "ARRIENDO"}
+    assert len({row["listing_key"] for row in rows}) == 2
+    assert all(row["price_valid"] for row in rows)
+    by_operation = {row["operation"]: row for row in rows}
+    assert by_operation["VENTA"]["canonical_url"] == "https://www.procasa.cl/venta/123"
+    assert by_operation["ARRIENDO"]["canonical_url"] == "https://www.procasa.cl/arriendo/123"
+    assert all(row["last_price_verified_at"] is None for row in rows)
+    assert all(row["last_availability_verified_at"] is None for row in rows)
+    assert catalog_stats(path)["properties"] == 1
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        prop_json = db.execute("SELECT property_json FROM procasa_properties").fetchone()[0]
+    assert "private@example.cl" not in prop_json
+    assert "Executive Name" not in prop_json
+
+
+def test_legacy_office_requires_two_matching_registry_fields():
+    doc = procasa_doc(office_id=None, office="PROCASA SUCRE")
+    prop, _ = normalize_procasa_document(doc)
+    assert prop["procasa_office_group"] == "procasa_sucre"
+    assert prop["procasa_office_evidence"] == "legacy_office_fields_agree_with_registry"
+    doc["estado"]["oficina"] = "PROCASA LA GLORIA"
+    prop, _ = normalize_procasa_document(doc)
+    assert prop["procasa_office_group"] == "procasa_unknown_office"
+    assert prop["procasa_office_conflict"] is False
+
+
+def test_office_id_label_conflict_is_unknown_and_visible():
+    doc = procasa_doc(office_id=7, office="PROCASA LA GLORIA")
+    prop, _ = normalize_procasa_document(doc)
+    assert prop["procasa_office_group"] == "procasa_unknown_office"
+    assert prop["procasa_office_conflict"] is True
+
+
+def test_ambiguous_or_conflicting_price_is_not_valid():
+    conflict = procasa_doc(price="90.000.000", currency="CLP")
+    conflict["tipo_operacion"]["precio_venta"]["precio_publicado"] = "UF 2.200"
+    prop, operations = normalize_procasa_document(conflict)
+    sale = next(item for item in operations if item["operation"] == "VENTA")
+    assert sale["valid"] is False
+    assert sale["price_status"] == "PRICE_CURRENCY_CONFLICT"
+
+    ambiguous = procasa_doc(price="90.000.000", currency="")
+    ambiguous["tipo_operacion"]["precio_venta"].update(
+        moneda_publicada=None, precio_clp=90_000_000, precio_uf=2_200)
+    _, operations = normalize_procasa_document(ambiguous)
+    sale = next(item for item in operations if item["operation"] == "VENTA")
+    assert sale["valid"] is False
+    assert sale["price_status"] == "PRICE_CURRENCY_UNKNOWN"
+
+
+def test_uf_conversion_is_recorded_with_its_explicit_provenance():
+    doc = procasa_doc(price="2.200", currency="UF")
+    doc["resumen"]["moneda_publicacion"] = "UF"
+    doc["tipo_operacion"]["precio_venta"]["precio_uf"] = 2200
+    _, operations = normalize_procasa_document(
+        doc, uf_conversion={"rate": 40_000, "date": "2026-11-26", "source": "SII"})
+    sale = next(item for item in operations if item["operation"] == "VENTA")
+    assert sale["price_uf"] == 2200
+    assert sale["price_clp"] == 88_000_000
+    assert sale["price_conversion_date"] == "2026-11-26"
+    assert sale["price_conversion_source"] == "SII"
+
+
+def test_incomplete_snapshot_never_retires_unseen_rows_or_claims_full_sync(tmp_path):
+    path = tmp_path / "operativo.sqlite"
+    sync_documents(path, [procasa_doc("A"), procasa_doc("B")], expected_count=2)
+    report = sync_documents(path, [procasa_doc("A")])
+    assert report["state"] == "PARTIAL_RECONCILIATION"
+    assert report["removed_from_source"] == 0
+    assert catalog_stats(path)["properties"] == 2
+    assert catalog_stats(path)["last_successful_sync_at"] is not None
+
+
+def test_complete_snapshot_retires_missing_rows_without_deleting_history(tmp_path):
+    path = tmp_path / "operativo.sqlite"
+    sync_documents(path, [procasa_doc("A"), procasa_doc("B")], expected_count=2)
+    report = sync_documents(path, [procasa_doc("A")], expected_count=1)
+    assert report["removed_from_source"] == 1
+    assert catalog_stats(path)["properties"] == 1
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM procasa_catalog_history WHERE property_code='B'").fetchone()[0] == 3
+
+
+def test_duplicate_source_codes_fail_before_writing(tmp_path):
+    path = tmp_path / "operativo.sqlite"
+    with pytest.raises(ValueError, match="duplicate"):
+        sync_documents(path, [procasa_doc("A"), procasa_doc("A")], expected_count=2)
+    assert not path.exists()
+
+
+def test_conflicting_availability_is_not_marked_current():
+    doc = procasa_doc()
+    doc["estado"]["estado_prop360"] = "Activa"
+    doc["disponible_prop360"] = False
+    doc["estado"]["disponible_prop360"] = False
+    prop, ops = normalize_procasa_document(doc)
+    assert prop["availability_state"] == "CONFLICT_ACTIVE_BUT_UNAVAILABLE"
+    assert prop["published"] is None
+    assert all(op["available_from_source"] is False for op in ops)
+
+
+def test_unpublished_operation_is_pending_even_if_property_has_another_active_operation():
+    doc = procasa_doc(sale=True, rent=True)
+    doc["publicaciones"]["procasa"]["publicaciones"]["A"]["publicada"] = False
+    _, ops = normalize_procasa_document(doc)
+    rent = next(item for item in ops if item["operation"] == "ARRIENDO")
+    assert rent["availability_state"] == "OPERATION_NOT_PUBLISHED"
+    assert rent["available_from_source"] is False
+
+
+def test_desktop_engine_reads_sqlite_and_keeps_loaded_index_when_rows_are_unchanged(tmp_path):
+    from scripts.local_property_search_app import DesktopEngine
+
+    class Vector:
+        def __matmul__(self, other):
+            return 0.5
+
+    class Embedder:
+        def encode(self, texts):
+            return [Vector() for _ in texts]
+
+    class Reranker:
+        def score(self, query, texts):
+            return [0.0 for _ in texts]
+
+    path = tmp_path / "operativo.db"
+    sync_documents(path, [procasa_doc("P-1"), procasa_doc("P-2")], expected_count=2)
+    args = SimpleNamespace(catalog=path, operational_search=True, demand_path=None,
+                           rerank_pool=20, cache=None)
+    engine = DesktopEngine(args)
+    engine.embedder = Embedder()
+    engine.reranker = Reranker()
+    first_rows, _, first_unchanged = engine.reload()
+    second_rows, _, second_unchanged = engine.reload()
+    assert first_rows == 2
+    assert first_unchanged is False
+    assert second_rows == 2
+    assert second_unchanged is True
+    assert engine.index_build_count == 1

@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 SAFE_FIELDS = {
     "listing_key", "property_code", "source_type", "source_portal", "operation",
@@ -16,7 +17,8 @@ SAFE_FIELDS = {
     "price_uf", "price_currency", "price_valid", "price_conversion_date",
     "price_conversion_uf_clp", "published", "operational_state", "classification_state",
     "human_veto", "last_price_verified_at", "last_availability_verified_at", "source_updated_at",
-    "attributes", "features", "geo",
+    "attributes", "features", "geo", "photos",
+    "procasa_office", "advertiser_type", "alternate_urls",
 }
 PRIVATE_KEY = re.compile(r"(?:owner|contact|email|e-mail|mail|phone|telephone|telefono|teléfono|whatsapp|conversation|lead|crm|agent_name)", re.I)
 EMAIL = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -59,14 +61,35 @@ def validate_catalog(path: Path):
         if not isinstance(key, str) or not key.strip():
             raise ValueError(f"ficha {index + 1}: listing_key vacío")
         keys.append(key)
-        for field in ("operation", "property_type", "commune", "source_type"):
+        for field in ("operation", "property_type", "source_type"):
             if not isinstance(row.get(field), str) or not row[field].strip():
                 raise ValueError(f"ficha {index + 1}: falta {field}")
+        # Some portals publish no verified commune. Keep that value empty;
+        # do not fabricate a location just to satisfy the catalog schema.
+        if not isinstance(row.get("commune", ""), str):
+            raise ValueError(f"ficha {index + 1}: commune debe ser texto")
         for field in ("price_clp", "price_uf", "price_conversion_uf_clp"):
             value = row.get(field)
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
                                       or not math.isfinite(value) or value < 0):
                 raise ValueError(f"ficha {index + 1}: {field} inválido")
+        photos = row.get("photos", [])
+        invalid_photo = not isinstance(photos, list) or len(photos) > 6
+        if not invalid_photo:
+            for photo in photos:
+                if not isinstance(photo, str) or not photo.startswith("https://") or EMAIL.search(photo) or PHONE.search(photo):
+                    invalid_photo = True
+                    break
+                try:
+                    parsed_photo = urlsplit(photo)
+                except ValueError:
+                    invalid_photo = True
+                    break
+                if not parsed_photo.hostname or parsed_photo.username or parsed_photo.password:
+                    invalid_photo = True
+                    break
+        if invalid_photo:
+            raise ValueError(f"ficha {index + 1}: fotos deben ser hasta 6 enlaces HTTPS públicos")
         sources[row["source_type"]] += 1
         operations[row["operation"]] += 1
     if len(set(keys)) != len(keys):
@@ -76,8 +99,12 @@ def validate_catalog(path: Path):
         "sha256": hashlib.sha256(raw).hexdigest(),
         "sources": dict(sorted(sources.items())),
         "operations": dict(sorted(operations.items())),
+        "region_rows": sum(bool(row.get("region")) for row in rows),
         "sector_rows": sum(bool(row.get("sector") or row.get("neighborhood")
                                  or row.get("neighbourhood") or row.get("locality")) for row in rows),
+        "photo_rows": sum(bool(row.get("photos")) for row in rows),
+        "verified_geo_rows": sum(row.get("geo", {}).get("verified") is True for row in rows
+                                 if isinstance(row.get("geo"), dict)),
     }
 
 

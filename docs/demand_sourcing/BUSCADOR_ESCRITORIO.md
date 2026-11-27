@@ -1,54 +1,52 @@
-# Buscador inmobiliario local de escritorio
+# Buscador inmobiliario local PROCASA
 
-La app Tkinter consulta el snapshot JSON local con BGE-M3 y `bge-reranker-v2-m3`. El índice, las consultas y los resultados permanecen en este equipo. No lee conversaciones, no contacta leads y no escribe en MongoDB ni en producción.
+Interfaz web local en HTML5, CSS y JavaScript, servida por FastAPI. El motor reutiliza BGE-M3, BM25, Cross-Encoder, CUDA y la caché incremental SQLite ya existentes. No se conecta al chatbot, conversaciones, CRM, Atlas ni Render. El backend escucha únicamente en `127.0.0.1`.
 
 ## Abrir en Windows
 
-Usa el acceso directo **PROCASA – Buscador inmobiliario** del Escritorio. Su destino es `scripts/abrir_buscador_inmobiliario.cmd`. También se puede ejecutar ese `.cmd` directamente desde el worktree.
+Usa **PROCASA – Buscador inmobiliario** en el Escritorio. El acceso directo inicia el servidor local con CUDA y abre Chrome o Edge en `http://127.0.0.1:8765`. Se abre una ventana de consola para mostrar el estado. Para detener el programa, usa **Detener buscador** en la interfaz o `Ctrl+C` en la consola. Si lo abres otra vez mientras ya está activo, se reutiliza la instancia existente.
 
-El lanzador ya apunta a los recursos locales preparados:
+El lanzador `scripts/abrir_buscador_inmobiliario_web.cmd` usa:
 
-- Snapshot preparado y sanitizado: `C:\Users\pgall\Desktop\Python\procasa-search-local-results-20261126\catalog_desktop.json` (26.508 fichas). El original queda intacto.
-- Caché incremental: `C:\Users\pgall\Desktop\Python\procasa-search-local-results-20261126\benchmark-20261126-variants\bge_m3_reranker\cache\bge_m3_reranker-cuda.sqlite`.
-- Modelos locales en `benchmark-20261126-run03\hf-cache`, sin descargas.
-- BGE-M3 `5617a9f61b028005a4858fdac845db406aefb181`; reranker `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41`.
-- CUDA, embeddings FP16 con lote 16 y reranker FP16 con lote 4.
+- Catálogo sanitizado: `C:\Users\pgall\Desktop\Python\procasa-search-local-results-20261126\catalog_desktop.json`.
+- Caché de embeddings: `C:\Users\pgall\Desktop\Python\procasa-search-local-results-20261126\benchmark-20261126-variants\bge_m3_reranker\cache\bge_m3_reranker-cuda.sqlite`.
+- Historial local: `C:\Users\pgall\Desktop\Python\procasa-search-local-results-20261126\search_history.sqlite`.
+- Modelos BGE-M3 `5617a9f61b028005a4858fdac845db406aefb181` y Cross-Encoder `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`, en modo offline.
+- CUDA FP16, lote de embeddings 16 y lote Cross-Encoder 4.
 
-El catálogo y la caché están fuera del repositorio. No copiar ninguno al control de versiones.
+El catálogo, historial, caché de vigencia y embeddings no se incluyen en Git. La app no descarga modelos.
 
-## Buscar
+## Buscar y compartir alternativas
 
-1. Espera a que la barra indique que cargó el catálogo y los modelos.
-2. Selecciona `VENTA` o `ARRIENDO`; ingresa comuna, tipo de propiedad y presupuesto máximo CLP.
-3. Completa dormitorios, baños, estacionamientos, bodegas y superficies si son requisitos obligatorios. El texto libre sirve para ordenar preferencias semánticas; no convierte una mención en un requisito confirmado.
-4. Pulsa **Buscar**. **Búsqueda masiva JSON** acepta hasta 1.000 perfiles manuales estructurados. **Abrir anuncio** abre el enlace web del resultado seleccionado. **Exportar resultados** guarda un JSON local nuevo.
-5. Las filas separan resultados con verificación registrada de los que siguen por revisar. La búsqueda no confirma vigencia actual.
+Escribe una consulta en lenguaje natural o selecciona criterios: venta/arriendo, comunas, tipos, portales, rangos de CLP, dormitorios, baños, estacionamientos, bodegas, superficies y características incluidas o excluidas. Se reconocen expresiones explícitas como “hasta 8.000 UF”, “3 dormitorios” y “sin piscina”. El filtro de UF se expresa en CLP con la tasa de referencia UF/CLP mediana encontrada en el snapshot; la interfaz lo muestra. Cada precio UF de una propiedad se normaliza con la tasa guardada en su propia ficha.
 
-Los precios se filtran en CLP. Si falta `price_clp`, solo se calcula una referencia desde `price_uf` cuando la moneda explícita es UF y el snapshot trae `price_conversion_uf_clp`; la fila se marca con `≈` y la ficha conserva la fecha y tasa. No se estima una conversión para monedas desconocidas.
+La búsqueda consulta primero las fichas mejor posicionadas y revisa anuncios progresivamente hasta reunir la cantidad solicitada de anuncios con identidad y precio confirmados o agotar su conjunto de candidatos. Los anuncios eliminados y los precios vigentes que superen el presupuesto se excluyen. Los bloqueos, problemas de conexión, enlaces modificados y precios no legibles se distinguen; las fichas pendientes aparecen en **Por revisar**, nunca cuentan como alternativas comercialmente confirmadas y el CSV conserva su estado. La última fecha de revisión se muestra en cada ficha. La caché local evita repetir consultas antes de vencer el plazo de cada estado.
 
-El snapshot disponible no contiene región ni sector en sus campos; la ficha muestra **Sector no informado** en lugar de inferirlo desde la comuna o la descripción. Dormitorios, baños, superficies y características se muestran con etiquetas en español solo cuando existen en los datos.
+El usuario puede incluir o excluir grupos de anunciantes y reordenar su prioridad: PROCASA Sucre, otras oficinas PROCASA, propietarios particulares, otras corredoras y anunciantes sin clasificación. Solo se usan metadatos explícitos para asignar oficina o tipo de anunciante. En el snapshot instalado no hay oficina PROCASA ni tipo de anunciante; esas fichas quedan sin clasificación hasta recibir esos campos en una exportación inmobiliaria autorizada. No se infiere que alguien sea dueño o corredor por el texto del aviso.
 
-## Refrescar el snapshot de Atlas en solo lectura
+Selecciona fichas y pulsa **Exportar** para descargar un CSV local. El historial también es local y permite repetir una búsqueda con el catálogo actual. El orden de fuentes se aplica antes de limitar los candidatos entregados al verificador, y BGE-M3/Cross-Encoder se mantienen cargados entre búsquedas.
 
-La app **Actualizar catálogo local** vuelve a leer el archivo indicado al iniciarla; no consulta Atlas. Para preparar una versión nueva:
+Las fotografías se muestran solo si el catálogo contiene enlaces HTTPS públicos sanitizados. El backend no descarga imágenes. El mapa usa exclusivamente coordenadas que tienen `verified: true`, sin solicitar mapas ni teselas a servicios externos.
 
-1. Conecta Atlas con una cuenta de base de datos que tenga únicamente permiso `read`. Lee solamente `universo_cartera_prop360` y `propiedades_captacion`, que son las colecciones del snapshot actual. No consultes conversaciones, CRM, leads, propietarios ni contactos.
-2. Usa una proyección inclusiva de campos inmobiliarios públicos y normaliza el resultado al esquema del snapshot: `listing_key`, `source_type`, `operation`, `property_type`, `commune`, `title`, `description`, `canonical_url`, precios y su moneda/tasa/fecha, estado de publicación, atributos y características. No exportes documentos completos. El campo de sector solo se rellena si existe explícitamente en la fuente.
-3. Guarda la salida normalizada como un JSON candidato fuera del repositorio. Pásala por la lista permitida y los filtros de texto del preflight, generando otro archivo candidato:
+El preflight del snapshot instalado reporta 26.508 fichas, 0 con fotos, 0 con región, 0 con sector y 0 con coordenadas verificadas. Cuando una página pública se verifica, sus imágenes HTTPS se guardan en la caché local de vigencia y se muestran desde ese momento. Las coordenadas solo se aceptan desde un registro con `geo.verified: true`; no se geocodifican direcciones ni se deduce ubicación desde una comuna.
 
-   ```powershell
-   .\.venvs\procasa-search-validation-20261126\Scripts\python.exe scripts\prepare_local_property_search_catalog.py --input "RUTA\exportacion-normalizada.json" --output "RUTA\catalogo-candidato.json"
-   ```
+## Actualizar el catálogo
 
-   El preparador conserva únicamente campos inmobiliarios públicos, elimina claves privadas dentro de características, y redacta teléfonos y correos. No modifica el JSON de entrada.
+El botón **Actualizar catálogo** vuelve a leer el archivo local seleccionado por el lanzador. Si un operador incorpora un snapshot nuevo, conserva el anterior, prepara y valida el candidato fuera del repositorio, y reemplaza el archivo indicado antes de pulsar el botón. El índice detecta el cambio y la caché SQLite conserva vectores para textos idénticos; codifica los nuevos o modificados.
 
-4. Valídala antes de usarla:
+Para preparar un candidato desde un **JSON de propiedades exclusivamente**:
 
-   ```powershell
-   .\.venvs\procasa-search-validation-20261126\Scripts\python.exe scripts\validate_local_property_search_catalog.py --catalog "RUTA\catalogo-candidato.json"
-   ```
+```powershell
+.\.venvs\procasa-search-validation-20261126\Scripts\python.exe scripts\prepare_local_property_search_catalog.py --input "RUTA\exportacion-normalizada.json" --output "RUTA\catalogo-candidato.json"
+.\.venvs\procasa-search-validation-20261126\Scripts\python.exe scripts\validate_local_property_search_catalog.py --catalog "RUTA\catalogo-candidato.json"
+```
 
-   El preflight es local y de solo lectura. Exige claves únicas, campos públicos permitidos y ausencia de campos/contactos privados; informa filas, SHA-256, fuente y operación.
-5. Conserva una copia local del snapshot anterior. Sustituye `catalog_desktop.json` por el candidato validado fuera del repositorio y pulsa **Actualizar catálogo local**. Se recalculan los vectores solo para textos nuevos o modificados; los textos iguales se reutilizan desde SQLite.
+La interfaz y estos scripts procesan archivos locales. El verificador hace exclusivamente solicitudes HTTP GET a anuncios públicos y consulta `robots.txt` antes de abrir una ficha. Si el portal bloquea la política, deniega el acceso o prohíbe el rastreo, no se intenta acceder a la publicación. MongoDB no está configurado en este entorno y no se consultó. Si un proceso independiente obtiene una exportación, la cuenta de MongoDB debe tener permisos de solo lectura y la proyección debe limitarse a campos inmobiliarios; no se deben exportar conversaciones, contactos, documentos CRM ni documentos completos.
 
-No uses credenciales con permiso de escritura para este refresco. La app y el preflight no contienen llamadas a MongoDB. No guardes snapshots, credenciales, caché ni resultados de búsqueda en Git.
+## Recuperación de imágenes y ubicación
+
+La revisión del código inmobiliario local identifica estos campos de imagen: `universo_cartera_prop360` expone `main_image_url`, `image_url`, `photo_url`, `foto_principal`, `imagen_principal`, `image_urls`, `images`, `photos`, `fotos` o `imagenes`; `propiedades_captacion` usa `listing_id`/`property_code` y los campos de imagen `main_image_url`, `image_urls` o `images`. El lector existente valida que el código de la ficha coincida antes de aceptar una foto. La preparación local ya normaliza estos alias a `photos`, conserva hasta seis enlaces HTTPS públicos y descarta credenciales, contactos y otros campos.
+
+El resolver de propiedades identifica `ubicacion.region`, `ubicacion.comuna` y `ubicacion.sector` (con variantes planas `region`, `comuna` y `sector`). Para PROCASA, el clasificador requiere `estado.oficina` como dato de origen. El preparador local lleva esos campos, oficina y los alias de fotografías al esquema del buscador sin exportar calle ni dirección. Para agregar anuncios nuevos o reflejar modificaciones, la fuente debe producir un snapshot inmobiliario actualizado con una fila por ficha y `listing_key` estable; el preparador y la recarga del catálogo reutilizan en SQLite los embeddings cuyos textos no cambiaron.
+
+No encontré en el código local una ruta fuente documentada y verificada para latitud/longitud. No se geocodifican direcciones ni se derivan coordenadas desde una comuna. La vista de plano solo acepta `geo.latitude`, `geo.longitude` y `geo.verified: true`; mientras no exista una fuente/procedimiento de verificación trazable, seguirá vacía.

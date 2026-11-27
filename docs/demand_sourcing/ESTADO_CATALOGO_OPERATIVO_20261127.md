@@ -6,7 +6,7 @@ Se añadió una ingestión aditiva de `URLS.universo_cartera_prop360` a `catalog
 
 El importador admite snapshots locales completos o parciales. Solo un conteo esperado coincidente puede marcar un lote como completo y señalar una propiedad ausente en la fuente; los snapshots parciales no retiran otras filas ni actualizan `last_successful_sync_at`. Las bajas de fuente y de operación quedan como tombstones en el historial SQLite, sin borrar datos. Una corrida rechaza códigos duplicados y aplica el lote en una transacción local.
 
-La base inicial mide 18.653.184 bytes y `PRAGMA integrity_check` responde `ok`. Contiene 2.131 fichas y 2.055 filas de operación. El snapshot seguro intermedio se eliminó tras validar la importación para no conservar una copia JSON duplicada.
+La base operativa final mide 22.974.464 bytes y `PRAGMA integrity_check` responde `ok`. Contiene 2.131 fichas y 2.055 filas de operación. El snapshot seguro intermedio se eliminó tras validar la importación para no conservar una copia JSON duplicada.
 
 ## Resultado de la normalización Prop360
 

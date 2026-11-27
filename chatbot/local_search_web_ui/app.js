@@ -37,7 +37,8 @@
     }
   };
   const loadFacets = async () => {
-    state.facets = await api("/api/facets");
+    const [facets, status] = await Promise.all([api("/api/facets"), api("/api/status")]);
+    state.facets = facets; state.engineStatus = status;
     makeChoices("#commune-options", state.facets.communes, "commune");
     makeChoices("#type-options", state.facets.property_types, "property-type");
     makeChoices("#source-options", state.facets.sources, "source", true);
@@ -45,7 +46,13 @@
     state.selectedSourceGroups = new Set(state.sourceOrder);
     renderSourcePriority();
     $("#commune-count").textContent = `${state.facets.communes.length} disponibles`;
-    $("#catalog-info").textContent = `${state.facets.rows.toLocaleString("es-CL")} fichas · snapshot local`;
+    const catalog = status.catalog || {};
+    const syncDate = catalog.last_successful_sync_at ? new Date(catalog.last_successful_sync_at).toLocaleString("es-CL") : "sin fecha de sincronización";
+    const ageText = catalog.age_hours === null || catalog.age_hours === undefined ? "" : ` · ${catalog.age_hours} h de antigüedad`;
+    $("#catalog-info").textContent = `${state.facets.rows.toLocaleString("es-CL")} fichas · ${catalog.source || "origen local no informado"} · ${syncDate}${ageText}`;
+    $("#catalog-info").title = catalog.path || "";
+    const uf = status.uf_conversion;
+    $("#uf-info").textContent = uf ? `UF SII: $${Math.round(uf.rate).toLocaleString("es-CL")} · ${uf.date}` : "UF SII: no disponible hoy";
     await loadVerificationSummary();
   };
   const renderSourcePriority = () => {
@@ -230,12 +237,19 @@
   const priceText = card => {
     const clp = number(card.price_clp); const uf = number(card.price_uf);
     const currency = (card.price_currency || "").toUpperCase();
+    if (currency === "UF" && uf !== null) return { main: formatUF(uf), alternate: clp !== null ? `${formatCLP(clp)} · conversión ${card.price_conversion_source || "con tasa fechada"} ${card.price_conversion_date || ""}`.trim() : "Conversión a CLP no disponible" };
+    if (currency === "CLP" && clp !== null) return { main: formatCLP(clp), alternate: uf !== null ? `${formatUF(uf)} · conversión ${card.price_conversion_source || "con tasa fechada"} ${card.price_conversion_date || ""}`.trim() : "" };
     if (clp !== null) return { main: formatCLP(clp), alternate: uf !== null ? formatUF(uf) : (currency === "UF" && card.price_was_converted ? "Conversión de snapshot" : "") };
     if (uf !== null) return { main: formatUF(uf), alternate: "Monto CLP no disponible" };
     return { main: "Precio no informado", alternate: "Revisar publicación" };
   };
   const verificationLabel = card => {
     if (card.historical) return "Ficha histórica · sin vigencia actual";
+    if (String(card.source_type || "").toLowerCase() === "procasa") {
+      if (card.internal_available && card.source_update_fresh) return "En cartera PROCASA · disponible según Prop360";
+      if (card.internal_availability_state === "AVAILABLE_PER_PROP360") return "Prop360 indica disponible · actualizar dato";
+      return "Disponibilidad interna pendiente";
+    }
     if (card.commercially_verified) return card.ad_status === "LINK_MODIFIED" ? "Vigente · enlace actualizado" : "Vigente · precio verificado";
     if (card.ad_status === "CURRENT" || card.ad_status === "LINK_MODIFIED") return "Publicación vigente · precio pendiente";
     if (card.ad_status === "BLOCKED") return card.verification_detail?.includes("ROBOTS") ? "Bloqueado por política del portal" : "Portal bloqueó el acceso";
@@ -258,7 +272,8 @@
     const content = el("div", "card-content");
     const topline = el("div", "card-topline");
     const title = el("h3", "property-title", card.title || card.property_type || "Propiedad sin título");
-    const badgeTone = card.commercially_verified ? "compatible" : card.ad_status === "BLOCKED" ? "blocked" : "review";
+    const isProcasa = String(card.source_type || "").toLowerCase() === "procasa";
+    const badgeTone = card.commercially_verified ? "compatible" : card.ad_status === "BLOCKED" && !isProcasa ? "blocked" : "review";
     const badge = el("span", `status-badge ${badgeTone}`, verificationLabel(card));
     const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "select-property"; checkbox.checked = state.selected.has(card.listing_key); checkbox.setAttribute("aria-label", `Seleccionar ${title.textContent}`);
     checkbox.addEventListener("change", () => { checkbox.checked ? state.selected.add(card.listing_key) : state.selected.delete(card.listing_key); updateSelection(); });
@@ -267,13 +282,15 @@
     const meta = el("div", "property-meta");
     addMeta(meta, card.commune); addMeta(meta, card.sector && card.sector !== "Sector no informado" ? card.sector : "");
     addMeta(meta, card.attributes_display); if (card.operation) addMeta(meta, card.operation);
-    if (card.last_verified_at) addMeta(meta, `Verificado: ${new Date(card.last_verified_at).toLocaleString("es-CL")}`);
+    if (card.source_updated_at) addMeta(meta, `Prop360 actualizado: ${new Date(card.source_updated_at).toLocaleDateString("es-CL")}`);
+    if (card.last_verified_at) addMeta(meta, `Página pública revisada: ${new Date(card.last_verified_at).toLocaleString("es-CL")}`);
     content.append(meta);
     if (card.description) content.append(el("p", "property-description", card.description));
     const featureText = (card.features_display || "").split(" · ").filter(Boolean).slice(0, 5);
     if (featureText.length) { const features = el("div", "feature-chips"); featureText.forEach(text => features.append(el("span", "feature-chip", text))); content.append(features); }
     const bottom = el("div", "card-bottom"); const source = el("div", "source-line");
     source.append(el("span", "source-pill", card.source_group_label || "Anunciante sin clasificar"));
+    if (isProcasa && card.procasa_office) source.append(el("span", "source-pill", card.procasa_office));
     source.append(el("span", "source-pill", card.source_portal || card.source_type || "Fuente sin identificar"));
     if (card.geo?.verified) source.append(el("span", "source-pill", "Ubicación verificada"));
     bottom.append(source); const links = el("div", "card-links");
@@ -283,8 +300,17 @@
     const details = el("div", "property-details hidden"); details.append(el("strong", "", "Coincidencias registradas"));
     const matched = el("ul", "reason-list"); (card.coincidencias || []).forEach(item => matched.append(el("li", "", item))); details.append(matched);
     details.append(el("strong", "", "Estado de revisión")); details.append(el("span", "", card.estado || "Revisar ficha"));
-    details.append(el("strong", "", "Verificación del anuncio")); details.append(el("span", "", `${verificationLabel(card)} · ${card.verification_detail || "Sin detalle"}`));
-    details.append(el("strong", "", "Precio publicado")); details.append(el("span", "", `${card.price_verified ? "Moneda y monto comprobados en la página" : "Monto/moneda no comprobados; no ofrecer como alternativa confirmada"}${card.price_status ? ` (${card.price_status})` : ""}`));
+    if (isProcasa) {
+      details.append(el("strong", "", "Disponibilidad comercial interna"));
+      details.append(el("span", "", `${card.internal_availability_state || "Sin estado Prop360"} · ${card.source_updated_at ? `actualizado ${new Date(card.source_updated_at).toLocaleString("es-CL")} (${card.source_update_field || "campo de fecha no guardado en el snapshot"})` : "fecha de actualización desconocida"}`));
+      details.append(el("strong", "", "Publicación externa"));
+      details.append(el("span", "", `${card.ad_status || "PENDING"} · ${card.verification_detail || "sin comprobación pública"} · estado Prop360: ${card.publication_state || "UNKNOWN"}`));
+      details.append(el("strong", "", "Precio desde cartera"));
+      details.append(el("span", "", `${card.price_verified ? "Precio y moneda válidos según Prop360" : "Precio pendiente de revisión en Prop360"}${card.price_conversion_source ? ` · conversión ${card.price_conversion_source} del ${card.price_conversion_date}` : ""}${card.price_status ? ` (${card.price_status})` : ""}`));
+    } else {
+      details.append(el("strong", "", "Verificación del anuncio")); details.append(el("span", "", `${verificationLabel(card)} · ${card.verification_detail || "Sin detalle"}`));
+      details.append(el("strong", "", "Precio publicado")); details.append(el("span", "", `${card.price_verified ? "Moneda y monto comprobados en la página" : "Monto/moneda no comprobados; no ofrecer como alternativa confirmada"}${card.price_status ? ` (${card.price_status})` : ""}`));
+    }
     if (card.motivos?.length) { details.append(el("strong", "", "Pendientes")); const reasons = el("ul", "reason-list"); card.motivos.forEach(item => reasons.append(el("li", "", item))); details.append(reasons); }
     detailsButton.addEventListener("click", () => { const open = details.classList.toggle("hidden") === false; detailsButton.textContent = open ? "Cerrar detalle" : "Coincidencias +"; });
     article.append(photoWrap, content, details);
@@ -303,7 +329,7 @@
     $("#processing-panel").classList.add("hidden"); $("#empty-state").classList.add("hidden"); $("#results-toolbar").classList.remove("hidden"); $("#result-footnote").classList.remove("hidden");
     $("#tab-all-count").textContent = result.results.length.toLocaleString("es-CL");
     $("#tab-compatible-count").textContent = result.compatible_count.toLocaleString("es-CL"); $("#tab-review-count").textContent = result.review_count.toLocaleString("es-CL");
-    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : `${result.compatible_count.toLocaleString("es-CL")} anuncios vigentes con precio comprobado`;
+    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : `${result.compatible_count.toLocaleString("es-CL")} alternativas que cumplen los filtros`;
     const methods = result.mode === "hybrid" ? "BGE-M3 + BM25" : "BM25"; const reranked = result.reranked ? " · reordenadas por Cross-Encoder" : "";
     const pending = result.review_count ? ` · ${result.review_count} pendientes visibles` : "";
     const outcomes = [`${result.candidates_checked || 0} candidatos evaluados`, `${result.removed_count || 0} anuncios eliminados confirmados`, `${result.blocked_count || 0} accesos bloqueados`, `${result.connection_error_count || 0} errores de conexión`, `${result.price_rejected_count || 0} precios comprobados sobre presupuesto`].join(" · ");

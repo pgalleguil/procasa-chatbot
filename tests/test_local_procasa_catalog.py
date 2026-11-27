@@ -59,21 +59,22 @@ def test_projection_omits_commercial_and_personal_fields():
 
 def test_online_sync_role_guard_rejects_any_write_capability():
     class FakeAdmin:
-        def __init__(self, roles):
-            self.roles = roles
+        def __init__(self, privileges):
+            self.privileges = privileges
             self.admin = self
 
         def command(self, command):
-            assert command == {"connectionStatus": 1, "showPrivileges": False}
-            return {"authInfo": {"authenticatedUserRoles": self.roles}}
+            assert command == {"connectionStatus": 1, "showPrivileges": True}
+            return {"authInfo": {"authenticatedUserPrivileges": self.privileges}}
 
-    _require_read_only_role(FakeAdmin([{"role": "read", "db": "URLS"}]))
-    _require_read_only_role(FakeAdmin([{"role": "readAnyDatabase", "db": "admin"}]))
+    _require_read_only_role(FakeAdmin([{"resource": {"db": "URLS", "collection": "universo_cartera_prop360"},
+                                       "actions": ["find"]}]))
     with pytest.raises(PermissionError):
-        _require_read_only_role(FakeAdmin([{"role": "atlasAdmin", "db": "admin"}]))
+        _require_read_only_role(FakeAdmin([{"resource": {"db": "URLS", "collection": ""},
+                                           "actions": ["find"]}]))
     with pytest.raises(PermissionError):
-        _require_read_only_role(FakeAdmin([{"role": "read", "db": "URLS"},
-                                           {"role": "readWrite", "db": "URLS"}]))
+        _require_read_only_role(FakeAdmin([{"resource": {"db": "URLS", "collection": "universo_cartera_prop360"},
+                                           "actions": ["find", "update"]}]))
 
 
 def test_sale_and_rent_are_distinct_rows_and_share_property(tmp_path):
@@ -184,13 +185,15 @@ def test_conflicting_availability_is_not_marked_current():
     assert all(op["available_from_source"] is False for op in ops)
 
 
-def test_unpublished_operation_is_pending_even_if_property_has_another_active_operation():
+def test_unpublished_operation_keeps_internal_availability_independent():
     doc = procasa_doc(sale=True, rent=True)
     doc["publicaciones"]["procasa"]["publicaciones"]["A"]["publicada"] = False
     _, ops = normalize_procasa_document(doc)
     rent = next(item for item in ops if item["operation"] == "ARRIENDO")
-    assert rent["availability_state"] == "OPERATION_NOT_PUBLISHED"
-    assert rent["available_from_source"] is False
+    assert rent["availability_state"] == "AVAILABLE_PER_PROP360"
+    assert rent["available_from_source"] is True
+    assert rent["publication_state"] == "NOT_PUBLISHED"
+    assert rent["published_operation"] is False
 
 
 def test_desktop_engine_reads_sqlite_and_keeps_loaded_index_when_rows_are_unchanged(tmp_path):

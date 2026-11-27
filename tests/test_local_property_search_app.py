@@ -48,7 +48,7 @@ def test_result_facts_are_sanitized_and_missing_sector_is_explicit():
     assert result["features_display"]=="Patio: Sí"
 
 def test_translation_preserves_only_catalogued_features():
-    assert display_features({"piscina":True,"has_air_conditioning":False}) == "Piscina: Sí · Aire acondicionado: No"
+    assert display_features({"piscina":True,"has_air_conditioning":False}) == "Piscina: Sí"
 
 def test_export_is_local_new_file_and_protects_inputs(tmp_path):
     target=tmp_path/"resultados.json"

@@ -26,36 +26,42 @@ La base operativa final mide 22.974.464 bytes y `PRAGMA integrity_check` respond
 | Conflicto de moneda | 10 | La ficha queda sin precio comparable |
 | Precio ausente | 22 | No participa como precio validado |
 | Región / comuna | 2.130 / 2.130 | La ubicación faltante permanece desconocida |
-| Sector / fotografías | 13 / 0 | Solo se cuentan campos presentes en la proyección actual |
+| Sector / fotografías encontradas en campos permitidos | 13 / 0 | Cero significa que no se encontraron URLs en estos campos; no es una auditoría de todos los mecanismos multimedia |
 
 Los 1.770 registros de operación cuyo estado puede ingresar al índice aparecen como `ACTIVE`; otros 28 están `PENDING` para revisión y 257 están `NOT_AVAILABLE` y se filtran de recomendaciones. La cantidad de filas de operación activas es menor que los 1.846 inmuebles con señales de disponibilidad porque 78 anuncios temporales y una ficha sin operación no se convierten automáticamente en operaciones estándar.
 
-No se aplicó conversión UF a CLP al lote inicial. La tasa que existía en la base auxiliar era del 10-08-2026 y, al superar la tolerancia configurada de 7 días, se considera vencida. Sin una tasa explícita, reciente, fechada y con fuente declarada, una operación UF no se cuenta como compatible con un presupuesto CLP.
+El buscador obtiene la UF de la tabla diaria oficial del SII, la guarda con fecha, URL y momento de consulta en `search_history.sqlite`, y la aplica a ambos sentidos CLP/UF. En la validación del 27-11-2026 se usó **$41.419,22 CLP por UF**, publicada por el SII para ese día. Si la consulta falla, solo se reutiliza una tasa SII guardada para la misma fecha; nunca se marca como vigente la tasa de otro día.
 
 ## Uso desde la aplicación
 
 - `scripts/sync_local_procasa_catalog.py` sincroniza snapshots JSON con `--input` y `--expected-count`, o consulta Mongo con `--mongo`.
-- El modo en línea solo reconoce `MONGODB_READONLY_URI`. La aplicación comprueba que el usuario tenga exclusivamente el rol MongoDB `read` para `URLS` o `readAnyDatabase`; no consulta `MONGO_URI` ni conecta si la variable de solo lectura falta.
+- El modo en línea solo reconoce `MONGODB_READONLY_URI`. Comprueba el privilegio efectivo y exige exactamente `find` en `URLS.universo_cartera_prop360`; no consulta `MONGO_URI` ni conecta si la variable de solo lectura falta. La configuración exacta está en [MONGODB_READONLY_SETUP.md](MONGODB_READONLY_SETUP.md).
 - El botón **Sincronizar cartera PROCASA** ejecuta la lectura validada y después solicita la recarga local del índice. El refresco local separado no conecta con Mongo.
-- El launcher elige `catalog_operativo.db` cuando existe y conserva `catalog_desktop.json` como compatibilidad para una instalación sin SQLite operativo.
+- El launcher exige `catalog_operativo.db` íntegro y nunca sustituye un SQLite faltante o dañado por `catalog_desktop.json`.
 - En el equipo no se configuró `MONGODB_READONLY_URI`: la base se inicializó a partir de la proyección segura de la auditoría. Por ello la sincronización en línea desde la interfaz requiere instalar primero una credencial dedicada con privilegio de lectura; la cuenta Atlas `atlasAdmin` no satisface ese control y no se ha utilizado en la aplicación.
 - No se lanzó una extracción nueva de Yapo. Los PR de calidad del scraper revisados siguen sin certificación aceptada; `yapo_enabled` permanece false y el adaptador existente no se sustituyó.
 
 ## Validación ejecutada
 
-- `py_compile` de los módulos de sincronización, motor y FastAPI: aprobado.
-- `pytest` focalizado: **82 aprobadas**, incluidos tests de oficinas, precios/monedas, flags contradictorios, doble operación, tombstones seguros, deduplicación, idempotencia SQLite y el rechazo de credenciales Mongo con escritura.
+- `py_compile` de los módulos de sincronización, motor, verificador y FastAPI: aprobado. `node --check chatbot/local_search_web_ui/app.js`: aprobado.
+- `pytest` focalizado actual: **100 aprobadas** en demanda local, ranking, FastAPI, caché, sincronización Prop360, verificador y medios; incluye disponibilidad Prop360 separada, bloqueo público no vinculante, consulta interna sin red, precio UF/CLP con tasa fechada, datos de foto verificados, normalización de flags Prop360 0/1 en registros nuevos y snapshots SQLite existentes, y rechazo del JSON histórico como fallback.
 - Integridad SQLite: `ok`; búsqueda normalizada: 2.055 filas de operación, cero patrones de email en las filas expuestas por el adaptador.
 - Suite con fixtures y mocks; no representa una auditoría manual de dueño/corredor ni una verificación HTTP de los portales. No certifica disponibilidad comercial ni fotos/sectores no existentes en la fuente.
-- Carga local con CUDA: RTX 3060 Laptop; BGE-M3 y Cross-Encoder se inicializaron una vez, `model_component_loads=2`, `index_build_count=1`, 1.798 filas cargadas y 1.783 textos únicos calculados en la primera indexación.
-- Búsqueda API real de arriendo en Las Condes (casa, 3 dormitorios, 2 baños, estacionamiento, patio, tope CLP 1.200.000): 95 ms, cero fichas que cumplieran los filtros. No se verificaron anuncios porque no hubo candidatos.
-- Búsqueda API real de venta en Maipú (casa, 3 dormitorios, tope CLP 250.000.000): 6 candidatos; el verificador recorrió el pool completo. Los 6 enlaces PROCASA respondieron como `BLOCKED`, ninguno como eliminado ni vigente; 5 fichas se conservaron para revisión y 0 fueron recomendables como vigentes. Resultado persistido en caché local: PROCASA 0 vigentes, 0 enlaces modificados, 0 eliminados, 6 bloqueados, 0 errores de conexión, 1.792 pendientes (1.798 total).
-- Se realizaron estas verificaciones de detalle solo en enlaces originales PROCASA. No se consultó Yapo ni se ejecutó extracción externa. La interfaz sigue mostrando los bloqueos como bloqueos y no como publicaciones eliminadas.
+- Servidor FastAPI en `127.0.0.1:8765`: listo, `phase=ready`, `rows=1.798`, GPU **NVIDIA RTX 3060 Laptop**, `model_component_loads=2` e `index_build_count=1`. Los cuatro casos siguientes se ejecutaron en el mismo proceso; esos contadores no aumentaron y la caché BGE-M3 permaneció activa.
+
+| Búsqueda API real | Filtro de oficina | Resultado | Tiempo |
+| --- | --- | ---: | ---: |
+| Departamento en venta, Santiago, tope 8.000 UF | PROCASA Sucre | 3 compatibles / 3 mostradas | 3.409 ms (primera consulta) |
+| Departamento en venta, Santiago, tope 8.000 UF | Otras oficinas PROCASA | 3 compatibles / 3 mostradas | 557 ms |
+| Departamento en arriendo, Santiago, tope CLP 1.200.000 | PROCASA Sucre | 2 compatibles y 1 pendiente | 157 ms |
+| Departamento en arriendo, Santiago, tope CLP 1.200.000 | Otras oficinas PROCASA | 3 compatibles / 3 mostradas | 121 ms |
+
+Las fichas compatibles se respaldaron en `AVAILABLE_PER_PROP360`, precio/moneda válidos y fecha Prop360 dentro del límite de 180 días. Sus páginas públicas quedaron `PENDING` porque la búsqueda interna ya no las consulta ni depende de ellas; el estado externo se conserva separado. La tercera alternativa de arriendo Sucre queda pendiente por conflicto/incompletitud interna y no se cuenta como compatible. No hubo precios sobre presupuesto entre las alternativas compatibles. El nombre real de la oficina se incluye en cada tarjeta, y los flags 0/1 de características se normalizan para no mostrar decenas de atributos falsos como texto técnico.
 
 ## Límites pendientes
 
 1. Crear por el canal administrativo normal un usuario Atlas de solo lectura limitado a `URLS.universo_cartera_prop360`; luego configurar `MONGODB_READONLY_URI` fuera del repositorio y comprobar sincronización sin habilitar una cuenta con escritura.
-2. Recuperar sectores, fotografías y coordenadas solo desde campos o servicios originales que se puedan atribuir y verificar. La proyección auditada no encontró fotos ni coordenadas; no se fabricaron.
+2. La auditoría de proyección encontró 13 sectores y 0 URLs de foto en los campos revisados. Esto no significa que PROCASA no tenga fotos: `owner_portal/property_media.py` ofrece validación de medios ya persistidos y una recuperación pública por código con comprobación de identidad e imagen; la función de red está reservada a preparación mensual y no se ejecutó desde el buscador. El normalizador ahora reutiliza metadatos fotográficos existentes que verifican el mismo código. Las coordenadas siguen sin datos verificadas en la proyección.
 3. Corregir precios marcados como conflicto o faltantes en el sistema de origen; el buscador los mantiene pendientes.
 4. Completar manualmente una muestra etiquetada de vendedores y certificar paginación, cobertura, anuncios retirados y bloqueos de Yapo antes de habilitar ese portal.
-5. Verificar la nueva selección SQLite desde la interfaz cuando se reinicie el servidor local. La automatización Chrome no se ejecutó en esta vuelta; las rutas API y pruebas automatizadas siguen disponibles.
+5. Validar presentación visual desde Chrome en una próxima pasada; aquí las cuatro búsquedas se verificaron por API local y el servidor queda listo. No se hizo automatización visual.

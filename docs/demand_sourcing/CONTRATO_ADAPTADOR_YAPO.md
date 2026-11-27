@@ -79,7 +79,7 @@ Este ejemplo es un esquema, no un anuncio. El normalizador deja desconocidos com
 
 El modo `--local-only` del scraper actual deshabilita su clasificación de vendedor y su proyección local no entrega el objeto `classification`; por diseño, esos resultados se guardan como `INCIERTO`. Hasta que la rama dedicada entregue estado y evidencia públicos sin datos personales, este motor no podrá generar oportunidades nuevas de dueño para esos anuncios. No se reemplaza con una regla “sin señales de corredor = dueño”.
 
-Los valores de vigencia local (`CURRENT`, `EXPIRED`, `REMOVED`, `LINK_MODIFIED`, `BLOCKED`, `CONNECTION_ERROR`, `PORTAL_ERROR`, `PENDING`) y de precio (`PRICE_MATCH`, `PRICE_CHANGED`, `PRICE_UNREADABLE`, `UNKNOWN_CURRENCY`) provienen del verificador, no del scraper. Promoción al catálogo operativo exige `CURRENT` o `LINK_MODIFIED` con identidad y precio verificados. Aun así, “vigente” es la observación de la página pública; no confirma disponibilidad comercial con el propietario.
+Los valores de vigencia local (`CURRENT`, `EXPIRED`, `REMOVED`, `LINK_MODIFIED`, `BLOCKED`, `CONNECTION_ERROR`, `PORTAL_ERROR`, `PENDING`) y de precio (`PRICE_MATCH`, `PRICE_CHANGED`, `PRICE_UNREADABLE`, `UNKNOWN_CURRENCY`) provienen del verificador, no del scraper. Promoción al catálogo operativo exige `CURRENT` o `LINK_MODIFIED`, identidad y datos comerciales suficientes. Todas las clasificaciones de anunciante se conservan si pasan esos controles: dueño/corredor/incierto ordena y permite filtrar, no veta una propiedad válida. Aun así, “vigente” es la observación de la página pública; no confirma disponibilidad comercial con el propietario. Las oportunidades locales de captación son separadas y requieren evidencia de particular.
 
 ## Ingestión e idempotencia
 

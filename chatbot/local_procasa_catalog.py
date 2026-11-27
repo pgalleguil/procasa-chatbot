@@ -10,11 +10,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+from functools import lru_cache
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 import uuid
@@ -43,6 +45,7 @@ OP_FIELDS = {
     "VENTA": ("venta", "precio_venta", "V"),
     "ARRIENDO": ("arriendo", "precio_arriendo", "A"),
 }
+DEFAULT_SOURCE_MAX_AGE_DAYS = 180
 
 # Projection intentionally excludes datos_propietario, executive identities,
 # internal observations, CRM activity, history arrays and Mongo vectors.
@@ -85,6 +88,12 @@ SOURCE_PROJECTION = {
     "foto_principal": 1, "imagen_principal": 1,
     "image_urls": 1, "images": 1, "photos": 1, "fotos": 1,
     "imagenes": 1,
+    "property_media.verified_property_code": 1, "property_media.image_source": 1,
+    "property_media.public_page_url": 1, "property_media.hero_image_url": 1,
+    "campaign_snapshot.property_media.verified_property_code": 1,
+    "campaign_snapshot.property_media.image_source": 1,
+    "campaign_snapshot.property_media.public_page_url": 1,
+    "campaign_snapshot.property_media.hero_image_url": 1,
 }
 
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
@@ -228,6 +237,18 @@ def _safe_url(value: Any, *, procasa_only: bool = False) -> str | None:
     return value.strip()
 
 
+@lru_cache(maxsize=1)
+def _property_media_helpers():
+    """Load standalone media helpers without importing the owner portal app."""
+    module_path = Path(__file__).resolve().parents[1] / "owner_portal" / "property_media.py"
+    spec = importlib.util.spec_from_file_location("procasa_local_property_media", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"No se pudo cargar el verificador de fotografías: {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.verified_media_from_property_record, module.verified_media_for_property
+
+
 def _property_type(document: dict) -> str:
     candidates = (
         _get(document, "metadata.tipo_propiedad"),
@@ -241,13 +262,40 @@ def _property_type(document: dict) -> str:
     return "DESCONOCIDO"
 
 
-def _features(document: dict) -> dict:
-    extra = _get(document, "caracteristicas.extra", {})
+def _normalize_feature_map(extra: Any) -> dict:
     if not isinstance(extra, dict):
         return {}
-    # Retain the exact source keys; the local feature parser uses both key and
-    # value evidence. Direct contact-like keys are removed by public_value.
-    return public_value(extra)
+    # Prop360 stores many boolean features as keys such as rbHAS_PATIO0 or
+    # rbbodega1 with a string 0/1 value. Normalize only that explicit pattern;
+    # preserve other source fields and remove contact-like keys.
+    safe_extra = public_value(extra)
+    result = {}
+    for source_key, value in safe_extra.items():
+        key = str(source_key)
+        match = re.fullmatch(r"rb(.+?)[01]", key, flags=re.IGNORECASE)
+        if not match:
+            result[key] = value
+            continue
+        feature = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", match.group(1))
+        feature = re.sub(r"[^A-Za-z0-9]+", "_", feature).strip("_").casefold()
+        flag = str(value).strip().casefold()
+        if isinstance(value, bool):
+            normalized_value = value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool) and value in {0, 1}:
+            normalized_value = bool(value)
+        elif flag in {"0", "false", "no", "n"}:
+            normalized_value = False
+        elif flag in {"1", "true", "yes", "si", "sí"}:
+            normalized_value = True
+        else:
+            normalized_value = value
+        if feature:
+            result[feature] = normalized_value
+    return result
+
+
+def _features(document: dict) -> dict:
+    return _normalize_feature_map(_get(document, "caracteristicas.extra", {}))
 
 
 def _attributes(document: dict) -> dict:
@@ -364,6 +412,20 @@ def _availability(document: dict) -> tuple[str, bool | None, str]:
     return "PENDING_CONFIRMATION", None, "availability_evidence_incomplete"
 
 
+def _source_update(document: dict) -> tuple[str | None, str | None]:
+    """Use the newest explicit Prop360 update timestamp and preserve its field."""
+    candidates = (
+        ("ultima_version_at", _iso(document.get("ultima_version_at"))),
+        ("estado.ultima_actualizacion", _iso(_get(document, "estado.ultima_actualizacion"))),
+        ("metadata.fecha_scraping", _iso(_get(document, "metadata.fecha_scraping"))),
+    )
+    valid = [(label, value) for label, value in candidates if value]
+    if not valid:
+        return None, None
+    label, value = max(valid, key=lambda item: item[1])
+    return value, label
+
+
 def normalize_procasa_document(document: dict, *, observed_at: str | None = None,
                                uf_conversion: dict | None = None) -> tuple[dict, list[dict]]:
     """Normalize one official Prop360 document without personal/commercial CRM fields."""
@@ -371,8 +433,8 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
     if not code:
         raise ValueError("Prop360 source row is missing codigo")
     office = _office(document)
-    availability, published, availability_reason = _availability(document)
-    source_updated = _iso(document.get("ultima_version_at")) or _iso(_get(document, "metadata.fecha_scraping"))
+    availability, internal_available, availability_reason = _availability(document)
+    source_updated, source_update_field = _source_update(document)
     source_scraped = _iso(_get(document, "metadata.fecha_scraping"))
     location = _get(document, "ubicacion", {})
     location = location if isinstance(location, dict) else {}
@@ -401,6 +463,15 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
                 photos.append(safe)
             if len(photos) >= 6:
                 break
+    verify_record_media, verified_existing_media = _property_media_helpers()
+    verified_media = verify_record_media(document, code)
+    if verified_media is None:
+        # Reuse already persisted, same-code metadata if a trusted preparation
+        # process previously recovered it. Search requests never fetch images.
+        verified_media = verified_existing_media(code, row=document)
+    if verified_media and verified_media.get("hero_image_url") not in photos:
+        photos.insert(0, verified_media["hero_image_url"])
+        photos = photos[:6]
     title = public_text(_get(document, "observaciones.titulo") or
                         _get(document, "publicaciones.procasa.publicaciones.V.title") or
                         _get(document, "publicaciones.procasa.publicaciones.A.title"))[:180]
@@ -424,9 +495,13 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
         "procasa_office_id": office["office_id"], "procasa_office": office["office"],
         "procasa_office_group": office["group"], "procasa_office_evidence": office["evidence"],
         "procasa_office_conflict": office["conflict"],
-        "availability_state": availability, "availability_reason": availability_reason,
-        "published": published,
-        "source_updated_at": source_updated, "source_scraped_at": source_scraped,
+        "availability_state": availability, "internal_availability_state": availability,
+        "internal_available": internal_available, "availability_reason": availability_reason,
+        # `published` is strictly external publication metadata. Prop360's
+        # internal availability flags are represented independently above.
+        "published": None, "publication_state": "OPERATION_SPECIFIC",
+        "source_updated_at": source_updated, "source_update_field": source_update_field,
+        "source_scraped_at": source_scraped,
         "source_observed_at": observed_at or utcnow(),
         "region": public_text(location.get("region"))[:100],
         "commune": public_text(location.get("comuna") or _get(document, "resumen.snapshot_listado.comuna"))[:100],
@@ -434,6 +509,8 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
         "property_type": _property_type(document), "title": title, "description": description,
         "canonical_url": links[0] if links else None, "alternate_urls": links[1:],
         "photos": photos,
+        "photos_state": "AVAILABLE_IN_PROP360" if photos else "NOT_FOUND_IN_ALLOWLISTED_PROP360_FIELDS",
+        "property_media_source": (verified_media or {}).get("image_source"),
         "attributes": attributes, "features": features,
         "source_operation_label": public_text(_get(document, "resumen.snapshot_listado.operacion"))[:80],
     }
@@ -456,12 +533,11 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
             if candidate and candidate not in operation_urls:
                 operation_urls.append(candidate)
         operation_availability = availability
-        operation_available = published is True
+        operation_available = internal_available is True
         operation_reason = availability_reason
-        if operation_publication.get("publicada") is False:
-            operation_availability = "OPERATION_NOT_PUBLISHED"
-            operation_available = False
-            operation_reason = "operation_publication_flag_false"
+        publication_flag = operation_publication.get("publicada")
+        publication_state = ("PUBLISHED" if publication_flag is True else
+                             "NOT_PUBLISHED" if publication_flag is False else "UNKNOWN")
         op = {
             "property_code": code, "operation": operation,
             "listing_key": f"procasa:{code}:{operation.casefold()}",
@@ -469,8 +545,10 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
             "canonical_url": operation_urls[0] if operation_urls else None,
             "alternate_urls": operation_urls[1:],
             **price,
-            "published_operation": operation_publication.get("publicada") if isinstance(operation_publication.get("publicada"), bool) else None,
+            "published_operation": publication_flag if isinstance(publication_flag, bool) else None,
+            "publication_state": publication_state,
             "availability_state": operation_availability,
+            "internal_availability_state": operation_availability,
             "available_from_source": operation_available,
             "availability_reason": operation_reason,
             "source_updated_at": source_updated,
@@ -490,7 +568,7 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
                 op["price_conversion_uf_clp"] = float(rate)
                 op["price_conversion_date"] = rate_date
                 op["price_conversion_source"] = rate_source
-                op["price_clp"] = int(Decimal(str(price["amount"])) * rate)
+                op["price_clp"] = int(round(Decimal(str(price["amount"])) * rate))
         operations.append(op)
     # A snapshot-only "Arr.Temp." publication is retained for QA but is never
     # silently converted into ordinary VENTA or ARRIENDO.
@@ -679,8 +757,13 @@ def sync_documents(path: str | Path, documents: Iterable[dict], *,
     return report
 
 
-def search_rows(path: str | Path) -> list[dict]:
+def search_rows(path: str | Path, *, uf_conversion: dict | None = None,
+                source_max_age_days: int = DEFAULT_SOURCE_MAX_AGE_DAYS,
+                now: datetime | None = None) -> list[dict]:
     """Materialize normalized rows for BGE/BM25; the source-of-truth stays SQLite."""
+    if not isinstance(source_max_age_days, int) or not 1 <= source_max_age_days <= 3650:
+        raise ValueError("source_max_age_days must be 1..3650")
+    now = now or datetime.now(timezone.utc)
     target = Path(path)
     if not target.is_file():
         raise FileNotFoundError(target)
@@ -693,12 +776,28 @@ def search_rows(path: str | Path) -> list[dict]:
                    ORDER BY p.property_code,o.operation"""
         for record in db.execute(query):
             prop, op = json.loads(record[0]), json.loads(record[1])
-            if op["availability_state"] == "AVAILABLE_PER_PROP360" and op["available_from_source"]:
+            source_updated = prop.get("source_updated_at") or op.get("source_updated_at")
+            try:
+                source_date = datetime.fromisoformat(str(source_updated).replace("Z", "+00:00"))
+                if source_date.tzinfo is None:
+                    source_date = None
+            except (TypeError, ValueError):
+                source_date = None
+            source_age_days = ((now - source_date.astimezone(timezone.utc)).total_seconds() / 86400
+                               if source_date else None)
+            source_fresh = source_age_days is not None and 0 <= source_age_days <= source_max_age_days
+            if (op["availability_state"] == "AVAILABLE_PER_PROP360"
+                    and op["available_from_source"] and source_fresh):
                 operational = "ACTIVE"
             elif op["availability_state"] == "NOT_AVAILABLE":
                 operational = "NOT_AVAILABLE"
             else:
                 operational = "PENDING"
+            publication_flag = op.get("published_operation")
+            publication_state = op.get("publication_state")
+            if publication_state not in {"PUBLISHED", "NOT_PUBLISHED", "UNKNOWN"}:
+                publication_state = ("PUBLISHED" if publication_flag is True else
+                                     "NOT_PUBLISHED" if publication_flag is False else "UNKNOWN")
             item = {
                 "listing_key": op["listing_key"], "property_code": prop["property_code"],
                 "source_type": "PROCASA", "source_portal": "procasa",
@@ -711,20 +810,44 @@ def search_rows(path: str | Path) -> list[dict]:
                 "region": prop["region"], "commune": prop["commune"], "sector": prop["sector"],
                 "title": op["title"] or prop["title"], "description": prop["description"],
                 "canonical_url": op["canonical_url"], "alternate_urls": op["alternate_urls"],
-                "photos": prop["photos"], "attributes": prop["attributes"],
-                "features": prop["features"], "price_currency": op["currency"],
+                "photos": prop["photos"], "photos_state": prop.get("photos_state"),
+                "property_media_source": prop.get("property_media_source"),
+                "attributes": prop["attributes"],
+                "features": _normalize_feature_map(prop["features"]), "price_currency": op["currency"],
                 "price_clp": op["price_clp"], "price_uf": op["price_uf"],
                 "price_valid": op["valid"], "price_status": op["price_status"],
                 "price_conversion_date": op["price_conversion_date"],
                 "price_conversion_uf_clp": op["price_conversion_uf_clp"],
-                "published": prop["published"], "operational_state": operational,
+                "price_conversion_source": op.get("price_conversion_source"),
+                "published": publication_flag if isinstance(publication_flag, bool) else None,
+                "publication_state": publication_state,
+                "internal_availability_state": op.get("internal_availability_state", op["availability_state"]),
+                "internal_available": op["available_from_source"],
+                "operational_state": operational,
                 "availability_state": op["availability_state"],
                 "availability_reason": op["availability_reason"],
+                "source_update_fresh": source_fresh,
+                "source_update_age_days": round(source_age_days, 1) if source_age_days is not None else None,
+                "source_max_age_days": source_max_age_days,
+                "source_update_field": prop.get("source_update_field"),
                 "last_price_verified_at": op["last_price_verified_at"],
                 "last_availability_verified_at": op["last_availability_verified_at"],
-                "source_updated_at": op["source_updated_at"],
+                "source_updated_at": source_updated,
                 "source_observed_at": prop["source_observed_at"],
             }
+            if item["price_valid"] and isinstance(uf_conversion, dict):
+                rate = _decimal(uf_conversion.get("rate"))
+                rate_date = str(uf_conversion.get("date") or "")
+                rate_source = str(uf_conversion.get("source") or "").strip()
+                if rate and rate_date and rate_source:
+                    item["price_conversion_uf_clp"] = float(rate)
+                    item["price_conversion_date"] = rate_date
+                    item["price_conversion_source"] = rate_source
+                    if item["price_currency"] == "UF" and item["price_uf"] is not None:
+                        item["price_clp"] = int(round(Decimal(str(item["price_uf"])) * rate))
+                    elif item["price_currency"] == "CLP" and item["price_clp"] is not None:
+                        item["price_uf"] = float(Decimal(str(item["price_clp"])) / rate)
+            item["price_status"] = op["price_status"]
             output.append(item)
         return output
 
@@ -745,6 +868,7 @@ def catalog_stats(path: str | Path) -> dict:
         return {
             "exists": True, "initialized": True,
             "properties": len(properties), "operation_rows": len(operations),
+            "source": meta.get("source"),
             "offices": grouped(properties, lambda x: x["procasa_office_group"]),
             "availability": grouped(properties, lambda x: x["availability_state"]),
             "operations": grouped(operations, lambda x: x["operation"]),
@@ -754,18 +878,28 @@ def catalog_stats(path: str | Path) -> dict:
             "with_sector": sum(bool(x["sector"]) for x in properties),
             "with_photos": sum(bool(x["photos"]) for x in properties),
             "last_successful_sync_at": meta.get("last_successful_sync_at"),
+            "source_update_max_age_days": DEFAULT_SOURCE_MAX_AGE_DAYS,
         }
 
 
 def _require_read_only_role(client) -> None:
-    status = client.admin.command({"connectionStatus": 1, "showPrivileges": False})
-    roles = status.get("authInfo", {}).get("authenticatedUserRoles", [])
-    allowed = {"read", "readAnyDatabase"}
-    if not roles or any(role.get("role") not in allowed for role in roles):
-        raise PermissionError("La sincronización exige una credencial MongoDB de solo lectura (rol read).")
-    if not any(role.get("role") == "readAnyDatabase" or
-               (role.get("role") == "read" and role.get("db") == DATABASE) for role in roles):
-        raise PermissionError("La credencial no tiene lectura explícita en la base URLS.")
+    status = client.admin.command({"connectionStatus": 1, "showPrivileges": True})
+    privileges = status.get("authInfo", {}).get("authenticatedUserPrivileges", [])
+    if not privileges:
+        raise PermissionError("No se pudieron comprobar privilegios efectivos de MongoDB.")
+    expected_resource = {"db": DATABASE, "collection": COLLECTION}
+    has_find = False
+    for privilege in privileges:
+        resource = privilege.get("resource") or {}
+        actions = set(privilege.get("actions") or [])
+        if resource != expected_resource or not actions or not actions.issubset({"find"}):
+            raise PermissionError(
+                "La credencial debe tener únicamente `find` sobre "
+                f"{DATABASE}.{COLLECTION}; se rechazó un permiso más amplio o de escritura."
+            )
+        has_find |= "find" in actions
+    if not has_find:
+        raise PermissionError(f"La credencial no tiene `find` en {DATABASE}.{COLLECTION}.")
 
 
 def sync_from_mongo(path: str | Path, *, uri: str | None = None,

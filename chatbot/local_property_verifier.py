@@ -321,6 +321,20 @@ class LocalAnnouncementVerifier:
         ttl = self.current_ttl if cached["status"] in {"CURRENT", "LINK_MODIFIED"} else STATUS_TTL.get(cached["status"], STATUS_TTL["PENDING"])
         return bool(checked and _utc_now() - checked <= ttl)
 
+    def cached_status(self, row: dict):
+        """Return only a fresh saved public status; never perform network I/O."""
+        key = str(row.get("listing_key") or "")
+        url = str(row.get("canonical_url") or "")
+        portal = _portal_for(row)
+        cached = self._cached(key) if key else None
+        if cached and self._fresh(cached, url):
+            return cached
+        return {"source_portal": portal, "requested_url": url, "final_url": None,
+                "status": "PENDING", "checked_at": None,
+                "http_status": None, "detail": "PUBLIC_PAGE_NOT_CHECKED_DURING_INTERNAL_SEARCH",
+                "identity_verified": False, "price_value": None, "price_currency": None,
+                "price_status": "PRICE_PENDING", "photos": []}
+
     def _robots(self, host: str, portal: str):
         now = time.monotonic()
         cached_memory = self._policy_memory.get(host)

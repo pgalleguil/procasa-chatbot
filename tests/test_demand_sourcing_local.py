@@ -250,6 +250,7 @@ def test_16_api_requires_review_and_never_searches_ambiguous_operation(tmp_path)
         def __init__(self):
             self.args = Namespace(device="cpu")
             self.rows = {}
+            self.catalog_report = {}
             self.embedder = object()
             self.reranker = object()
             self.model_component_loads = 2
@@ -292,12 +293,15 @@ def test_18_confirmed_request_search_history_and_selected_export_use_local_api(t
             self.model_component_loads = 2
             self.index_build_count = 1
             self.rows = {}
+            self.catalog_report = {}
         def reload(self, progress=None):
             self.rows = {"sucre-1": {"listing_key": "sucre-1", "property_code": "P-1",
                 "source_type": "PROCASA", "source_portal": "procasa", "procasa_office": "PROCASA SUCRE",
                 "operation": "ARRIENDO", "property_type": "CASA", "commune": "Las Condes",
                 "region": "Región Metropolitana", "title": "Casa familiar con patio", "canonical_url": "https://procasa.cl/p-1",
                 "price_clp": 1_100_000, "price_currency": "CLP", "price_valid": True,
+                "internal_available": True, "internal_availability_state": "AVAILABLE_PER_PROP360",
+                "source_update_fresh": True, "source_updated_at": "2026-11-27T12:00:00+00:00",
                 "published": True, "operational_state": "ACTIVE", "attributes": {"bedrooms": 3, "bathrooms": 2, "parking": 1},
                 "features": {"patio": True}}}
             return 1, "fixture", False
@@ -312,10 +316,9 @@ def test_18_confirmed_request_search_history_and_selected_export_use_local_api(t
                 "elapsed_ms": 1, "catalog_sha256": "fixture", "as_of": "2026-11-27"}]
 
     app = create_app(Engine(), tmp_path / "history.sqlite", testing=True)
-    app.state.runtime.verifier.verify = lambda row: {"status": "CURRENT", "identity_verified": True,
-        "price_status": "PRICE_MATCH", "price_value": 1_100_000, "price_currency": "CLP",
-        "checked_at": "2026-11-27T14:00:00+00:00", "final_url": "https://procasa.cl/p-1",
-        "source_portal": "procasa", "detail": "fixture identity and price"}
+    app.state.runtime.verifier.cached_status = lambda row: {"status": "BLOCKED", "identity_verified": False,
+        "price_status": "PRICE_PENDING", "checked_at": "2026-11-27T14:00:00+00:00",
+        "source_portal": "procasa", "detail": "fixture public page blocked"}
     with TestClient(app) as client:
         status = client.get("/api/status").json()
         assert status["ready"] is True and status["models_loaded"] is True
@@ -338,6 +341,8 @@ def test_18_confirmed_request_search_history_and_selected_export_use_local_api(t
         result = job["result"]
         assert result["compatible_count"] == 1
         assert result["results"][0]["source_group"] == "procasa_sucre"
+        assert result["results"][0]["public_listing_status"] == "BLOCKED"
+        assert result["results"][0]["commercially_verified"] is True
         history = client.get("/api/demand/requests").json()
         assert len(history) == 1 and history[0]["result_summary"]["compatible_count"] == 1
         export = client.post("/api/export", json={"search_id": result["search_id"], "listing_keys": ["sucre-1"]})
@@ -462,20 +467,22 @@ def test_20_historical_archive_is_explicit_read_only_and_never_current(tmp_path)
     assert "No debe aparecer" not in json.dumps(card)
 
 
-def test_21_operational_engine_hides_legacy_portals_and_reuses_loaded_cache(tmp_path, monkeypatch):
+def test_21_operational_engine_uses_sqlite_and_reuses_loaded_cache(tmp_path, monkeypatch):
     import numpy as np
     import scripts.local_property_search_app as engine_module
     from chatbot.local_property_search import LocalPropertyIndex
     from chatbot.local_embedding_cache import EmbeddingCache
-    catalog = tmp_path / "catalog.json"
-    active = {"listing_key": "procasa-active", "property_code": "P-1", "source_type": "PROCASA",
-        "source_portal": "procasa", "operation": "VENTA", "property_type": "CASA", "commune": "Maipú",
-        "price_clp": 150_000_000, "price_currency": "CLP", "price_valid": True, "published": True,
-        "operational_state": "ACTIVE", "attributes": {"bedrooms": 3}, "title": "Casa cartera"}
-    catalog.write_text(json.dumps([active,
-        {**active, "listing_key": "procasa-inactive", "property_code": "P-2", "operational_state": "NOT_AVAILABLE"},
-        {**active, "listing_key": "legacy-yapo", "source_type": "EXTERNAL", "source_portal": "yapo", "operational_state": "ACTIVE"},
-        {**active, "listing_key": "legacy-toctoc", "source_type": "EXTERNAL", "source_portal": "toctoc", "operational_state": "ACTIVE"}]), encoding="utf-8")
+    catalog = tmp_path / "catalog_operativo.db"
+    from chatbot.local_procasa_catalog import sync_documents
+    doc = {"codigo": "1", "oficina_id": 7, "disponible_prop360": True,
+        "ultima_version_at": datetime.now(timezone.utc).isoformat(),
+        "estado": {"estado_prop360": "Activa", "disponible_prop360": True},
+        "tipo_operacion": {"venta": True,
+            "precio_venta": {"moneda_publicada": "CLP", "precio_clp": 150_000_000}},
+        "ubicacion": {"region": "Región Metropolitana", "comuna": "Maipú"},
+        "metadata": {"tipo_propiedad": "CASA"},
+        "caracteristicas": {"dormitorios": 3}, "observaciones": {"titulo": "Casa cartera"}}
+    sync_documents(catalog, [doc], expected_count=1)
 
     demand = DemandStore(tmp_path / "demand.sqlite")
     create_request(demand)
@@ -502,7 +509,7 @@ def test_21_operational_engine_hides_legacy_portals_and_reuses_loaded_cache(tmp_
         device="cpu", allow_model_download=False, batch_size=2, reranker_batch_size=2, rerank_pool=10)
     engine = engine_module.DesktopEngine(args)
     first = engine.reload()
-    assert set(engine.rows) == {"procasa-active", "external:yapo:9876543"}
+    assert set(engine.rows) == {"procasa:1:venta", "external:yapo:9876543"}
     assert engine.model_component_loads == 2 and engine.index_build_count == 1
     encoder = engine.embedder
     encoded = encoder.calls

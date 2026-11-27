@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date
 import json
 import msvcrt
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -23,19 +23,8 @@ RERANKER_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 
 
 def app_args(catalog: Path, cache: Path, history: Path, device: str, verification: Path,
-             demand: Path, yapo_certification: Path, demand_config: dict):
-    rate = demand_config.get("uf_conversion_rate_clp")
-    rate_date = demand_config.get("uf_conversion_date")
-    conversion = None
-    if rate and rate_date and demand_config.get("uf_conversion_source") == "SII":
-        try:
-            parsed_date = date.fromisoformat(str(rate_date))
-            max_age = max(0, min(30, int(demand_config.get("uf_conversion_max_age_days", 7))))
-            age_days = (date.today() - parsed_date).days
-            if float(rate) > 0 and 0 <= age_days <= max_age:
-                conversion = {"rate": float(rate), "date": str(rate_date), "source": "SII"}
-        except (TypeError, ValueError):
-            conversion = None
+             demand: Path, yapo_certification: Path, demand_config: dict,
+             uf_conversion: dict | None = None):
     return argparse.Namespace(
         catalog=catalog, cache=cache, history=history, verification=verification,
         demand_path=demand, archive_path=RESULTS / "property_catalog_archive_v2.sqlite",
@@ -47,7 +36,8 @@ def app_args(catalog: Path, cache: Path, history: Path, device: str, verificatio
         yapo_max_pages=int(demand_config.get("yapo_max_pages", 2)),
         yapo_max_seconds=int(demand_config.get("yapo_max_seconds", 600)),
         yapo_max_attempts=int(demand_config.get("yapo_max_attempts", 2)),
-        uf_conversion=conversion,
+        uf_conversion=uf_conversion,
+        procasa_source_max_age_days=max(1, min(3650, int(demand_config.get("procasa_source_max_age_days", 180)))),
         yapo_script=ROOT / "scraper_yapo" / "scraping_yapo_proxys_yapo.py",
         yapo_certification=yapo_certification,
         model="BAAI/bge-m3", revision=EMBEDDING_REVISION,
@@ -114,8 +104,6 @@ def wait_for_existing_instance(url: str, *, open_browser: bool):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     default_catalog = RESULTS / "catalog_operativo.db"
-    if not default_catalog.is_file():
-        default_catalog = RESULTS / "catalog_desktop.json"
     parser.add_argument("--catalog", type=Path, default=default_catalog)
     parser.add_argument("--cache", type=Path, default=RESULTS / "benchmark-20261126-variants" / "bge_m3_reranker" / "cache" / "bge_m3_reranker-cuda.sqlite")
     parser.add_argument("--history", type=Path, default=RESULTS / "search_history.sqlite")
@@ -129,6 +117,7 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     demand_config = {"minimum_alternatives": 5, "coverage_ttl_hours": 24, "reverify_hours": 24,
+        "procasa_source_max_age_days": 180,
         "yapo_enabled": False, "yapo_max_results": 30, "yapo_max_pages": 2,
         "yapo_max_seconds": 600, "yapo_max_attempts": 2}
     if args.demand_config.is_file():
@@ -140,9 +129,28 @@ def main():
             parser.error(f"Configuración local de demanda inválida: {exc}")
     if not (1 <= args.port <= 65535) or not args.catalog.is_file() or not args.cache.is_file():
         parser.error("Puerto o rutas locales inválidas; comprueba el catálogo y la caché existentes.")
+    try:
+        with args.catalog.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\0":
+                parser.error(f"{args.catalog} no es SQLite. Se rechaza el JSON antiguo: sincroniza o restaura catalog_operativo.db.")
+        catalog_uri = f"file:{args.catalog.resolve().as_posix()}?mode=ro"
+        with sqlite3.connect(catalog_uri, uri=True, timeout=5) as db:
+            integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+            has_catalog = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='procasa_properties'").fetchone()
+            if integrity != "ok" or not has_catalog:
+                parser.error(f"SQLite operativo no íntegro o sin tablas PROCASA (integrity_check={integrity}). No se cargará otro catálogo.")
+    except sqlite3.Error as exc:
+        parser.error(f"No se pudo abrir el catálogo SQLite indicado; no se usará JSON: {exc}")
     paths = [args.catalog.resolve(), args.cache.resolve(), args.history.resolve(), args.verification.resolve(), args.demand.resolve()]
     if len(set(paths)) != 5:
         parser.error("Catálogo, caché, historial, verificación y demanda deben ser rutas distintas.")
+    sys.path.insert(0, str(ROOT))
+    from chatbot.local_property_search_uf import load_or_refresh_sii_uf
+    uf_conversion = load_or_refresh_sii_uf(args.history)
+    if uf_conversion:
+        print(f"UF vigente SII: {uf_conversion['rate']:,.2f} CLP al {uf_conversion['date']} · {uf_conversion['source_url']}", flush=True)
+    else:
+        print("UF SII no disponible para la fecha local de hoy; las conversiones UF/CLP quedarán pendientes.", flush=True)
     os.environ.setdefault("HF_HOME", str(HF_HOME))
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -178,7 +186,7 @@ def main():
         from chatbot.local_property_search_web import create_default_app
         import uvicorn
         app = create_default_app(app_args(args.catalog, args.cache, args.history, args.device, args.verification,
-                                          args.demand, args.yapo_certification, demand_config))
+                                          args.demand, args.yapo_certification, demand_config, uf_conversion))
         config = uvicorn.Config(app, host="127.0.0.1", port=args.port, reload=False,
                                 access_log=False, log_level="info", server_header=False)
         server = uvicorn.Server(config)

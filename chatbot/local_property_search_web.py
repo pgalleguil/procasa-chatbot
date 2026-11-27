@@ -119,6 +119,14 @@ def _resolved_review_reasons(candidate: dict, verification: dict, price_verified
 
 
 def _commercially_verified(candidate: dict, verification: dict, price_verified: bool, budget_ok: bool) -> bool:
+    if str(candidate.get("source_type") or "").casefold() == "procasa":
+        # Internal recommendations rely on the independent Prop360 availability
+        # and price evidence. The public page check is informational for PROCASA.
+        return bool(candidate.get("internal_available") is True
+                    and candidate.get("internal_availability_state") == "AVAILABLE_PER_PROP360"
+                    and candidate.get("source_update_fresh") is True
+                    and price_verified and budget_ok is True
+                    and not _resolved_review_reasons(candidate, verification, price_verified))
     return bool(verification.get("identity_verified") and price_verified and budget_ok
                 and not _resolved_review_reasons(candidate, verification, price_verified))
 
@@ -443,7 +451,10 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
             matched.append("Tipo: " + card["property_type"])
         price = normalized_price_clp(original)
         if price is not None:
-            if original.get("price_valid") is True and original.get("last_price_verified_at"):
+            if (original.get("price_valid") is True
+                    and (original.get("last_price_verified_at")
+                         or str(original.get("source_type") or "").casefold() == "procasa"
+                         and original.get("source_update_fresh") is True)):
                 matched.append("Precio registrado dentro del rango")
             else:
                 matched.append("Precio publicado; validación pendiente")
@@ -554,9 +565,14 @@ class SearchRuntime:
                                 "message": "Cargando BGE-M3, Cross-Encoder y catálogo local…", "error": None})
         try:
             rows, signature, unchanged = self.engine.reload(progress=self._progress)
+            catalog_report = getattr(self.engine, "catalog_report", {}) or {}
+            engine_args = getattr(self.engine, "args", None)
             with self.lock:
                 self.status.update({"phase": "ready", "percent": 100, "ready": True,
                                     "rows": rows, "signature": signature, "unchanged": unchanged,
+                                    "catalog_source": catalog_report.get("source"),
+                                    "catalog_last_successful_sync_at": catalog_report.get("last_successful_sync_at"),
+                                    "catalog_source_max_age_days": getattr(engine_args, "procasa_source_max_age_days", 180),
                                     "message": "Buscador listo · BGE-M3 + Cross-Encoder + BM25",
                                     "error": None})
             self._gpu_status()
@@ -648,15 +664,28 @@ class SearchRuntime:
         for candidate in candidates:
             key = candidate["listing_key"]
             original = self.engine.rows[key]
-            verification = self.verifier.verify(original)
+            is_procasa = str(original.get("source_type") or "").casefold() == "procasa"
+            # Internal availability is backed by Prop360. A public portal check
+            # is informational and must not delay or gate PROCASA recommendations.
+            verification = (self.verifier.cached_status(original) if is_procasa
+                            else self.verifier.verify(original))
             verification_by_key[key] = verification
             checked += 1
             counts[verification["status"]] += 1
             detail = verification.get("detail") or verification["status"]
             progress(checked, max(1, len(candidates)), f"{verification.get('source_portal')} · {detail}")
-            if verification["status"] in {"REMOVED", "EXPIRED"}:
+            if verification["status"] in {"REMOVED", "EXPIRED"} and not is_procasa:
                 continue
             candidate["ad_status"] = verification["status"]
+            candidate["public_listing_status"] = verification["status"]
+            candidate["public_listing_checked_at"] = verification.get("checked_at")
+            candidate["publication_state"] = original.get("publication_state", "UNKNOWN")
+            candidate["internal_availability_state"] = original.get(
+                "internal_availability_state", original.get("availability_state"))
+            candidate["internal_available"] = original.get("internal_available") is True
+            candidate["source_updated_at"] = original.get("source_updated_at")
+            candidate["source_update_field"] = original.get("source_update_field")
+            candidate["source_update_fresh"] = original.get("source_update_fresh")
             candidate["last_verified_at"] = verification.get("checked_at")
             candidate["verification_detail"] = detail
             candidate["verification_http_status"] = verification.get("http_status")
@@ -664,7 +693,7 @@ class SearchRuntime:
             candidate["current_price_value"] = verification.get("price_value")
             candidate["current_price_currency"] = verification.get("price_currency")
             row_for_display = dict(original)
-            if verification.get("identity_verified"):
+            if verification.get("identity_verified") and not is_procasa:
                 candidate["url"] = verification.get("final_url") or candidate.get("url")
                 candidate["photos"] = verification.get("photos") or []
                 if verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}:
@@ -683,9 +712,19 @@ class SearchRuntime:
             display_rows[key] = row_for_display
             live_clp = normalized_price_clp(row_for_display)
             budget_ok, budget_reason = price_in_profile_range(row_for_display, profile)
-            price_verified = (verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}
-                              and verification.get("price_value") is not None
-                              and verification.get("price_currency") in {"CLP", "UF"})
+            if is_procasa:
+                price_verified = (original.get("price_valid") is True
+                                  and original.get("source_update_fresh") is True
+                                  and budget_ok is True)
+                candidate["price_status"] = ("PRICE_VALID_PER_PROP360" if price_verified
+                                              else original.get("price_status") or "PRICE_PENDING")
+                candidate["price_verified"] = price_verified
+                candidate["price_conversion_date"] = original.get("price_conversion_date")
+                candidate["price_conversion_source"] = original.get("price_conversion_source")
+            else:
+                price_verified = (verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}
+                                  and verification.get("price_value") is not None
+                                  and verification.get("price_currency") in {"CLP", "UF"})
             if price_verified and budget_ok is False:
                 counts["PRICE_OUT_OF_RANGE"] += 1
                 continue
@@ -695,7 +734,7 @@ class SearchRuntime:
             candidate["price_verified"] = price_verified
             if budget_reason == "PRICE_CURRENCY_COMPARISON_UNKNOWN":
                 candidate["review_reasons"] = list(candidate.get("review_reasons") or []) + [budget_reason]
-            candidate["photos"] = verification.get("photos") or _photo_urls(original)
+            candidate["photos"] = candidate.get("photos") or verification.get("photos") or _photo_urls(original)
             candidate["review_reasons"] = _resolved_review_reasons(candidate, verification, price_verified)
             candidate["commercially_verified"] = _commercially_verified(
                 candidate, verification, price_verified, budget_ok)
@@ -722,15 +761,19 @@ class SearchRuntime:
         for card in safe_result["results"]:
             verification = verification_by_key.get(card["listing_key"], {})
             card["ad_status"] = verification.get("status", "PENDING")
+            card["public_listing_status"] = verification.get("status", "PENDING")
+            card["public_listing_checked_at"] = verification.get("checked_at")
             card["last_verified_at"] = verification.get("checked_at")
             card["verification_detail"] = verification.get("detail")
             card["verification_http_status"] = verification.get("http_status")
-            card["price_status"] = verification.get("price_status", "PRICE_PENDING")
-            card["price_verified"] = verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}
+            if str(card.get("source_type") or "").casefold() != "procasa":
+                card["price_status"] = verification.get("price_status", "PRICE_PENDING")
+                card["price_verified"] = verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}
             card["commercially_verified"] = bool(card.get("commercially_verified"))
             if verification.get("photos"):
                 card["photos"] = verification["photos"]
-            if verification.get("identity_verified") and verification.get("final_url"):
+            if (str(card.get("source_type") or "").casefold() != "procasa"
+                    and verification.get("identity_verified") and verification.get("final_url")):
                 card["url"] = verification["final_url"]
         safe_result["verification_elapsed_ms"] = round((time.perf_counter() - verification_started) * 1000)
         search_id = uuid.uuid4().hex
@@ -1056,6 +1099,17 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
 
     @app.get("/api/status")
     async def status():
+        catalog_report = getattr(runtime.engine, "catalog_report", {}) or {}
+        engine_args = getattr(runtime.engine, "args", None)
+        catalog_sync = catalog_report.get("last_successful_sync_at")
+        catalog_age_hours = None
+        if catalog_sync:
+            try:
+                parsed_sync = datetime.fromisoformat(str(catalog_sync).replace("Z", "+00:00"))
+                if parsed_sync.tzinfo is not None:
+                    catalog_age_hours = round(max(0, (datetime.now(timezone.utc) - parsed_sync.astimezone(timezone.utc)).total_seconds()) / 3600, 1)
+            except ValueError:
+                pass
         with runtime.lock:
             return {**runtime.status,
                     "active_jobs": sum(j["status"] in {"queued", "running"} for j in runtime.jobs.values()),
@@ -1067,6 +1121,13 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
                     "minimum_alternatives": runtime.minimum_alternatives,
                     "yapo_enabled": runtime.yapo_enabled,
                     "procasa_readonly_sync_configured": bool(os.environ.get("MONGODB_READONLY_URI")),
+                    "catalog": {"path": str(Path(engine_args.catalog).resolve()) if engine_args and getattr(engine_args, "catalog", None) else None,
+                                "source": catalog_report.get("source"),
+                                "properties": catalog_report.get("properties"),
+                                "last_successful_sync_at": catalog_sync,
+                                "age_hours": catalog_age_hours,
+                                "source_max_age_days": getattr(engine_args, "procasa_source_max_age_days", 180)},
+                    "uf_conversion": runtime.uf_conversion,
                     "yapo_certification": (runtime.yapo_adapter.certification() if runtime.yapo_adapter else {"certified": False, "reason": "Adaptador no configurado"}),
                     "offline_mode": True, "portal_verification": "HTTP público de solo lectura",
                     "mongo": "sin conexión"}
@@ -1254,7 +1315,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
         if catalog_path.suffix.casefold() not in {".db", ".sqlite", ".sqlite3"}:
             raise HTTPException(409, "La sincronización PROCASA requiere --catalog apuntando a catalog_operativo.db.")
         if not os.environ.get("MONGODB_READONLY_URI"):
-            raise HTTPException(409, "Configura MONGODB_READONLY_URI con un usuario de rol read limitado a URLS.")
+            raise HTTPException(409, "Configura MONGODB_READONLY_URI con un rol personalizado que permita solo find en URLS.universo_cartera_prop360.")
         with runtime.lock:
             if any(j["status"] in {"queued", "running"} for j in runtime.jobs.values()):
                 raise HTTPException(409, "El motor ya está procesando una tarea.")

@@ -17,7 +17,7 @@ import webbrowser
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chatbot.local_property_search import (LocalPropertyIndex, SOURCE_GROUP_LABELS, deduplicate_property_rows,
-    property_source_group, public_text, validate_profile)
+    property_source_group, public_text, public_value, validate_profile)
 from chatbot.local_embedding_cache import EmbeddingCache, model_namespace
 from scripts.run_local_property_search import LocalEmbeddings, LocalReranker
 
@@ -28,7 +28,9 @@ REASONS = {"PRICE_UNKNOWN":"Precio ausente", "PRICE_UNVERIFIED":"Precio no valid
            "LOCATION_REVIEW_REQUIRED":"Ubicación por verificar", "EXTERNAL_HUMAN_VERIFICATION":"Anuncio externo: autorización y vigencia pendientes",
            "COMMUNE_UNKNOWN":"Comuna no verificada",
            "AVAILABILITY_UNKNOWN":"Disponibilidad desconocida", "LAST_PRICE_VERIFIED_AT_STALE":"Precio sin verificación reciente",
-           "LAST_AVAILABILITY_VERIFIED_AT_STALE":"Disponibilidad sin verificación reciente"}
+           "LAST_AVAILABILITY_VERIFIED_AT_STALE":"Disponibilidad sin verificación reciente",
+           "AVAILABILITY_SOURCE_STALE":"Disponibilidad Prop360 con fecha antigua",
+           "AVAILABILITY_SOURCE_DATE_UNKNOWN":"Prop360 no informa fecha de actualización"}
 FEATURE_LABELS = {
     "piscina":"Piscina", "patio":"Patio", "has_patio":"Patio", "terraza":"Terraza",
     "has_terrace":"Terraza", "has_balcony":"Balcón", "balcon":"Balcón", "bodega":"Bodega",
@@ -39,7 +41,7 @@ FEATURE_LABELS = {
     "has_party_room":"Sala de eventos", "has_common_laundry":"Lavandería común",
     "with_laundry_connection":"Conexión para lavadora", "has_guest_parking":"Estacionamiento de visitas",
     "walkincloset":"Walk-in closet", "orientacion":"Orientación", "ascensores":"Ascensores",
-    "jardinformado":"Jardín", "banovisita":"Baño de visitas", "cocina":"Cocina",
+    "jardinformado":"Jardín", "banovisita":"Baño de visitas", "bano_visita":"Baño de visitas", "cocina":"Cocina",
     "has_tap_water":"Agua potable", "has_closet":"Clóset", "has_internet_access":"Internet",
     "has_dinning_room":"Comedor", "has_electric_light":"Electricidad", "lavadero":"Lavadero",
     "has_natural_gas":"Gas natural", "recepcion":"Recepción", "with_gated_community":"Condominio cerrado",
@@ -64,6 +66,8 @@ def display_features(features):
     if isinstance(features, dict):
         parts = []
         for key, value in features.items():
+            if value is False or (isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0):
+                continue
             text = value_text(value)
             if text:
                 parts.append(f"{label(key)}: {text}")
@@ -117,8 +121,17 @@ def classify_result(item, verified):
     incomplete = any(r in {"LOCATION_REVIEW_REQUIRED", "COMMUNE_UNKNOWN"} or r.startswith("UNKNOWN_") for r in reasons)
     fit = "Precio por verificar" if price_pending else (
         "Datos obligatorios pendientes" if incomplete else "Cumple filtros registrados")
+    if str(item.get("source_type") or "").casefold() == "procasa":
+        if item.get("internal_available") and item.get("source_update_fresh"):
+            status = "Disponible según cartera PROCASA (Prop360)"
+        elif item.get("internal_availability_state") == "AVAILABLE_PER_PROP360":
+            status = "Prop360 la marca disponible; actualización pendiente de revisar"
+        else:
+            status = "Disponibilidad interna pendiente de confirmación"
+    else:
+        status = "Publicación verificada" if verified else "Por verificar — no ofrecer aún"
     return {"ajuste": fit,
-            "estado": "Verificación registrada" if verified else "Por verificar — no ofrecer aún",
+            "estado": status,
             "motivos":[REASONS.get(r, "Falta " + LABELS.get(r[8:].lower(), r)) if r.startswith("UNKNOWN_") else REASONS.get(r,r) for r in reasons]}
 
 def result_rows(result, catalog):
@@ -133,6 +146,8 @@ def result_rows(result, catalog):
                          "rank":rank, "grupo":group,
                          "source_group":property_source_group(original),
                          "source_group_label":SOURCE_GROUP_LABELS[property_source_group(original)],
+                         "procasa_office":public_text(original.get("procasa_office")),
+                         "procasa_office_evidence":public_value(original.get("procasa_office_evidence")),
                          "title":public_text(original.get("title") or original.get("property_type")),
                          "property_type":public_text(original.get("property_type")),
                          "operation":public_text(original.get("operation")),
@@ -169,6 +184,7 @@ class DesktopEngine:
         self.cache = None
         self.model_component_loads = 0
         self.index_build_count = 0
+        self.catalog_report = {}
 
     def reload(self, progress=None):
         args = self.args
@@ -177,9 +193,19 @@ class DesktopEngine:
         raw = args.catalog.read_bytes()
         import hashlib
         sqlite_catalog = raw.startswith(b"SQLite format 3\0")
+        if getattr(args, "operational_search", False) and not sqlite_catalog:
+            raise ValueError(
+                f"Catálogo operativo inválido: {args.catalog} no es SQLite. "
+                "No se usará automáticamente el JSON histórico; restaura o sincroniza catalog_operativo.db."
+            )
         if sqlite_catalog:
-            from chatbot.local_procasa_catalog import search_rows
-            rows = search_rows(args.catalog)
+            from chatbot.local_procasa_catalog import catalog_stats, search_rows
+            rows = search_rows(
+                args.catalog,
+                uf_conversion=getattr(args, "uf_conversion", None),
+                source_max_age_days=getattr(args, "procasa_source_max_age_days", 180),
+            )
+            self.catalog_report = catalog_stats(args.catalog)
             # Hash the normalized SQLite contents below, not the whole database
             # file: SQLite page/WAL bookkeeping can change without a catalog edit.
             signature_material = b"sqlite-catalog-v1"
@@ -217,6 +243,7 @@ class DesktopEngine:
                 # Observation time changes on read and must not rebuild an
                 # otherwise identical index or trigger embedding work.
                 stable.pop("source_observed_at", None)
+                stable.pop("source_update_age_days", None)
             signature_rows.append(stable)
         if not sqlite_catalog:
             signature_material = raw

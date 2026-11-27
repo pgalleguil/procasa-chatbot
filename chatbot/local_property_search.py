@@ -24,7 +24,6 @@ SOURCE_GROUP_LABELS = {
     "other_broker": "Otras corredoras",
     "unclassified": "Anunciantes sin clasificación",
 }
-BROKERS = {"CORREDOR_SEGURO", "CORREDOR_PROBABLE", "BROKER_CONFIRMED"}
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 _CHILEAN_PHONE = re.compile(
     r"(?<!\d)(?:\+?56[\s().-]*)?(?:9[\s().-]*\d{4}[\s().-]?\d{4}|"
@@ -315,9 +314,11 @@ def _feature_reason(prefix, term):
 
 def filter_property(profile, row, now):
     """Hard mismatches are excluded; unknown evidence stays in review only."""
-    if row.get("human_veto") or row.get("classification_state") in BROKERS:
+    if row.get("human_veto"):
         return "excluded", ["COMMERCIAL_VETO"]
-    if row.get("published") is False or row.get("operational_state") in {"REMOVED", "NOT_AVAILABLE"}:
+    is_procasa = fold(row.get("source_type")) == "procasa"
+    if ((not is_procasa and row.get("published") is False)
+            or row.get("operational_state") in {"REMOVED", "NOT_AVAILABLE"}):
         return "excluded", ["NOT_AVAILABLE"]
     if fold(row.get("operation")) != fold(profile["operation"]):
         return "excluded", ["OPERATION"]
@@ -356,7 +357,9 @@ def filter_property(profile, row, now):
     if row.get("price_currency") in {"CLP", "UF"} or number(row.get("price_clp")) or number(row.get("price_uf")):
         if row.get("price_valid") is not True:
             missing.append("PRICE_UNVERIFIED")
-        elif not _recent(row.get("last_price_verified_at"), 48, now):
+        elif is_procasa and row.get("source_update_fresh") is not True:
+            missing.append("PRICE_STALE")
+        elif not is_procasa and not _recent(row.get("last_price_verified_at"), 48, now):
             missing.append("PRICE_STALE")
     else:
         missing.append("PRICE_UNKNOWN")
@@ -406,14 +409,15 @@ def filter_property(profile, row, now):
             distance = 6371000 * 2 * math.asin(math.sqrt(min(1, max(0, h))))
             if distance > radius:
                 return "excluded", ["OUTSIDE_RADIUS"]
-    if row.get("source_type") != "PROCASA":
+    if not is_procasa:
         missing.append("EXTERNAL_HUMAN_VERIFICATION")
     else:
-        if row.get("operational_state") != "ACTIVE":
+        if (row.get("operational_state") != "ACTIVE"
+                or row.get("internal_availability_state", row.get("availability_state")) != "AVAILABLE_PER_PROP360"
+                or row.get("internal_available") is not True):
             missing.append("AVAILABILITY_UNKNOWN")
-        for field in ("last_price_verified_at", "last_availability_verified_at"):
-            if not _recent(row.get(field), 48, now):
-                missing.append(field.upper() + "_STALE")
+        if row.get("source_update_fresh") is not True:
+            missing.append("AVAILABILITY_SOURCE_STALE" if row.get("source_updated_at") else "AVAILABILITY_SOURCE_DATE_UNKNOWN")
     return ("review", missing) if missing else ("compatible", [])
 
 def validate_profile(profile):
@@ -537,9 +541,19 @@ class LocalPropertyIndex:
             score = (1 / (60 + lex_rank[i]) if i in lex_rank else 0) + (1 / (60 + dense_rank[i]) if i in dense_rank else 0)
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
                 "source_group": property_source_group(row),
+                "internal_availability_state": row.get("internal_availability_state", row.get("availability_state")),
+                "internal_available": row.get("internal_available") is True,
+                "source_update_fresh": row.get("source_update_fresh"),
+                "source_update_age_days": row.get("source_update_age_days"),
+                "source_updated_at": row.get("source_updated_at"),
+                "source_update_field": row.get("source_update_field"),
+                "publication_state": row.get("publication_state"),
+                "published": row.get("published"),
                 "url": public_url(row.get("canonical_url")), "price_clp": normalized_price_clp(row),
                 "price_uf": row.get("price_uf"), "price_currency": row.get("price_currency"),
+                "price_valid": row.get("price_valid"), "price_status": row.get("price_status"),
                 "price_conversion_date": row.get("price_conversion_date"),
+                "price_conversion_source": row.get("price_conversion_source"),
                 "price_conversion_uf_clp": row.get("price_conversion_uf_clp"),
                 "attributes": {key: number((row.get("attributes") or {}).get(key))
                                for key in ATTRIBUTES

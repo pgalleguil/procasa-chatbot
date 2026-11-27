@@ -9,6 +9,8 @@ def row(key, **kwargs):
     return dict({"listing_key": key, "source_type": "PROCASA", "operation": "VENTA",
         "commune": "Maipu", "property_type": "CASA", "price_clp": 95_000_000,
         "price_valid": True, "published": True, "operational_state": "ACTIVE",
+        "internal_available": True, "internal_availability_state": "AVAILABLE_PER_PROP360",
+        "source_update_fresh": True, "source_updated_at": NOW.isoformat(),
         "last_price_verified_at": NOW, "last_availability_verified_at": NOW,
         "attributes": {"bedrooms": 3}, "description": "casa"}, **kwargs)
 
@@ -25,9 +27,9 @@ def test_hard_filters_and_unknowns():
             row("external", source_type="EXTERNAL"), row("broker", classification_state="CORREDOR_SEGURO"),
             row("good")]
     r = LocalPropertyIndex(rows).search(PROFILE, now=NOW)
-    assert r["compatible_count"] == 1
+    assert r["compatible_count"] == 2
     assert r["review_count"] == 2
-    assert r["excluded"] == {"OVER_BUDGET": 1, "MINIMUM_BEDROOMS": 1, "COMMERCIAL_VETO": 1}
+    assert r["excluded"] == {"OVER_BUDGET": 1, "MINIMUM_BEDROOMS": 1}
 
 
 def test_external_with_unknown_publication_stays_in_review():

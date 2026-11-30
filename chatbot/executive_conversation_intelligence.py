@@ -507,7 +507,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     }
 
 
-REPORTING_VERSION = "commercial_funnel_v1"
+REPORTING_VERSION = "commercial_funnel_v2"
 
 
 def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
@@ -526,15 +526,27 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         except (ValueError, TypeError, OverflowError):
             return None
 
+    # MongoDB BSON continuity timestamps are stored in UTC.
+    if isinstance(capture_start, datetime) and capture_start.tzinfo is None:
+        capture_start = capture_start.replace(tzinfo=timezone.utc)
     cutoff = dt(capture_start)
     scoped = [m for m in _ordered(executive_turns) if cutoff is None or dt(m["timestamp"]) >= cutoff]
     agents = [m for m in scoped if m["actor_type"] == "human_agent"]
     customers = [m for m in scoped if m["actor_type"] == "customer"]
-    responded = bool(agents and any(dt(c["timestamp"]) > dt(agents[0]["timestamp"]) for c in customers))
+    hot = [m for m in executive_turns if isinstance(m, dict)
+           and m.get("actor_type") == "automation" and m.get("automatic") is True
+           and m.get("channel") == "executive_whatsapp" and m.get("source") == "crm_hot_auto_api"
+           and m.get("provider_message_id") and m.get("provider_echo_message_id")
+           and dt(m.get("timestamp")) and (cutoff is None or dt(m["timestamp"]) >= cutoff)]
+    outgoing = agents + hot
+    first_out = min((dt(m["timestamp"]) for m in outgoing), default=None)
+    responded = bool(first_out and any(dt(c["timestamp"]) > first_out for c in customers))
     contact_state = ("RESPONDIO_EJECUTIVO" if responded else
-                     "CONTACTADO_SIN_RESPUESTA" if agents else
+                     "ENTRANTE_PREVIO_AL_CONTACTO" if outgoing and customers else
+                     "CONTACTADO_SIN_RESPUESTA" if outgoing else
                      "MENSAJE_ENTRANTE_SIN_GESTION" if customers else "SIN_CONTACTO_VERIFICADO")
     observations = []
+    portal_operations = set()
     def record(m, source, kind):
         stamp = dt(m.get("timestamp"))
         ref = m.get("provider_message_id") if source == "EXECUTIVE" else (m.get("message_id") or m.get("source_event_id"))
@@ -547,6 +559,8 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
             raw = str(m.get("content") or "")
             text = plain(raw)
             if source == "PORTAL":
+                for op in re.findall(r"tipo de operacion\s*:\s*(alquiler|arriendo|venta|compra)\b", text):
+                    portal_operations.add("ARRIENDO" if op in ("alquiler", "arriendo") else "VENTA")
                 parts = raw.split("[Mensaje del cliente]", 1)
                 if len(parts) == 2:
                     raw = parts[1]
@@ -590,7 +604,7 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
     pending_promise = None
     if kind not in restricted:
         for m in agents:
-            if re.search(r"\b(?:voy a buscar|voy buscar|buscare|le envio lo solicitado|le enviare|se las envio|se las enviare|voy a consultar|le confirmare)\b", plain(m.get("content"))):
+            if re.search(r"\b(?:voy a buscar|voy buscar|buscare|le envio lo solicitado|le enviare|se las envio|se las enviare|se los envio|se los enviare|voy a consultar|le confirmare|lo conversare con el propietario|le dare una respuesta|apenas tenga respuesta le escribo)\b", plain(m.get("content"))):
                 pending_promise = m
         if pending_promise:
             after = [m for m in agents if dt(m["timestamp"]) > dt(pending_promise["timestamp"])]
@@ -614,20 +628,56 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         "REQUISITOS_TECNICOS": "REQUISITOS_TECNICOS",
         "CRITERIOS_PORTAL": "CRITERIOS_PORTAL_REGISTRADOS",
     }
-    if pending_promise:
+    # Reporting-only evidence of an offered operation mismatch.
+    mismatch = False
+    if len(portal_operations) == 1 and agents:
+        offered = re.search(r"\b(?:en|de) (venta|arriendo)\b", plain(agents[0].get("content")))
+        if offered:
+            mismatch = offered.group(1).upper() not in portal_operations
+    visit_evidence = [x for x in observations if x[2] == "ASK_VISIT"]
+    visit_milestone = "SOLICITADA" if visit_evidence else None
+    visit_refs = []
+    confirmed = [m for m in agents if re.search(
+        r"\b(?:confirmad[oa]|nos vemos|seria la visita|la visita sera)\b.{0,50}\b\d{1,2}[.:]\d{2}\b",
+        plain(m.get("content")))]
+    if confirmed and visit_evidence:
+        visit_milestone = "COORDINADA_POR_CHAT"
+        visit_refs = [str(m["provider_message_id"]) for m in confirmed[-2:]]
+    arrivals_agent = [m for m in agents if re.fullmatch(r"(?:ya )?llegue[.! ]*", plain(m.get("content")))]
+    arrivals_customer = [m for m in customers if re.fullmatch(r"(?:ya )?llegue[.! ]*", plain(m.get("content")))]
+    if confirmed and arrivals_agent and arrivals_customer and abs(
+            (dt(arrivals_agent[-1]["timestamp"]) - dt(arrivals_customer[-1]["timestamp"])).total_seconds()) <= 3600:
+        visit_milestone = "LLEGADA_OBSERVADA"
+        visit_refs += [str(arrivals_agent[-1]["provider_message_id"]), str(arrivals_customer[-1]["provider_message_id"])]
+    silence_count = len({m.get("provider_message_id") for m in scoped
+                         if m.get("source") == "crm_exec_silence_api" and m.get("provider_echo_message_id")})
+    if mismatch and kind not in restricted:
+        situation = "OPERACION_NO_COMPATIBLE"
+    elif pending_promise:
         situation = "GESTION_PROMETIDA_POR_VERIFICAR"
+    elif contact_state == "CONTACTADO_SIN_RESPUESTA" and silence_count >= 3 and not kind:
+        situation = "SEGUIMIENTO_AGOTADO"
     elif kind:
         situation = categories.get(kind, (summary.get("executive_management") or {}).get("case_type") or "REVISAR_INTENCION")
     elif customers:
         situation = "RESPUESTA_SIN_INTENCION_DETERMINADA"
     else:
         situation = contact_state
-    responsible = ("REVISAR_EJECUTIVO" if pending_promise or kind in {"ASK_ALTERNATIVES","ASK_INFO","ASK_VISIT","ASK_CONTACT","SEARCH_UPDATED","REQUISITOS_TECNICOS","OBJECION_PRECIO"}
+    responsible = ("REVISAR_EJECUTIVO" if mismatch or pending_promise or kind in {"ASK_ALTERNATIVES","ASK_INFO","ASK_VISIT","ASK_CONTACT","SEARCH_UPDATED","REQUISITOS_TECNICOS","OBJECION_PRECIO"}
                    else "NO_INSISTIR" if kind in restricted
                    else "CLIENTE" if contact_state == "CONTACTADO_SIN_RESPUESTA"
                    else "REVISAR")
+    if kind in restricted:
+        responsible = "NO_INSISTIR"
+    elif situation == "SEGUIMIENTO_AGOTADO":
+        responsible = "NO_INSISTIR"
+    elif latest and latest[1] == "PORTAL" and outgoing and not responded and not mismatch and not pending_promise:
+        responsible = "CLIENTE"
     return {
         "version": REPORTING_VERSION, "contact_state": contact_state,
+        "need_signal": kind, "visit_milestone": visit_milestone,
+        "visit_evidence_refs": visit_refs, "accepted_silence_followups": silence_count,
+        "portal_operation_mismatch": mismatch,
         "commercial_situation": situation, "responsible_review": responsible,
         "capture_start": cutoff.isoformat() if cutoff else None,
         "capture_scope": "VERIFIED_EPOCH" if cutoff else "CAPTURED_TURNS_ONLY",

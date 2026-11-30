@@ -302,7 +302,17 @@ def enrich_batch_publisher_profiles(
         if profile_id:
             groups[profile_id].append(index)
     maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50))
-    ordered = sorted(groups, key=lambda profile_id: (-len(groups[profile_id]), profile_id))
+    # Resolve ambiguous commercial identities before spending the limited
+    # profile budget on advertisers already classified with strong evidence.
+    def profile_priority(profile_id: str) -> tuple[int, int, str]:
+        indexes = groups[profile_id]
+        uncertain = sum(
+            str((records[index].get("classification") or {}).get("state") or "").upper() == "INCIERTO"
+            for index in indexes
+        )
+        return (-uncertain, -len(indexes), profile_id)
+
+    ordered = sorted(groups, key=profile_priority)
     cache: dict[str, dict[str, Any]] = {}
     looked_up = 0
     attempted = 0

@@ -18,7 +18,8 @@ import requests
 from config import Config
 from .executive_silence_policy import evaluate_silence, _time, next_followup_slot, WAIT_MINUTES, has_pending_commitment, sequence_due, _plain, expects_customer_reply
 from .business_calendar import add_business_minutes, as_chile, CHILE, is_business_day
-from .executive_silence_llm import draft_followup, initial_recovery_draft, verified_initial_stage_fallback
+from .executive_silence_llm import (draft_followup, initial_recovery_draft,
+    verified_initial_stage_fallback, finalize_followup_copy)
 from .executive_capture_continuity import continuity_since, record_status, recover_provider_continuity
 from .crm_executive_outbound import (OUTBOX, eligible_manual_session,
     verify_provider_sender_identity, OutboundBlocked)
@@ -248,7 +249,8 @@ def _first_stage_recovery_evidence_time(doc, job, now):
     if job.get("attempt", 1) != 1:
         return None
     local = as_chile(now)
-    if not is_business_day(local.date()) or not 9 <= local.hour < 10:
+    recovery_evening = job.get("draft_recovery_v6") is True and 18 <= local.hour < 20
+    if not is_business_day(local.date()) or not (9 <= local.hour < 10 or recovery_evening):
         return None
     anchor = next((m for m in doc.get("messages") or []
                    if isinstance(m, dict) and m.get("message_id") == job["anchor"]
@@ -598,7 +600,7 @@ def _dispatch_locked(db, job, doc, decision, *, now, post=None):
     session = info["session"]
     if str(session["session_id"]) != job["session"]:
         return "session_changed"
-    owner = db["usuarios"].find_one({"_id": session["user_oid"]}, {"telefono": 1})
+    owner = db["usuarios"].find_one({"_id": session["user_oid"]}, {"telefono": 1, "nombre": 1})
     verify_provider_sender_identity(session, expected_phone=(owner or {}).get("telefono"), force=True)
     status = _session_status(session)
     if status != "connected":
@@ -636,10 +638,10 @@ def _dispatch_locked(db, job, doc, decision, *, now, post=None):
         db[QUEUE].update_one({"_id": job["_id"], "lease": job["lease"]},
                              {"$set": {"draft_error": reason}})
         recovery_end = _recovery_until(job)
-        # Recover only technical failures, never an explicit model HOLD or
-        # a safety/context rejection. The original same-day recovery remains
+        # Recover invalid draft text via verified, independently constructed copy,
+        # never an explicit model HOLD or unavailable context. The original same-day recovery remains
         # compatible with the previously reviewed pilot.
-        retryable = reason in {"draft_incomplete", "draft_invalid", "draft_schema", "draft_format"}
+        retryable = reason in {"draft_incomplete", "draft_invalid", "draft_schema", "draft_format", "draft_unsafe_claim"}
         exceptional = (recovery_end is not None and now < recovery_end
                        and decision["scenario"] == "INITIAL_NO_REPLY"
                        and reason != "context_unavailable")
@@ -673,7 +675,7 @@ def _dispatch_locked(db, job, doc, decision, *, now, post=None):
             return "model_invalid"
         usage = {"version": "verified_stage_fallback_v1", "fallback_reason": type(exc).__name__}
     if text and any(isinstance(m, dict) and m.get("channel") == "executive_whatsapp"
-                    and _plain(m.get("content")) == _plain(text)
+                    and _plain(str(m.get("content") or "").split("\n\nSu contacto en PROCASA: ", 1)[0]) == _plain(text)
                     for m in doc.get("messages") or []):
         db[QUEUE].update_one({"_id": job["_id"], "lease": job["lease"]},
                              {"$set": {"draft_error": "draft_repeat"}})
@@ -683,6 +685,15 @@ def _dispatch_locked(db, job, doc, decision, *, now, post=None):
                                    "draft_decision": "DRAFT" if text else "HOLD"}})
     if not text:
         return "model_hold"
+    try:
+        text = finalize_followup_copy(db, doc, anchor, attempt=job.get("attempt", 1),
+                                      text=text, executive_name=(owner or {}).get("nombre"))
+    except ValueError:
+        text = None
+    if not text:
+        db[QUEUE].update_one({"_id": job["_id"], "lease": job["lease"]},
+                             {"$set": {"draft_error": "verified_copy_metadata_missing_or_invalid"}})
+        return "model_invalid"
     # Model latency must not allow a newly received message, CRM task,
     # permission revocation or expired send window to slip past the gate.
     now = datetime.now(timezone.utc)
@@ -893,11 +904,59 @@ def _record_incident(db, job, reason):
         logger.error("EXEC_SILENCE incident_write_failed=%s", type(exc).__name__)
 
 
+def _requeue_failed_drafts(db, now):
+    """One bounded recovery of pre-provider draft failures, never of HOLD or sends.
+
+    This does not authorize a message: normal dispatch rechecks inquiry,
+    chronology, customer closure, identity, continuity, and send window.
+    """
+    rows = db[QUEUE].find({
+        "state": "model_invalid", "phase": "pre_provider",
+        "draft_error": {"$in": ["draft_incomplete", "draft_invalid", "draft_schema",
+                                "draft_format", "draft_unsafe_claim", "APITimeoutError"]},
+        "claimed_at": {"$gte": now - timedelta(days=4)},
+        "draft_recovery_v6": {"$ne": True},
+        "lease": {"$exists": False},
+    }).limit(5)
+    for job in rows:
+        doc = db["leads"].find_one({"_id": job["lead_id"]})
+        phone = normalize_phone_strict((doc or {}).get("phone"))
+        if not phone or db[OUTBOX].find_one({"_id": _attempt_key(phone, job.get("attempt", 1))}, {"_id": 1}):
+            continue
+        # Avoid evaluating expired inquiry evidence at midday before the valid
+        # recovery window. The normal decision independently checks the original
+        # slot, authorization, and sequence; this does not grant permission.
+        due = now
+        local = as_chile(now)
+        if job.get("attempt", 1) == 1:
+            day = local.date()
+            if not is_business_day(day) or local.hour >= 20:
+                day += timedelta(days=1)
+                while not is_business_day(day):
+                    day += timedelta(days=1)
+                due = CHILE.localize(datetime(day.year, day.month, day.day, 9)).astimezone(timezone.utc)
+            elif local.hour < 9:
+                due = CHILE.localize(datetime(day.year, day.month, day.day, 9)).astimezone(timezone.utc)
+            elif 10 <= local.hour < 18:
+                due = next_followup_slot(now)
+        # A recovery is only a queue entry; the policy retains all timing gates.
+        db[QUEUE].update_one({
+            "_id": job["_id"], "state": "model_invalid", "phase": "pre_provider",
+            "draft_recovery_v6": {"$ne": True}, "lease": {"$exists": False},
+        }, {"$set": {"state": "pending", "reason": "draft_recovery_v6",
+                     "draft_recovery_v6": True, "due_at": due},
+            "$unset": {"draft_retry_count": "", "draft_error": ""}})
+
+
 def process_due(db, *, limit=3, now=None):
     if not enabled():
         return
     now = now or datetime.now(timezone.utc)
     _reconcile_accepted_sequences(db, now)
+    try:
+        _requeue_failed_drafts(db, now)
+    except Exception as exc:
+        logger.warning("EXEC_SILENCE draft_recovery_failure=%s", type(exc).__name__)
     # Do not retry a job leased during a crash: its dispatch may have succeeded.
     for _ in range(min(max(limit, 1), 5)):
         job = db[QUEUE].find_one_and_update({"state": "pending", "due_at": {"$lte": now}},

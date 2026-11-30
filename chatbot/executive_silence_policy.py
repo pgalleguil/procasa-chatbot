@@ -68,10 +68,11 @@ def expects_customer_reply(content, *, initial=True):
     """Shared pure check for scheduling preflight and final dispatch."""
     outbound = _plain(content)
     template_question = re.search(
-        r"¿(?:hay alguna informacion que necesites confirmar|tienes alguna consulta sobre la propiedad) o te gustaria coordinar una visita\?\s*$",
+        r"¿(?:hay alguna informacion que (?:necesites|necesite) confirmar|(?:tienes|tiene) alguna consulta sobre la propiedad) o (?:te|le) gustaria coordinar una visita\?",
         outbound)
     customer_question = bool(template_question and initial)
-    own_action_text = outbound[:template_question.start()] if customer_question else outbound
+    own_action_text = (outbound[:template_question.start()] + " " + outbound[template_question.end():]
+                       if customer_question else outbound)
     return bool((ASK.search(outbound) or customer_question) and not OWN_ACTION.search(own_action_text))
 
 

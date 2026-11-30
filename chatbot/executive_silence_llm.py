@@ -9,7 +9,7 @@ import re
 from .executive_silence_policy import _plain, _time
 from .executive_conversation_intelligence import _safe, _prompt_state
 
-VERSION = "silence_copy_llm_v5"
+VERSION = "silence_copy_llm_v6"
 MAX_TURNS = 12
 MAX_OFFICE_TURNS = 20
 OFFICE_SOURCES = {"", "office_whatsapp", "wasender_inbound", "whatsapp_inbound", "whatsapp", "chatbot"}
@@ -27,7 +27,7 @@ Si hay evidencia concreta de que el cliente espera una acción nuestra, pidió o
 momento, rechazó el contacto, cerró la búsqueda, o hay una visita, llamada u oferta
 pendiente, devuelve HOLD. La falta de respuesta por sí sola NO justifica HOLD.
 En INITIAL_NO_REPLY no supongas que la persona respondió o recibió el mensaje.
-Lee office_turns ANTES de turns. CLIENTE_OFICINA es el cliente hablando con el chatbot de oficina; CHATBOT_OFICINA es lo que ya se le informó. No confundas esos mensajes con una respuesta al ejecutivo. No inventes información del cliente ni tomes afirmaciones del chatbot como hechos actuales de la propiedad. Si ya dijo qué busca, usa esa información y pregunta solo por lo que falta; si no lo dijo, invítalo a contar sus necesidades.\nPara attempt=1 continúa naturalmente el contacto previo y descubre qué busca o cómo avanzar con lo que ya sabemos. Para attempt=2 ofrece revisar alternativas o resolver una duda pendiente, con un enfoque diferente. Para attempt=3 confirma si sigue buscando y aclara que no insistiremos si no necesita ayuda. No repitas preguntas contestadas ni mensajes anteriores. No presupongas que la propiedad no le gustó. No reinicies el diálogo con una presentación o saludo redundante.
+Lee office_turns ANTES de turns. CLIENTE_OFICINA es el cliente hablando con el chatbot de oficina; CHATBOT_OFICINA es lo que ya se le informó. No confundas esos mensajes con una respuesta al ejecutivo. No inventes información del cliente ni tomes afirmaciones del chatbot como hechos actuales de la propiedad. Si ya dijo qué busca, usa esa información y pregunta solo por lo que falta; si no lo dijo, invítalo a contar sus necesidades.\nPara attempt=1 retoma la propiedad original y descubre qué duda o característica necesita aclarar; no ofrezcas otras propiedades salvo petición expresa del cliente. Para attempt=2 ofrece revisar alternativas o resolver una duda pendiente, con un enfoque diferente. Para attempt=3 confirma si sigue buscando y cierra con respeto, aclarando que no insistiremos si no necesita ayuda. No repitas preguntas contestadas ni mensajes anteriores. No presupongas que la propiedad no le gustó. No reinicies el diálogo con una presentación o saludo redundante.
 Los turnos SEGUIMIENTO_PREVIO son mensajes salientes, nunca respuestas del cliente.
 Si consultó una propiedad y la operación no se conoce, pregunta si busca comprar
 o arrendar solo si ambas operaciones están publicadas. Si ya se conoce, no lo preguntes.
@@ -47,7 +47,7 @@ Ejemplo inicial con operación doble: "Hola, por su consulta sobre el departamen
 en Rancagua, ¿está buscando comprar o arrendar? Así podemos orientarle mejor."
 Ejemplo tras alternativas: "¿Alguna de las propiedades que le compartimos se acerca
 a lo que busca o prefiere que revisemos otras opciones?"
-No menciones números, códigos, nombres, direcciones, enlaces, datos sensibles,
+El servidor añadirá el nombre verificado del asesor y el enlace de la propiedad consultada; no los inventes ni los incluyas en el cuerpo. No menciones números, códigos, nombres, direcciones, enlaces, datos sensibles,
 urgencia artificial, descuentos ni emojis. Máximo 230 caracteres; una pregunta con signos ¿? o una invitación concreta sin pregunta. JSON exclusivo: {"decision":"DRAFT" o "HOLD","message":"..."}.
 Para HOLD devuelve message vacío. No devuelvas explicaciones."""
 
@@ -93,7 +93,7 @@ def office_history(lead, anchor):
     Never query personal chats. Legacy unlabelled messages require matching
     conversation_id and explicit bot/customer attribution. Preserve order.
     """
-    conversation = str(lead.get("conversation_id") or "")
+    conversation = str(anchor.get("conversation_id") or lead.get("conversation_id") or "")
     cutoff = _time(anchor.get("timestamp"))
     if cutoff is None:
         return []
@@ -268,8 +268,8 @@ def verified_initial_stage_fallback(db, lead, anchor, *, attempt):
             text = "Por la propiedad que le compartimos en " + commune + ", ¿está buscando comprar o arrendar? Así podemos orientar mejor su búsqueda."
         else:
             reference = {"casa": "casa", "departamento": "departamento"}.get(kind, "propiedad")
-            text = ("Si sigue buscando " + reference + " en " + commune +
-                    ", cuénteme qué tiene en mente y podemos revisar otras opciones.")
+            text = ("Por su consulta sobre " + reference + " en " + commune +
+                    ", cuénteme qué característica necesita aclarar para avanzar con esta propiedad.")
     elif attempt == 2:
         text = ("Hola, ¿prefiere que revisemos otras propiedades en " + commune +
                 " que se ajusten mejor a lo que está buscando?")
@@ -277,3 +277,29 @@ def verified_initial_stage_fallback(db, lead, anchor, *, attempt):
         text = ("¿Sigue buscando una propiedad en " + commune +
                 "? Si ya no necesita nuestra ayuda, no insistiremos.")
     return validate_draft({"decision": "DRAFT", "message": text})
+
+
+def finalize_followup_copy(db, lead, anchor, *, attempt, text, executive_name):
+    """Append server-verified identity and exact listing; never trust model URLs.
+
+    Return None when either fact is unavailable. No additional contact permission
+    is created by this function. Only use after independent eligibility checks.
+    """
+    if type(attempt) is not int or attempt not in (1, 2, 3) or not text:
+        return None
+    name = " ".join(str(executive_name or "").split())
+    if not re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ' -]{2,80}", name):
+        return None
+    code = str((lead.get("prospecto") or {}).get("codigo") or "").strip()
+    if not re.fullmatch(r"[0-9]{1,12}", code):
+        return None
+    if not property_context(db, lead, anchor):
+        return None
+    # The actual anchor must refer to this exact canonical property.
+    if not re.search(r"https://(?:www\.)?procasa\.cl/" + re.escape(code) + r"(?![0-9A-Za-z/])",
+                     str(anchor.get("content") or ""), flags=re.I):
+        return None
+    body = validate_draft({"decision": "DRAFT", "message": text})
+    if attempt == 3 and not re.search(r"\b(?:no insistiremos|no volveremos a insistir|no le molestaremos mas)\b", _plain(body)):
+        body += " Si ya no necesita nuestra ayuda, no insistiremos."
+    return body + "\n\nSu contacto en PROCASA: " + name + ".\nhttps://www.procasa.cl/" + code

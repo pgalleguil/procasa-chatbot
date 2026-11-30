@@ -155,7 +155,7 @@ def extract_yapo_publisher_more_ads(
                     continue
                 if listing_id not in listing_ids:
                     listing_ids.append(listing_id)
-                if re.fullmatch(r"/bienes-raices-(?:venta|alquiler)-[^/]+/[^/]+/\d{6,}/?", path, re.I):
+                if re.fullmatch(r"/bienes-raices-(?:venta|alquiler)-[^/]+/(?:[^/]+/)?\d{6,}/?", path, re.I):
                     property_urls.setdefault(listing_id, f"https://{parsed.hostname}{path}")
             if listing_ids:
                 return {

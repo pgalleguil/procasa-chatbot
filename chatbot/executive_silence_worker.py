@@ -180,8 +180,19 @@ def _verified_proppit_inquiry(doc, anchor_at):
                 or str(m.get("source_event_id") or "") not in event_ids):
             continue
         received = _time(m.get("timestamp"))
-        if not received or not anchor_at - timedelta(hours=24) <= received <= anchor_at:
+        if not received or received > anchor_at:
             continue
+        # A weekend portal inquiry can first be handled on the next business day.
+        # Do not extend ordinary weekday evidence or accept stale contacts.
+        recent = anchor_at - timedelta(hours=24) <= received
+        if not recent:
+            day = as_chile(received).date()
+            if is_business_day(day) or anchor_at - received > timedelta(hours=72):
+                continue
+            while not is_business_day(day):
+                day += timedelta(days=1)
+            if day != as_chile(anchor_at).date():
+                continue
         # Only the customer's own request after the portal metadata marker.
         parts = _plain(m.get("content")).split("[mensaje del cliente]", 1)
         if len(parts) != 2:
@@ -189,7 +200,93 @@ def _verified_proppit_inquiry(doc, anchor_at):
         customer = parts[1]
         if re.search(r"\b(?:no|nunca|tampoco)\b", customer):
             continue
-        if re.search(r"\b(?:quisiera|quiero|me gustaria|necesito|solicito)\s+que\s+me\s+contact(?:en|e)\b", customer):
+        if (re.search(r"\b(?:quisiera|quiero|me gustaria|necesito|solicito)\s+que\s+me\s+contact(?:en|e)\b", customer)
+                or re.search(r"\b(?:quisiera|quiero|me gustaria|necesito|solicito)\s+(?:recibir|tener)\s+(?:mas\s+)?informacion\s+(?:acerca de|sobre|de)\s+(?:esta|la)\s+propiedad\b", customer)):
+            return True
+    return False
+
+
+def _verified_imported_portal_inquiry(doc, anchor_at, origin):
+    """Canonical imported contact event; never equate an arbitrary form with consent."""
+    if origin not in {"portal inmobiliario", "portalinmobiliario"}:
+        return False
+    phone = normalize_phone_strict(doc.get("phone"))
+    if (not phone or normalize_phone_strict(doc.get("contact_phone_normalized")) != phone
+            or doc.get("phone_is_synthetic") or doc.get("contact_identity_incomplete")):
+        return False
+    for event in doc.get("source_events") or []:
+        if not isinstance(event, dict) or event.get("source_system") != "prop360":
+            continue
+        if (not event.get("source_event_id") or _plain(event.get("portal_source")) != origin
+                or _plain(event.get("message_preview")) != "contacto via portal inmobiliario (form)"):
+            continue
+        # The import records a timezone-aware ingestion stamp. Contact dates
+        # from Prop360 are local Chile wall time, not naive UTC.
+        received = _time(event.get("contact_date"))
+        if received is None:
+            try:
+                raw = datetime.fromisoformat(str(event.get("contact_date") or ""))
+                if raw.tzinfo is None:
+                    received = CHILE.localize(raw, is_dst=None).astimezone(timezone.utc)
+            except Exception:
+                continue
+        imported = _time(event.get("ingested_at"))
+        if (received and imported and received <= imported <= anchor_at
+                and anchor_at - timedelta(hours=24) <= received <= anchor_at):
+            return True
+    return False
+
+
+def _verified_unlinked_office_inquiry(db, doc, job, phone, now):
+    """Recover canonical office inbound evidence via its accepted response batch.
+
+    Requires exact same phone, exact customer text/time, unique unlinked
+    inbound job, and a response batch provider ID recorded in this lead's
+    conversation. Never infer consent from an outbound alone.
+    """
+    conversation = str(doc.get("conversation_id") or "")
+    if not conversation or not phone:
+        return False
+    messages = doc.get("messages") or []
+    anchor = next((m for m in messages if isinstance(m, dict)
+                   and m.get("message_id") == job.get("anchor")
+                   and m.get("conversation_id") == conversation), None)
+    anchor_at = _time((anchor or {}).get("timestamp"))
+    if not anchor_at or anchor_at > now:
+        return False
+    for m in messages:
+        if (not isinstance(m, dict) or m.get("conversation_id") != conversation
+                or m.get("actor_type") != "customer" or m.get("role") != "user"
+                or m.get("channel") not in (None, "", "office_whatsapp", "whatsapp")
+                or not isinstance(m.get("content"), str)):
+            continue
+        stamp = _time(m.get("timestamp"))
+        if not stamp or not now - timedelta(hours=24) <= stamp <= anchor_at:
+            continue
+        rows = list(db["chatbot_inbound_jobs"].find({
+            "kind": "inbound_job", "message_type": "inbound_message",
+            "message_domain": "chatbot", "is_from_me": False,
+            "lead_id": None, "conversation_id": None, "phone": phone,
+            "state": "responded", "text": m["content"],
+            "received_at": {"$gte": stamp - timedelta(seconds=30), "$lte": stamp},
+            "inbound_provider_message_id": {"$type": "string", "$ne": ""},
+        }).limit(2))
+        if len(rows) != 1 or not rows[0].get("batch_id"):
+            continue
+        row = rows[0]
+        batch = db["chatbot_inbound_jobs"].find_one({
+            "_id": row["batch_id"], "kind": "response_batch", "phone": phone,
+            "lead_id": None, "conversation_id": None, "state": "responded",
+            "job_ids": row["_id"], "message_domain": "chatbot",
+            "outbound_provider_message_id": {"$type": "string", "$ne": ""},
+        })
+        if not batch:
+            continue
+        if any(isinstance(b, dict) and b.get("conversation_id") == conversation
+               and b.get("actor_type") == "bot" and b.get("role") == "assistant"
+               and str(b.get("provider_message_id") or "") == str(batch["outbound_provider_message_id"])
+               and _time(b.get("timestamp")) and stamp <= _time(b["timestamp"]) <= anchor_at
+               for b in messages):
             return True
     return False
 
@@ -206,7 +303,7 @@ def _verified_portal_first_contact(db, doc, job, now):
     prospect = doc.get("prospecto") or {}
     origin = str(prospect.get("canal_origen") or doc.get("origen") or "").strip().lower()
     prop360 = doc.get("source_type") == "prop360"
-    if prop360 and origin != "proppit":
+    if prop360 and origin not in {"proppit", "portal inmobiliario", "portalinmobiliario"}:
         return False
     if not prop360 and not any(portal in origin for portal in ("enlace inmobiliario", "enlaceinmobiliario",
                                                "portalinmobiliario", "portal inmobiliario",
@@ -227,8 +324,11 @@ def _verified_portal_first_contact(db, doc, job, now):
                 or not m.get("provider_message_id") or not sent
                 or not now - timedelta(hours=24) <= sent <= now):
             continue
-        if prop360 and not _verified_proppit_inquiry(doc, sent):
-            return False
+        if prop360:
+            valid = (_verified_proppit_inquiry(doc, sent) if origin == "proppit"
+                     else _verified_imported_portal_inquiry(doc, sent, origin))
+            if not valid:
+                return False
         return bool(db[OUTBOX].find_one({
             "lead_id": doc["_id"], "mode": "manual_crm", "state": "accepted",
             "canonical_recorded": True, "provider_send_attempted": True,
@@ -283,12 +383,14 @@ def _contact_evidence(db, doc, job, phone, now):
     if (_verified_whatsapp_permission(doc, phone=phone, now=now)
             or _verified_recent_office_job(db, lead=doc, phone=phone, now=now)):
         return True
-    if _verified_portal_first_contact(db, doc, job, now):
+    if (_verified_portal_first_contact(db, doc, job, now)
+            or _verified_unlinked_office_inquiry(db, doc, job, phone, now)):
         return True
     recovery_at = _first_stage_recovery_evidence_time(doc, job, now)
     if recovery_at is not None and (
             _verified_portal_first_contact(db, doc, job, recovery_at)
-            or _verified_recent_office_job(db, lead=doc, phone=phone, now=recovery_at)):
+            or _verified_recent_office_job(db, lead=doc, phone=phone, now=recovery_at)
+            or _verified_unlinked_office_inquiry(db, doc, job, phone, recovery_at)):
         return True
     for msg in doc.get("messages") or []:
         if not isinstance(msg, dict):

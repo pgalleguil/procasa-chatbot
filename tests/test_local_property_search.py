@@ -472,3 +472,29 @@ def test_invalid_profile_types():
     for p in ([], {**PROFILE,"query":123}, {**PROFILE,"minimum_attributes":[]}):
         with pytest.raises(ValueError):
             index.search(p, now=NOW)
+
+
+@pytest.mark.parametrize(("feature", "attribute"), [("estacionamiento", "parking"), ("bodega", "storage")])
+def test_excluded_amenities_use_structured_counts(feature, attribute):
+    profile = {**PROFILE, "excluded_features": [feature]}
+    rows = [row("zero", attributes={"bedrooms": 3, attribute: 0}),
+            row("positive", attributes={"bedrooms": 3, attribute: 1}),
+            row("unknown", attributes={"bedrooms": 3})]
+    result = LocalPropertyIndex(rows).search(profile, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["zero"]
+    assert [x["listing_key"] for x in result["review"]] == ["unknown"]
+    assert sum(result["excluded"].values()) == 1
+
+
+def test_confirmed_preference_precedes_semantic_score_inside_same_source_and_tier():
+    class ReverseReranker:
+        def score(self, query, docs):
+            return [100 if "patio amplio" in doc else 0 for doc in docs]
+    rows = [row("preferred", features={"terraza": True}),
+            row("semantic", description="patio amplio", features={"terraza": False}),
+            row("expensive", price_clp=150_000_000, features={"terraza": True})]
+    result = LocalPropertyIndex(rows, reranker=ReverseReranker()).search(
+        {**PROFILE, "preferred_features": ["terraza"]}, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["preferred", "semantic"]
+    assert result["compatible"][0]["preferred_evidence_count"] == 1
+    assert result["excluded"] == {"OVER_BUDGET": 1}

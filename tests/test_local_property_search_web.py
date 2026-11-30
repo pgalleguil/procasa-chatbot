@@ -580,3 +580,22 @@ def test_procasa_sync_requires_sqlite_path_and_never_falls_back_to_mongo_uri(tmp
             time.sleep(.01)
         assert job["status"] == "done", job
         assert job["result"]["sync"]["new_properties"] == 2
+
+
+@pytest.mark.parametrize(("query", "key", "value"), [
+    ("departamento venta hasta UF 6.000", "max_price_uf", 6000),
+    ("departamento venta presupuesto de UF 2.500", "max_price_uf", 2500),
+    ("departamento venta desde UF 3.000", "min_price_uf", 3000),
+    ("departamento venta hasta 6.000 UF", "max_price_uf", 6000),
+    ("casa venta hasta $150 millones", "max_price_clp", 150000000),
+])
+def test_chilean_budget_currency_prefix_and_suffix(query, key, value):
+    profile, parsed = build_profile(query, {}, facets())
+    assert parsed[key] == value
+    assert profile[key] == value
+
+
+def test_optional_parking_is_not_a_hard_minimum():
+    profile, _ = build_profile("departamento venta, idealmente con estacionamiento", {}, facets())
+    assert "parking" not in profile["minimum_attributes"]
+    assert profile["preferred_features"] == ["estacionamiento"]

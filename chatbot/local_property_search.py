@@ -644,6 +644,14 @@ def _feature_evidence(row, term):
     spatial = _spatial_spec(term)
     if spatial:
         return _spatial_feature_evidence(row, spatial)
+    # A dedicated parking/storage count is stronger than a bare mention in ad copy.
+    count_key = {"estacionamiento": "parking", "estacionamientos": "parking",
+                 "parking": "parking", "bodega": "storage", "bodegas": "storage"}.get(normalized_term)
+    if count_key:
+        raw_count = (row.get("attributes") or {}).get(count_key)
+        count = number(raw_count)
+        if not isinstance(raw_count, bool) and count is not None and count >= 0:
+            return count > 0
     known = _structured_feature(row, term)
     if known is not None:
         return known
@@ -970,7 +978,10 @@ class LocalPropertyIndex:
                                          for term in profile.get("required_features", []))
             feature_evidence_count += sum(_feature_evidence(row, term) is False
                                           for term in profile.get("excluded_features", []))
+            preferred_evidence_count = sum(_feature_evidence(row, term) is True
+                                           for term in profile.get("preferred_features", []))
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
+                "preferred_evidence_count": preferred_evidence_count,
                 "source_group": property_source_group(row),
                 "feature_evidence_count": feature_evidence_count,
                 "internal_availability_state": row.get("internal_availability_state", row.get("availability_state")),
@@ -1002,6 +1013,7 @@ class LocalPropertyIndex:
                 profile.get("source_order", SOURCE_PRIORITY_ORDER))}
             group.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                       -x["feature_evidence_count"],
+                                      -x["preferred_evidence_count"],
                                       -x["score"],
                                       x["price_clp"] if number(x["price_clp"]) else math.inf,
                                       x["listing_key"]))
@@ -1017,6 +1029,7 @@ class LocalPropertyIndex:
                     item["reranker_score"] = float(score)
                 head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                          -x["feature_evidence_count"],
+                                      -x["preferred_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
                 group[:len(head)] = head
         return {"mode": "hybrid" if query_vector is not None else "lexical",

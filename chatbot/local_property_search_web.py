@@ -266,7 +266,11 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         r"\b(?:sin|no|evitar|excluir)\s+(?:tener\s+|con\s+)?(?:\w+\s+){0,2}(?:estacionamiento|parking)\b",
         text,
     )
-    if "parking" not in minima and not parking_is_excluded and re.search(r"\b(?:con\s+)?(?:estacionamiento|parking)\b", text):
+    parking_mention = re.search(r"\b(?:con\s+)?(?:estacionamiento|parking)\b", text)
+    parking_soft = bool(parking_mention and re.search(
+        r"\b(?:ideal(?:mente)?|ojala|preferible|deseable|de preferencia|si tiene)\b",
+        text[:parking_mention.start()]))
+    if "parking" not in minima and not parking_is_excluded and parking_mention and not parking_soft:
         minima["parking"] = 1
     if minima:
         result["minimum_attributes"] = minima
@@ -300,29 +304,29 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
     if preferred:
         result["preferred_features"] = preferred
     price_match = re.search(
-        r"(?:hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)",
+        r"(?:hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de)\s*((?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf\b)?)",
         text)
     if price_match:
         raw = price_match.group(1).strip().rstrip(".,").strip()
         explicit_currency = raw.startswith("$")
         raw_number = raw.lstrip("$").strip()
-        is_uf = raw.endswith("uf")
+        is_uf = raw.startswith("uf") or raw.endswith("uf")
         scaled = bool(re.search(r"(?:millon(?:es)?|mil|m)$", raw_number))
-        raw_number = re.sub(r"\s*uf$", "", raw_number)
+        raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw_number)
         amount = _parse_number(raw_number)
         if amount and is_uf:
             result["budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
             result["max_price_uf"] = int(round(amount))
         elif amount and (amount >= 10_000 or explicit_currency or scaled):
             result["max_price_clp"] = int(round(amount))
-    min_match = re.search(r"(?:desde|minimo|minima|sobre)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)", text)
+    min_match = re.search(r"(?:desde|minimo|minima|sobre)\s*((?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf\b)?)", text)
     if min_match:
         raw = min_match.group(1).strip().rstrip(".,").strip()
         explicit_currency = raw.startswith("$")
         raw_number = raw.lstrip("$").strip()
-        is_uf = raw.endswith("uf")
+        is_uf = raw.startswith("uf") or raw.endswith("uf")
         scaled = bool(re.search(r"(?:millon(?:es)?|mil|m)$", raw_number))
-        raw_number = re.sub(r"\s*uf$", "", raw_number)
+        raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw_number)
         amount = _parse_number(raw_number)
         if amount and is_uf:
             result["minimum_budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}

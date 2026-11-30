@@ -225,3 +225,61 @@ def test_desktop_engine_reads_sqlite_and_keeps_loaded_index_when_rows_are_unchan
     assert second_rows == 2
     assert second_unchanged is True
     assert engine.index_build_count == 1
+
+
+def test_catalog_sync_incrementally_vectors_new_text_and_retires_unavailable_rows(tmp_path):
+    np = pytest.importorskip("numpy")
+    from chatbot.local_embedding_cache import EmbeddingCache
+    from scripts.local_property_search_app import DesktopEngine
+
+    class CountingEmbedder:
+        def __init__(self):
+            self.encoded_texts = []
+
+        def encode(self, texts):
+            self.encoded_texts.extend(texts)
+            return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+    def listing(code, description):
+        document = procasa_doc(code)
+        document["observaciones"]["descripcion"] = description
+        return document
+
+    path = tmp_path / "operativo.db"
+    cache_path = tmp_path / "embeddings.db"
+    sync_documents(path, [listing("A", "Casa original A"), listing("B", "Casa original B")],
+                   expected_count=2)
+    args = SimpleNamespace(catalog=path, operational_search=True, demand_path=None,
+                           rerank_pool=20, cache=cache_path)
+    engine = DesktopEngine(args)
+    encoder = CountingEmbedder()
+    engine.embedder = encoder
+    engine.reranker = object()
+    engine.cache = EmbeddingCache(cache_path, "test-bge-m3")
+
+    assert engine.reload()[0] == 2
+    first_texts = set(encoder.encoded_texts)
+    assert len(first_texts) == 2
+
+    sync_documents(path, [listing("A", "Casa actualizada A"), listing("B", "Casa original B"),
+                          listing("C", "Casa nueva C")], expected_count=3)
+    rows_after_update, _, unchanged_after_update = engine.reload()
+    assert rows_after_update == 3
+    assert unchanged_after_update is False
+    # Only the changed description and the new listing need vectors; B is reused.
+    assert len(encoder.encoded_texts) == 4
+    assert len(set(encoder.encoded_texts)) == 4
+    assert "Casa actualizada A" in " ".join(encoder.encoded_texts)
+    assert "Casa nueva C" in " ".join(encoder.encoded_texts)
+
+    sync_documents(path, [listing("A", "Casa actualizada A"), listing("C", "Casa nueva C")],
+                   expected_count=2)
+    rows_after_retirement, _, unchanged_after_retirement = engine.reload()
+    assert rows_after_retirement == 2
+    assert unchanged_after_retirement is False
+    assert {row["property_code"] for row in engine.rows.values()} == {"A", "C"}
+    # Removing B must not encode anything again, and its audit history remains local.
+    assert len(encoder.encoded_texts) == 4
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT source_present FROM procasa_properties WHERE property_code='B'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM procasa_catalog_history WHERE property_code='B'").fetchone()[0] >= 2

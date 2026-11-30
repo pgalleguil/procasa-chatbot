@@ -1440,6 +1440,26 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         broker_evidence.append(item)
         broker_rule_ids.append(item["rule_id"])
     diverse_profile_evidence = _diverse_profile_property_evidence(extracted)
+    # A professional label is not proof on its own. Use it only with
+    # multiple explicitly attributed real-estate links in the seller rail.
+    more_ads = extracted.get("publisher_more_ads") or {}
+    professional_type = normalize_text(str(extracted.get("seller_type") or ""))
+    if isinstance(more_ads, dict) and contextual["publisher_more_ads_evidence"] and professional_type in {"profesional", "professional"}:
+        rail_ids = sorted({
+            str(value) for value in more_ads.get("real_estate_listing_ids", [])
+            if str(value).isdigit() and str(value) != str(extracted.get("listing_id") or "")
+        })
+        if len(rail_ids) >= 2:
+            diverse_profile_evidence.append({
+                "evidence_id": "PROFESSIONAL_WITH_MORE_PROPERTY_ADS:publisher_more_ads",
+                "rule_id": "PROFESSIONAL_WITH_MORE_PROPERTY_ADS",
+                "family": "publisher_linked_listing_activity",
+                "field": "publisher_more_ads",
+                "fragment": f"Cuenta profesional y {len(rail_ids)} avisos inmobiliarios adicionales atribuidos al publicador; requiere revisión.",
+                "strength": "MEDIA", "position_start": None, "position_end": None,
+                "provenance": "yapo_detail_html:more_ads_heading",
+                "listing_ids": rail_ids,
+            })
     for item in diverse_profile_evidence:
         broker_evidence.append(item)
         broker_rule_ids.append(item["rule_id"])
@@ -1577,7 +1597,7 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
             "unknown_business_context" if contextual["unknown_business_identity_evidence"] else "contextual_rules"
         )
         if diverse_profile_evidence and not broker_identity:
-            reason = "El perfil exacto reúne varios avisos con títulos y ubicaciones diferentes; indicio de corretaje, sujeto a revisión."
+            reason = "La actividad inmobiliaria atribuida al publicador aporta un indicio de corretaje; requiere revisión."
             source = "diverse_profile_activity"
     elif strong_owner and not (
         strong_broker_identity or probable_broker or commercial_conflict
@@ -1717,7 +1737,9 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
         evidence_sources = []
         for index in indexes:
             result = results[index]
-            if not isinstance(result, dict) or not result.get("profile_identity_signal"):
+            if (not isinstance(result, dict) or not result.get("profile_identity_signal")
+                    or result.get("state") not in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"}
+                    or result.get("contradictions") or result.get("owner_evidence")):
                 continue
             # A contradictory owner badge on the source ad cannot establish the
             # account-wide business identity for sibling listings.
@@ -1732,7 +1754,6 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
                     "BROKER_IDENTITY_CONFIRMED_PUBLISHER_COMPANY_AND_PROFILE",
                     "BROKER_IDENTITY_KNOWN_BROKER_BRAND",
                     "BROKER_IDENTITY_RULES_JSON",
-                    "BROKER_IDENTITY_UNVERIFIED_SAVED_IDENTITY",
                     "PUBLISHER_IDENTITY_COMPANY_SHAPE",
                 }
             ]
@@ -1747,7 +1768,9 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
             result = results[index]
             if not isinstance(result, dict) or result.get("state") != "INCIERTO":
                 continue
-            if result.get("owner_evidence"):
+            if result.get("owner_evidence") or result.get("contradictions"):
+                continue
+            if str(records[index].get("listing_id") or "") == source_id:
                 continue
             sibling_advertiser = normalize_text(str(records[index].get("listing_advertiser_type") or ""))
             if sibling_advertiser in {"propietario", "dueno", "particular"}:

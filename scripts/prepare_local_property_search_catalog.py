@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
+from owner_portal.property_media import _valid_image_url
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chatbot.local_property_search import ATTRIBUTES, number, public_text, public_url, public_value
 from scripts.validate_local_property_search_catalog import SAFE_FIELDS
@@ -16,6 +18,7 @@ TEXT_FIELDS = {"source_portal", "operation", "property_type", "commune", "region
                "neighborhood", "neighbourhood", "locality", "title", "description", "search_text"}
 PHOTO_SOURCE_FIELDS = ("main_image_url", "image_url", "photo_url", "foto_principal", "imagen_principal",
                        "image_urls", "images", "photos", "fotos", "imagenes")
+MAX_PHOTO_REFERENCES = 500
 ADVERTISER_TYPE_FIELDS = ("advertiser_type", "publisher_type", "seller_type", "tipo_anunciante",
                            "tipo_publicador", "tipo_vendedor")
 
@@ -111,7 +114,7 @@ def prepare_catalog(source: Path, target: Path):
                 for candidate in candidates:
                     if isinstance(candidate, dict):
                         candidate = candidate.get("url") or candidate.get("src")
-                    if not isinstance(candidate, str) or not candidate.startswith("https://") or not public_url(candidate):
+                    if not isinstance(candidate, str) or not _valid_image_url(candidate) or not public_url(candidate):
                         continue
                     try:
                         parsed = urlsplit(candidate)
@@ -121,7 +124,7 @@ def prepare_catalog(source: Path, target: Path):
                         continue
                     if candidate not in clean_photos:
                         clean_photos.append(candidate)
-                    if len(clean_photos) == 6:
+                    if len(clean_photos) == MAX_PHOTO_REFERENCES:
                         break
                 value = clean_photos
             if value is not None and value != "" and value != {}:

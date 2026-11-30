@@ -165,9 +165,9 @@ def test_requirement_match_percent_counts_only_explicit_evidence_not_model_score
     known_metrics = request_match_metrics(profile, known)
     unknown_metrics = request_match_metrics(profile, unknown)
     assert known_metrics == {"match_percent": 100, "match_confirmed": 4, "match_total": 4,
-                             "match_unknown": []}
+                             "match_unknown": [], "match_automated": []}
     assert unknown_metrics == {"match_percent": 75, "match_confirmed": 3, "match_total": 4,
-                               "match_unknown": ["cercanía a supermercado"]}
+                               "match_unknown": ["cercanía a supermercado"], "match_automated": []}
 
 
 def test_match_percent_ignores_unrequested_communes_and_counts_sea_view_evidence():
@@ -186,12 +186,20 @@ def test_match_percent_ignores_unrequested_communes_and_counts_sea_view_evidence
     })
     explicit = request_match_metrics(profile, {
         "operation": "VENTA", "commune": "Ñuñoa", "property_type": "Departamento",
-        "image_captions": ["Vista panorámica hacia la playa"], "image_captions_verified": True,
+        "listing_key": "procasa:17392:VENTA", "property_code": "17392",
+        "image_captions": [{"text": "Vista panorámica hacia la playa", "image_id": "photo-1",
+                             "image_sha256": "a" * 64, "current_sha256": "a" * 64, "current": True,
+                             "property_code": "17392", "property_identity": "procasa:17392",
+                             "review_status": "AUTOMATIC"}],
+        "image_evidence": [{"feature_key": "vista_mar", "value": True, "image_id": "photo-1",
+                             "image_sha256": "a" * 64, "current_sha256": "a" * 64, "current": True,
+                             "property_code": "17392", "property_identity": "procasa:17392",
+                             "review_status": "CONFIRMED"}],
     })
     assert unknown == {"match_percent": 67, "match_confirmed": 2, "match_total": 3,
-                       "match_unknown": ["vista al mar/playa"]}
+                       "match_unknown": ["vista al mar/playa"], "match_automated": []}
     assert explicit == {"match_percent": 100, "match_confirmed": 3, "match_total": 3,
-                        "match_unknown": []}
+                        "match_unknown": [], "match_automated": []}
 
 
 def test_listing_text_claim_does_not_count_as_visual_evidence_for_sea_view():
@@ -205,7 +213,7 @@ def test_listing_text_claim_does_not_count_as_visual_evidence_for_sea_view():
         "description": "Vista panorámica hacia la playa",
     })
     assert claimed == {"match_percent": 67, "match_confirmed": 2, "match_total": 3,
-                       "match_unknown": ["vista al mar/playa"]}
+                       "match_unknown": ["vista al mar/playa"], "match_automated": []}
 
     candidate = {"listing_key": "claim-only", "operation": "VENTA", "commune": "Ñuñoa",
                  "property_type": "Departamento", "description": "Vista panorámica hacia la playa",
@@ -361,8 +369,8 @@ def test_prepare_catalog_maps_documented_property_media_and_location_fields_with
         "operation": "VENTA", "property_type": "DEPARTAMENTO", "title": "Depto",
         "ubicacion": {"region": "Metropolitana", "comuna": "Ñuñoa", "sector": "Seminario",
                       "calle": "Dirección de referencia que no se exporta"},
-        "main_image_url": "https://media.example.cl/101.jpg",
-        "images": [{"url": "https://media.example.cl/101-2.jpg"}],
+        "main_image_url": "https://img.prop360.cl/propiedades/101.jpg",
+        "images": [{"url": "https://demoazimg.prop360.cl/img/propiedades/101-2.jpg"}],
         "owner_email": "private@example.cl", "latitude": -33.45, "longitude": -70.6,
     }]), encoding="utf-8")
     assert prepare_catalog(source, target) == 1
@@ -370,7 +378,7 @@ def test_prepare_catalog_maps_documented_property_media_and_location_fields_with
     assert rows[0]["commune"] == "Ñuñoa"
     assert rows[0]["region"] == "Metropolitana"
     assert rows[0]["sector"] == "Seminario"
-    assert rows[0]["photos"] == ["https://media.example.cl/101.jpg", "https://media.example.cl/101-2.jpg"]
+    assert rows[0]["photos"] == ["https://img.prop360.cl/propiedades/101.jpg", "https://demoazimg.prop360.cl/img/propiedades/101-2.jpg"]
     assert "ubicacion" not in rows[0] and "owner_email" not in rows[0]
     assert "latitude" not in rows[0] and "longitude" not in rows[0]
     summary = validate_catalog(target)
@@ -580,3 +588,58 @@ def test_procasa_sync_requires_sqlite_path_and_never_falls_back_to_mongo_uri(tmp
             time.sleep(.01)
         assert job["status"] == "done", job
         assert job["result"]["sync"]["new_properties"] == 2
+
+
+def test_media_api_queues_fixture_refresh_only_for_local_procasa_codes(tmp_path, monkeypatch):
+    from chatbot import local_property_search_web as web
+
+    catalog = tmp_path / "catalog_operativo.db"
+    procasa_row = {"listing_key": "procasa:17392:venta", "listing_identity": "procasa:17392:VENTA",
+                   "property_code": "17392", "source_type": "PROCASA", "source_portal": "procasa",
+                   "operation": "VENTA", "canonical_url": "https://www.procasa.cl/17392",
+                   "title": "Departamento de prueba", "description": "Ficha sintética de pruebas"}
+
+    class ProcasaEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.args = Namespace(device="cpu", catalog=catalog)
+
+        def reload(self, progress=None):
+            super().reload(progress)
+            self.rows[procasa_row["listing_key"]] = procasa_row
+            return len(self.rows), self.signature, False
+
+    def fixture_fetch(property_code, **kwargs):
+        assert property_code == "17392"
+        return {"status": "PARTIAL", "page_status": "CURRENT", "http_status": 200,
+                "public_page_url": "https://www.procasa.cl/17392",
+                "final_url": "https://www.procasa.cl/17392", "property_code_match": True,
+                "gallery_completeness": "UNKNOWN", "gallery_reference_count": 1,
+                "downloaded_images": 0, "downloaded_bytes": 0,
+                "gallery_images": [{"url": "https://img.prop360.cl/propiedades/17392-photo.jpg",
+                                     "final_url": "https://img.prop360.cl/propiedades/17392-photo.jpg",
+                                     "gallery_id": "property-gallery-17392", "position": 0,
+                                     "source_attribute": "img-data-src", "property_identity": "procasa:17392",
+                                     "property_code_match": True, "validation_status": "REFERENCE_ONLY"}]}
+
+    monkeypatch.setattr(web, "fetch_verified_property_gallery_local", fixture_fetch)
+    app = create_app(ProcasaEngine(), tmp_path / "history.sqlite", testing=True)
+    app.state.runtime._gpu_status = lambda: None
+    with TestClient(app) as client:
+        status, _job = _wait_for_startup(client, app.state.runtime)
+        assert status["ready"] is True
+        assert client.get("/api/media/stats").json()["configured"] is True
+        assert client.post("/api/media/properties/99999/refresh").status_code == 404
+        queued = client.post("/api/media/properties/17392/refresh")
+        assert queued.status_code == 202
+        job_id = queued.json()["job_id"]
+        for _ in range(100):
+            job = client.get(f"/api/media/jobs/{job_id}").json()
+            if job["status"] in {"COMPLETED", "PARTIAL", "FAILED", "CANCELLED"}:
+                break
+            time.sleep(.01)
+        assert job["status"] == "COMPLETED", job
+        media = client.get("/api/media/properties/17392?listing_key=procasa%3A17392%3Aventa").json()
+        assert media["gallery_status"] == "PARTIAL"
+        assert media["images"][0]["url"] == "https://img.prop360.cl/propiedades/17392-photo.jpg"
+        assert client.get("/api/media/properties/17392?listing_key=wrong-operation").status_code == 404

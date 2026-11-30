@@ -11,6 +11,7 @@
     return data;
   };
   const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; };
+  const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
   const number = value => value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
   const formatCLP = value => value === null ? "" : "$" + Math.round(value).toLocaleString("es-CL");
   const formatUF = value => value === null ? "" : "UF " + Number(value).toLocaleString("es-CL", { maximumFractionDigits: 2 });
@@ -298,9 +299,16 @@
     const article = el("article", "property-card"); article.dataset.key = card.listing_key;
     const photoWrap = el("div", "photo-wrap");
     if (card.photos?.length) {
-      const image = el("img", "property-photo"); image.src = card.photos[0]; image.alt = `Fotografía de ${card.title || "propiedad"}`; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
+      let photoIndex = 0;
+      const image = el("img", "property-photo"); image.src = card.photos[photoIndex]; image.alt = `Fotografía de ${card.title || "propiedad"}`; image.loading = "lazy"; image.referrerPolicy = "no-referrer";
       image.addEventListener("error", () => { photoWrap.replaceChildren(photoPlaceholder()); }); photoWrap.append(image);
-      if (card.photos.length > 1) photoWrap.append(el("span", "photo-number", `1 / ${card.photos.length} fotos`));
+      if (card.photos.length > 1) {
+        const counter = el("span", "photo-number", `1 / ${card.photos.length} fotos`); photoWrap.append(counter);
+        const changePhoto = step => { photoIndex = (photoIndex + step + card.photos.length) % card.photos.length; image.src = card.photos[photoIndex]; counter.textContent = `${photoIndex + 1} / ${card.photos.length} fotos`; };
+        const previous = el("button", "photo-nav photo-prev", "‹"); previous.type = "button"; previous.setAttribute("aria-label", "Fotografía anterior"); previous.addEventListener("click", () => changePhoto(-1));
+        const next = el("button", "photo-nav photo-next", "›"); next.type = "button"; next.setAttribute("aria-label", "Fotografía siguiente"); next.addEventListener("click", () => changePhoto(1));
+        photoWrap.append(previous, next);
+      }
     } else photoWrap.append(photoPlaceholder());
     const content = el("div", "card-content");
     const topline = el("div", "card-topline");
@@ -349,11 +357,82 @@
       details.append(el("span", "", `${card.ad_status || "PENDING"} · ${card.verification_detail || "sin comprobación pública"} · estado Prop360: ${card.publication_state || "UNKNOWN"}`));
       details.append(el("strong", "", "Precio desde cartera"));
       details.append(el("span", "", `${card.price_verified ? "Precio y moneda válidos según Prop360" : "Precio pendiente de revisión en Prop360"}${card.price_conversion_source ? ` · conversión ${card.price_conversion_source} del ${card.price_conversion_date}` : ""}${card.price_status ? ` (${card.price_status})` : ""}`));
+      details.append(el("strong", "", "Galería fotográfica"));
+      const galleryStatus = card.photo_gallery_status || "NOT_FETCHED";
+      details.append(el("span", "", `${galleryStatus} · ${Number(card.photo_count_total || card.photos?.length || 0)} referencias${card.photo_gallery_checked_at ? ` · revisada ${new Date(card.photo_gallery_checked_at).toLocaleString("es-CL")}` : ""} · integridad ${card.photo_gallery_completeness || "UNKNOWN"}`));
+      const mediaControls = el("div", "media-controls");
+      const refreshPhotos = el("button", "detail-toggle", "Recuperar galería"); refreshPhotos.type = "button";
+      refreshPhotos.disabled = !card.property_code;
+      const mediaProgress = el("span", "media-progress", "Acción manual; no se consulta al buscar.");
+      const pauseMedia = el("button", "detail-toggle", "Pausar"); pauseMedia.type = "button"; pauseMedia.hidden = true;
+      const resumeMedia = el("button", "detail-toggle", "Reanudar"); resumeMedia.type = "button"; resumeMedia.hidden = true;
+      const cancelMedia = el("button", "detail-toggle", "Cancelar"); cancelMedia.type = "button"; cancelMedia.hidden = true;
+      let mediaJobId = null;
+      const pollMediaJob = async () => {
+        if (!mediaJobId) return;
+        const terminal = new Set(["COMPLETED", "PARTIAL", "FAILED", "CANCELLED"]);
+        for (let attempt = 0; attempt < 600; attempt += 1) {
+          const job = await api(`/api/media/jobs/${encodeURIComponent(mediaJobId)}`);
+          mediaProgress.textContent = `Galería ${job.status}${job.message ? ` · ${job.message}` : ""}`;
+          pauseMedia.hidden = !["PENDING", "RUNNING"].includes(job.status);
+          cancelMedia.hidden = !["PENDING", "RUNNING", "PAUSED"].includes(job.status);
+          resumeMedia.hidden = job.status !== "PAUSED";
+          if (terminal.has(job.status) || job.status === "PAUSED") {
+            refreshPhotos.disabled = false;
+            if (["COMPLETED", "PARTIAL"].includes(job.status)) {
+              const params = new URLSearchParams({ listing_key: card.listing_key });
+              const media = await api(`/api/media/properties/${encodeURIComponent(card.property_code)}?${params}`);
+              card.photos = (media.images || []).map(item => item.url).filter(Boolean).slice(0, 6);
+              card.photo_count_total = (media.images || []).length;
+              card.photo_gallery_status = media.gallery_status;
+              card.photo_gallery_completeness = media.gallery_completeness;
+              card.photo_gallery_checked_at = media.gallery_checked_at;
+              card.image_captions = media.image_captions || [];
+              card.image_evidence = media.image_evidence || [];
+              renderResults();
+            }
+            if (terminal.has(job.status)) { pauseMedia.hidden = true; resumeMedia.hidden = true; cancelMedia.hidden = true; }
+            showToast(`Galería de ${card.property_code}: ${job.status}`);
+            return;
+          }
+          await delay(900);
+        }
+        mediaProgress.textContent = "Trabajo guardado; usa la acción de consulta de estado para continuar.";
+        refreshPhotos.disabled = false;
+      };
+      refreshPhotos.addEventListener("click", async () => {
+        refreshPhotos.disabled = true; mediaProgress.textContent = "Encolando consulta pública acotada…";
+        try {
+          const job = await api(`/api/media/properties/${encodeURIComponent(card.property_code)}/refresh`, { method: "POST" });
+          mediaJobId = job.job_id; await pollMediaJob();
+        } catch (error) { refreshPhotos.disabled = false; mediaProgress.textContent = error.message; showToast(error.message, true); }
+      });
+      pauseMedia.addEventListener("click", async () => { try { await api(`/api/media/jobs/${mediaJobId}/control`, { method: "POST", body: JSON.stringify({ action: "pause" }) }); } catch (error) { showToast(error.message, true); } });
+      cancelMedia.addEventListener("click", async () => { try { await api(`/api/media/jobs/${mediaJobId}/control`, { method: "POST", body: JSON.stringify({ action: "cancel" }) }); } catch (error) { showToast(error.message, true); } });
+      resumeMedia.addEventListener("click", async () => { try { await api(`/api/media/jobs/${mediaJobId}/control`, { method: "POST", body: JSON.stringify({ action: "resume" }) }); resumeMedia.hidden = true; await pollMediaJob(); } catch (error) { showToast(error.message, true); } });
+      mediaControls.append(refreshPhotos, pauseMedia, resumeMedia, cancelMedia, mediaProgress); details.append(mediaControls);
     } else {
       details.append(el("strong", "", "Verificación del anuncio")); details.append(el("span", "", `${verificationLabel(card)} · ${card.verification_detail || "Sin detalle"}`));
       details.append(el("strong", "", "Precio publicado")); details.append(el("span", "", `${card.price_verified ? "Moneda y monto comprobados en la página" : "Monto/moneda no comprobados; no ofrecer como alternativa confirmada"}${card.price_status ? ` (${card.price_status})` : ""}`));
     }
     if (card.motivos?.length) { details.append(el("strong", "", "Pendientes")); const reasons = el("ul", "reason-list"); card.motivos.forEach(item => reasons.append(el("li", "", item))); details.append(reasons); }
+    const automaticEvidence = (card.image_evidence || []).filter(item => item.review_status === "AUTOMATIC" && item.evidence_id);
+    if (automaticEvidence.length) {
+      details.append(el("strong", "", "Observaciones automáticas de fotografías · pendientes de revisión humana"));
+      for (const evidence of automaticEvidence) {
+        const reviewRow = el("div", "image-evidence-review");
+        reviewRow.append(el("span", "", `${evidence.feature_key}: ${evidence.value === true ? "se observa" : evidence.value === false ? "no se observa en esta imagen" : "indeterminado"} · fotografía ${evidence.image_id}`));
+        for (const [decision, label] of [["confirm", "Confirmar observación"], ["reject", "Marcar incorrecta"], ["indeterminate", "No concluyente"]]) {
+          const button = el("button", "detail-toggle", label); button.type = "button";
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try { const saved = await api(`/api/media/evidence/${encodeURIComponent(evidence.evidence_id)}/review`, { method: "POST", body: JSON.stringify({ decision }) }); evidence.review_status = saved.review_status; button.textContent = saved.review_status; showToast("Revisión registrada para esta fotografía. Repite la búsqueda para recalcular el match."); renderResults(); }
+            catch (error) { button.disabled = false; showToast(error.message, true); }
+          }); reviewRow.append(button);
+        }
+        details.append(reviewRow);
+      }
+    }
     detailsButton.addEventListener("click", () => { const open = details.classList.toggle("hidden") === false; detailsButton.textContent = open ? "Cerrar detalle" : "Coincidencias +"; });
     article.append(photoWrap, content, details);
     return article;

@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
@@ -28,10 +28,14 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOURCE_PRIORITY_ORDER, fold,
-    _feature_evidence, _image_caption_view_evidence, normalized_price_clp, number, parse_spatial_query_features,
+    _automatic_image_feature_support, _feature_evidence, _image_caption_view_evidence,
+    normalized_price_clp, number, parse_spatial_query_features,
     _listing_view_evidence, _view_feature_evidence, price_in_profile_range,
     property_source_group, public_text, validate_profile)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
+from chatbot.local_property_multimodal import (LocalPropertyMediaStore, MediaLimits,
+    SQLiteVisualRetriever)
+from owner_portal.property_media import fetch_verified_property_gallery_local
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
 from scripts.local_property_search_app import DesktopEngine, classify_result, result_rows, safe_url
@@ -68,6 +72,14 @@ class DemandConfirmRequest(BaseModel):
 
 class DemandStateRequest(BaseModel):
     state: str = Field(min_length=1, max_length=20)
+
+
+class MediaReviewRequest(BaseModel):
+    decision: Literal["confirm", "reject", "indeterminate"]
+
+
+class MediaJobControlRequest(BaseModel):
+    action: Literal["pause", "resume", "cancel"]
 
 
 def _clean_query(value: str) -> str:
@@ -483,6 +495,19 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
     for card in cards:
         original = rows[card["listing_key"]]
         card["photos"] = _photo_urls(original)
+        card["property_code"] = original.get("property_code")
+        card["photo_gallery_status"] = original.get("photo_gallery_status", "NOT_FETCHED")
+        card["photo_gallery_completeness"] = original.get("photo_gallery_completeness", "UNKNOWN")
+        card["photo_gallery_checked_at"] = original.get("photo_gallery_checked_at")
+        card["image_captions"] = list(original.get("image_captions") or [])[:12]
+        card["image_evidence"] = list(original.get("image_evidence") or [])[:50]
+        property_images = list(original.get("property_images") or [])
+        visual_image_ids = set(card.get("visual_images") or [])
+        card["photo_count_total"] = len({str(value) for value in
+                                          [*(original.get("photos") or []),
+                                           *(image.get("url") for image in property_images)] if value})
+        card["photo_relevance"] = [image for image in property_images
+                                   if image.get("image_id") in visual_image_ids][:6]
         card["geo"] = _verified_geo(original)
         metrics = request_match_metrics(profile, original)
         card.update(metrics)
@@ -507,17 +532,15 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
         for feature in profile.get("required_features", []):
             if _feature_evidence(original, feature) is True:
                 if fold(feature) == "vista al mar/playa":
-                    matched.append("La descripción de fotografía respalda vista al mar o playa; confirmar visualmente antes de recomendar")
+                    matched.append("Una fotografía de esta propiedad fue revisada y confirma vista al mar/playa")
                 elif _spatial_claim(feature):
                     claim, is_distance = _spatial_claim(feature)
                     matched.append((f"La ficha declara {claim}; distancia no validada por coordenadas"
                                     if is_distance else f"La ficha describe {claim}; no hay verificación independiente del entorno"))
             elif fold(feature) == "vista al mar/playa" and _listing_view_evidence(original) is True:
                 matched.append("El anuncio declara vista al mar o playa, pero falta evidencia visual (fotografía o descripción de imagen) en el catálogo")
-            elif (fold(feature) == "vista al mar/playa"
-                  and _image_caption_view_evidence(original) is True
-                  and original.get("image_captions_verified") is not True):
-                matched.append("La descripción automática de imagen sugiere vista al mar o playa, pendiente de validación humana")
+            elif _automatic_image_feature_support(original, feature):
+                matched.append(f"El análisis automático de fotografía sugiere {feature}; pendiente de revisión humana")
         for feature in profile.get("excluded_features", []):
             if _feature_evidence(original, feature) is False and _spatial_claim(feature):
                 matched.append(f"La ficha declara {_spatial_distance_claim(feature)}; distancia no validada por coordenadas")
@@ -629,9 +652,14 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
     total = len(checks)
     confirmed = sum(value is True for _label, value in checks)
     unknown = [label for label, value in checks if value is None]
+    automated = [label for label, value in checks if value is None
+                 if any(label == feature or label.startswith(feature + ":")
+                        for feature in profile.get("required_features", []) + profile.get("preferred_features", []))
+                 and _automatic_image_feature_support(row, label.split(": mínimo", 1)[0]
+                                                       .split(": máximo", 1)[0])]
     return {"match_percent": round(100 * confirmed / total) if total else None,
             "match_confirmed": confirmed, "match_total": total,
-            "match_unknown": unknown}
+            "match_unknown": unknown, "match_automated": automated}
 
 
 def _spatial_claim(feature: str) -> tuple[str, bool] | None:
@@ -692,6 +720,14 @@ class SearchRuntime:
                  demand_path: Path | None = None):
         self.engine = engine
         self.history_path = history_path.resolve()
+        catalog_path = getattr(getattr(engine, "args", None), "catalog", None)
+        self.media_store = None
+        self.vision_provider = getattr(engine, "local_vision_provider", None)
+        if catalog_path and Path(catalog_path).suffix.casefold() in {".db", ".sqlite", ".sqlite3"}:
+            self.media_store = LocalPropertyMediaStore(Path(catalog_path))
+            self.media_store.recover_interrupted_jobs(max_attempts=2)
+        self.media_limits = MediaLimits()
+        self._media_controls: dict[str, dict[str, threading.Event]] = {}
         self.verifier = LocalAnnouncementVerifier(verification_path or (self.history_path.parent / "announcement_verifications.sqlite"),
             current_ttl_hours=getattr(engine.args, "reverify_hours", 24))
         self.demand = DemandStore(demand_path or getattr(engine.args, "demand_path", None)
@@ -723,6 +759,7 @@ class SearchRuntime:
         }
         self.jobs: dict[str, dict[str, Any]] = {}
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-property-search")
+        self.media_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-property-media")
         self._db_init()
 
     @contextmanager
@@ -765,6 +802,12 @@ class SearchRuntime:
                                 "message": "Cargando BGE-M3, Cross-Encoder y catálogo local…", "error": None})
         try:
             rows, signature, unchanged = self.engine.reload(progress=self._progress)
+            if self.media_store and self.vision_provider and getattr(self.engine, "index", None):
+                namespace = str(getattr(self.vision_provider, "visual_embedding_namespace",
+                                        getattr(self.vision_provider, "model_revision", ""))).strip()
+                if namespace:
+                    self.engine.index.visual_retriever = SQLiteVisualRetriever(
+                        self.media_store, self.vision_provider, namespace)
             catalog_report = getattr(self.engine, "catalog_report", {}) or {}
             engine_args = getattr(self.engine, "args", None)
             with self.lock:
@@ -844,6 +887,7 @@ class SearchRuntime:
                                     "catalog_sync_attempted_at": attempted_at})
 
         loaded = self._load_catalog()
+        self._resume_pending_media_jobs()
         with self.lock:
             if sync_state == "SYNCED":
                 self.status["message"] = "Cartera Prop360 sincronizada · buscador local listo"
@@ -851,6 +895,209 @@ class SearchRuntime:
                 self.status["message"] = "Buscador listo con la última copia local; actualización de cartera pendiente."
         return {"catalog_sync_state": sync_state, "catalog_sync_warning": sync_warning,
                 "catalog_sync_report": sync_report, "catalog": loaded}
+
+    def _submit_media_job(self, job_id: str):
+        if not self.media_store:
+            raise RuntimeError("El catálogo operativo SQLite no tiene almacenamiento multimedia configurado.")
+        with self.lock:
+            existing = self.jobs.get(job_id)
+            if existing and existing.get("status") in {"queued", "running"}:
+                return job_id
+            self.jobs[job_id] = {"job_id": job_id, "kind": "media_gallery", "status": "queued",
+                                 "created_at": datetime.now(timezone.utc).isoformat(),
+                                 "progress": 0, "message": "Galería en cola"}
+            self._media_controls[job_id] = {"pause": threading.Event(), "cancel": threading.Event()}
+        self.media_executor.submit(self._run_media_job, job_id)
+        return job_id
+
+    def _resume_pending_media_jobs(self):
+        if not self.media_store:
+            return
+        for job in self.media_store.pending_jobs(limit=20):
+            self._submit_media_job(job["job_id"])
+
+    def queue_media_refresh(self, property_code: str) -> dict[str, Any]:
+        if not self.media_store:
+            raise RuntimeError("Se requiere un catálogo SQLite operativo para guardar galerías.")
+        code = str(property_code or "").strip()
+        matches = [row for row in self.engine.rows.values()
+                   if str(row.get("source_type") or "").casefold() == "procasa"
+                   and str(row.get("property_code") or "") == code
+                   and str(row.get("listing_identity") or "").startswith(f"procasa:{code}:")]
+        if not code.isdigit() or not matches:
+            raise KeyError("property code is not present in the local PROCASA catalog")
+        result = self.media_store.enqueue_refresh(property_code)
+        if result.get("status") == "PENDING":
+            self._submit_media_job(result["job_id"])
+        return result
+
+    def media_for_property(self, property_code: str, listing_key: str | None = None) -> dict[str, Any]:
+        if not self.media_store:
+            raise RuntimeError("Se requiere un catálogo SQLite operativo para leer galerías.")
+        code = str(property_code or "").strip()
+        matches = [row for row in self.engine.rows.values()
+                   if str(row.get("source_type") or "").casefold() == "procasa"
+                   and str(row.get("property_code") or "") == code
+                   and str(row.get("listing_identity") or "").startswith(f"procasa:{code}:")]
+        if not code.isdigit() or not matches:
+            raise KeyError("property code is not present in the local PROCASA catalog")
+        if listing_key and listing_key not in {str(row.get("listing_key") or "") for row in matches}:
+            raise KeyError("listing identity does not belong to this PROCASA property")
+        return self.media_store.property_media(code, listing_key=listing_key or matches[0].get("listing_key"))
+
+    def _run_media_job(self, job_id: str):
+        store = self.media_store
+        if not store:
+            return
+        control = self._media_controls.setdefault(job_id, {"pause": threading.Event(), "cancel": threading.Event()})
+        saved = store.media_job(job_id) or {}
+        if saved.get("status") not in {"PENDING", "RUNNING"}:
+            with self.lock:
+                if job_id in self.jobs:
+                    self.jobs[job_id].update(status="done", progress=100,
+                                             message=f"Trabajo {saved.get('status', 'CANCELLED')}")
+                self._media_controls.pop(job_id, None)
+            return
+        checkpoint = dict(saved.get("checkpoint") or {})
+        result = {}
+
+        class _Control(Exception):
+            def __init__(self, state):
+                self.state = state
+
+        def check_control(done=0, total=0, detail=""):
+            if control["cancel"].is_set():
+                raise _Control("CANCELLED")
+            if control["pause"].is_set():
+                raise _Control("PAUSED")
+            with self.lock:
+                job = self.jobs.get(job_id)
+                if job:
+                    job.update(status="running", progress=min(95, 8 + int(82 * done / max(1, total))),
+                               message=f"{done}/{total} referencias · {detail or 'procesando'}")
+
+        def request_guard(kind):
+            check_control()
+            store.reserve_request_budget(1, daily_limit=self.media_limits.max_requests_per_run)
+            checkpoint["last_request_kind"] = kind
+            checkpoint["request_budget_units"] = int(checkpoint.get("request_budget_units", 0)) + 1
+            store.update_job(job_id, status="RUNNING", checkpoint=checkpoint)
+
+        try:
+            store.update_job(job_id, status="RUNNING", checkpoint=checkpoint)
+            code = str(saved.get("property_code") or "")
+            result = fetch_verified_property_gallery_local(
+                code, verifier=self.verifier,
+                max_images=self.media_limits.max_image_downloads_per_property,
+                max_image_bytes=self.media_limits.max_image_bytes,
+                max_batch_bytes=self.media_limits.max_batch_bytes,
+                max_requests=self.media_limits.max_requests_per_run,
+                retries=self.media_limits.max_retries,
+                request_guard=request_guard, progress=check_control)
+            check_control(len(result.get("gallery_images", [])),
+                          max(1, result.get("gallery_reference_count", 0)), result.get("status", ""))
+            page_url = result.get("public_page_url") or f"https://www.procasa.cl/{code}"
+            gallery_status = result.get("status") or "PENDING"
+            if gallery_status not in {"COMPLETE", "PARTIAL", "EMPTY", "BLOCKED", "ERROR", "IDENTITY_MISMATCH", "PENDING"}:
+                gallery_status = "PARTIAL"
+            image_rows = []
+            image_stats = Counter()
+            for image in result.get("gallery_images", []):
+                state = image.get("validation_status", "FETCH_PENDING")
+                image_stats[state] += 1
+                image_rows.append({key: value for key, value in image.items() if key != "image_bytes"})
+            if result.get("downloaded_bytes"):
+                store.record_downloaded_bytes(int(result["downloaded_bytes"]),
+                                              daily_limit=self.media_limits.max_batch_bytes)
+            persisted = store.record_gallery(
+                code, page_url=page_url, final_url=result.get("final_url"),
+                status=gallery_status, gallery_completeness=result.get("gallery_completeness", "UNKNOWN"),
+                gallery_images=image_rows, page_sha256=result.get("page_sha256"),
+                details={"page_status": result.get("page_status") or result.get("status"),
+                         "page_http_status": result.get("http_status"),
+                         "reference_count": result.get("gallery_reference_count", 0),
+                         "downloaded_images": result.get("downloaded_images", 0),
+                         "downloaded_bytes": result.get("downloaded_bytes", 0),
+                         "image_states": dict(image_stats),
+                         "gallery_completeness": result.get("gallery_completeness", "UNKNOWN")})
+            if self.vision_provider and result.get("downloaded_images"):
+                with store.connect() as db:
+                    image_ids = {row[1]: row[0] for row in db.execute(
+                        "SELECT image_id,image_sha256 FROM procasa_property_images "
+                        "WHERE property_code=? AND is_current=1 AND image_sha256 IS NOT NULL", (code,))}
+                operation_keys = sorted({str(row.get("listing_key")) for row in self.engine.rows.values()
+                                         if str(row.get("source_type") or "").casefold() == "procasa"
+                                         and str(row.get("property_code") or "") == code
+                                         and str(row.get("listing_identity") or "").startswith(f"procasa:{code}:")})
+                namespace = str(getattr(self.vision_provider, "visual_embedding_namespace",
+                                        getattr(self.vision_provider, "model_revision", ""))).strip()
+                for image in result.get("gallery_images", []):
+                    image_bytes = image.get("image_bytes")
+                    image_id = image_ids.get(hashlib.sha256(image_bytes).hexdigest()) if image_bytes else None
+                    if not image_id:
+                        continue
+                    for listing_key in operation_keys:
+                        store.analyze_image(image_id, image_bytes, self.vision_provider,
+                                            listing_key=listing_key)
+                    if namespace:
+                        store.cache_visual_embedding(image_id, image_bytes, self.vision_provider, namespace)
+                # Captions are part of the BGE/BM25 property text; the existing
+                # incremental text cache decides which changed vectors to encode.
+                self._load_catalog()
+            incomplete_states = {"BLOCKED", "ERROR", "FETCH_PENDING"}
+            status = ("COMPLETED" if result.get("page_status") in {"CURRENT", "LINK_MODIFIED"}
+                      and not any(image.get("validation_status") in incomplete_states
+                                  for image in result.get("gallery_images", [])) else "PARTIAL")
+            result_summary = {**persisted, "page_status": result.get("page_status") or result.get("status"),
+                              "http_status": result.get("http_status"),
+                              "downloaded_images": result.get("downloaded_images", 0),
+                              "downloaded_bytes": result.get("downloaded_bytes", 0),
+                              "image_states": dict(image_stats),
+                              "visual_provider": "NOT_CONFIGURED"}
+            store.update_job(job_id, status=status, checkpoint=checkpoint, result=result_summary)
+            with self.lock:
+                self.jobs[job_id].update(status="done", progress=100, message="Galería procesada", result=result_summary)
+        except _Control as exc:
+            store.update_job(job_id, status=exc.state, checkpoint=checkpoint,
+                             result={"checkpoint_preserved": True})
+            with self.lock:
+                self.jobs[job_id].update(status="done", progress=100, message=exc.state, result={"status": exc.state})
+        except Exception as exc:
+            safe_error = public_text(str(exc))[:300]
+            store.update_job(job_id, status="FAILED", checkpoint=checkpoint,
+                             result={}, error_code=type(exc).__name__)
+            with self.lock:
+                self.jobs[job_id].update(status="error", progress=100,
+                                         message="Error al recuperar la galería: " + safe_error,
+                                         error=safe_error)
+        finally:
+            self._media_controls.pop(job_id, None)
+
+    def control_media_job(self, job_id: str, action: str) -> dict[str, Any]:
+        if not self.media_store:
+            raise KeyError("media store unavailable")
+        job = self.media_store.media_job(job_id)
+        if not job:
+            raise KeyError("media job not found")
+        if action == "resume":
+            if job["status"] not in {"PAUSED", "PENDING", "PARTIAL", "FAILED"}:
+                raise ValueError("only paused or retryable media jobs can be resumed")
+            self.media_store.update_job(job_id, status="PENDING", checkpoint=job.get("checkpoint"),
+                                        result={"resumed": True})
+            self._submit_media_job(job_id)
+        elif action in {"pause", "cancel"}:
+            if job["status"] == "RUNNING":
+                control = self._media_controls.get(job_id)
+                if control:
+                    control[action].set()
+            elif job["status"] in {"PENDING", "PAUSED"}:
+                state = "PAUSED" if action == "pause" else "CANCELLED"
+                self.media_store.update_job(job_id, status=state, checkpoint=job.get("checkpoint"))
+            else:
+                raise ValueError("completed media job cannot be changed")
+        else:
+            raise ValueError("invalid media job control")
+        return self.media_store.media_job(job_id) or {}
 
     def _queue_job(self, kind: str, function, *args):
         job_id = uuid.uuid4().hex
@@ -1320,6 +1567,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
             yield
         finally:
             runtime.executor.shutdown(wait=True, cancel_futures=True)
+            runtime.media_executor.shutdown(wait=True, cancel_futures=True)
     app = FastAPI(title="PROCASA · Buscador inmobiliario local", docs_url=None, redoc_url=None,
                   lifespan=lifespan)
     allowed_hosts = ["127.0.0.1", "localhost", "[::1]"] + (["testserver"] if testing else [])
@@ -1389,6 +1637,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
                                 "source_max_age_days": getattr(engine_args, "procasa_source_max_age_days", 180)},
                     "uf_conversion": runtime.uf_conversion,
                     "yapo_certification": (runtime.yapo_adapter.certification() if runtime.yapo_adapter else {"certified": False, "reason": "Adaptador no configurado"}),
+                    "media": runtime.media_store.stats() if runtime.media_store else {"configured": False},
                     "offline_mode": True, "portal_verification": "HTTP público de solo lectura",
                     "mongo": "sin conexión"}
 
@@ -1405,6 +1654,68 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
             raise HTTPException(503, "El catálogo todavía se está cargando.")
         return {"by_portal": runtime.verifier.stats(runtime.engine.rows),
                 "checked_at": datetime.now(timezone.utc).isoformat()}
+
+    @app.get("/api/media/stats")
+    async def media_stats():
+        if not runtime.media_store:
+            raise HTTPException(503, "El catálogo multimedia requiere SQLite operativo.")
+        return runtime.media_store.stats()
+
+    @app.get("/api/media/properties/{property_code}")
+    async def media_for_property(property_code: str, listing_key: str | None = None):
+        if not runtime.status["ready"]:
+            raise HTTPException(503, "El catálogo todavía se está cargando.")
+        try:
+            return runtime.media_for_property(property_code, listing_key)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'"))
+
+    @app.post("/api/media/properties/{property_code}/refresh", status_code=202)
+    async def refresh_property_media(property_code: str):
+        if not runtime.status["ready"]:
+            raise HTTPException(503, "El catálogo todavía se está cargando.")
+        try:
+            return runtime.queue_media_refresh(property_code)
+        except RuntimeError as exc:
+            message = str(exc)
+            status_code = 429 if "limit reached" in message else 503
+            raise HTTPException(status_code, message)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'"))
+
+    @app.get("/api/media/jobs/{job_id}")
+    async def get_media_job(job_id: str):
+        if not runtime.media_store:
+            raise HTTPException(503, "El catálogo multimedia requiere SQLite operativo.")
+        job = runtime.media_store.media_job(job_id)
+        if not job:
+            raise HTTPException(404, "Trabajo multimedia no encontrado")
+        with runtime.lock:
+            transient = runtime.jobs.get(job_id, {})
+        return {**job, "progress": transient.get("progress"),
+                "message": transient.get("message"), "runtime_status": transient.get("status")}
+
+    @app.post("/api/media/jobs/{job_id}/control")
+    async def control_media_job(job_id: str, body: MediaJobControlRequest):
+        try:
+            return runtime.control_media_job(job_id, body.action)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'"))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.post("/api/media/evidence/{evidence_id}/review")
+    async def review_media_evidence(evidence_id: str, body: MediaReviewRequest):
+        if not runtime.media_store:
+            raise HTTPException(503, "El catálogo multimedia requiere SQLite operativo.")
+        try:
+            return runtime.media_store.review_evidence(evidence_id, body.decision)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc).strip("'"))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
 
     @app.post("/api/search", status_code=202)
     async def search(body: SearchRequest):

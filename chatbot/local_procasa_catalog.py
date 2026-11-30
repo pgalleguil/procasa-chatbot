@@ -26,6 +26,7 @@ from chatbot.local_property_search import public_text, public_value
 
 DATABASE = "URLS"
 COLLECTION = "universo_cartera_prop360"
+MAX_MEDIA_REFERENCES_PER_PROPERTY = 500
 SUCRE_OFFICE_ID = 7
 OFFICES = {
     1: "PROCASA CARLOS HURTADO",
@@ -246,7 +247,8 @@ def _property_media_helpers():
         raise RuntimeError(f"No se pudo cargar el verificador de fotografías: {module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.verified_media_from_property_record, module.verified_media_for_property
+    return (module.verified_media_from_property_record, module.verified_media_for_property,
+            module._valid_image_url)
 
 
 def _property_type(document: dict) -> str:
@@ -451,6 +453,7 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
         safe = _safe_url(value, procasa_only=True)
         if safe and safe not in links:
             links.append(safe)
+    verify_record_media, verified_existing_media, valid_image_url = _property_media_helpers()
     for key in ("main_image_url", "image_url", "photo_url", "foto_principal", "imagen_principal",
                 "image_urls", "images", "photos", "fotos", "imagenes"):
         value = document.get(key)
@@ -458,12 +461,11 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
         for candidate in candidates:
             if isinstance(candidate, dict):
                 candidate = candidate.get("url") or candidate.get("src")
-            safe = _safe_url(candidate)
-            if safe and safe not in photos:
+            safe = candidate.strip() if isinstance(candidate, str) and valid_image_url(candidate) else None
+            if safe and safe not in photos and len(photos) < MAX_MEDIA_REFERENCES_PER_PROPERTY:
                 photos.append(safe)
-            if len(photos) >= 6:
+            if len(photos) >= MAX_MEDIA_REFERENCES_PER_PROPERTY:
                 break
-    verify_record_media, verified_existing_media = _property_media_helpers()
     verified_media = verify_record_media(document, code)
     if verified_media is None:
         # Reuse already persisted, same-code metadata if a trusted preparation
@@ -471,7 +473,6 @@ def normalize_procasa_document(document: dict, *, observed_at: str | None = None
         verified_media = verified_existing_media(code, row=document)
     if verified_media and verified_media.get("hero_image_url") not in photos:
         photos.insert(0, verified_media["hero_image_url"])
-        photos = photos[:6]
     title = public_text(_get(document, "observaciones.titulo") or
                         _get(document, "publicaciones.procasa.publicaciones.V.title") or
                         _get(document, "publicaciones.procasa.publicaciones.A.title"))[:180]
@@ -621,6 +622,10 @@ def initialize_catalog(path: str | Path) -> None:
             INSERT OR IGNORE INTO procasa_catalog_meta(key,value) VALUES('schema_version','1');
         """)
         db.commit()
+    # Additive media schema lives beside the existing catalog. It never changes
+    # Prop360 rows and does not fetch images during catalog initialization.
+    from chatbot.local_property_multimodal import LocalPropertyMediaStore
+    LocalPropertyMediaStore(target)
 
 
 def sync_documents(path: str | Path, documents: Iterable[dict], *,
@@ -769,6 +774,66 @@ def search_rows(path: str | Path, *, uf_conversion: dict | None = None,
         raise FileNotFoundError(target)
     with sqlite3.connect(target, timeout=30) as db:
         db.row_factory = sqlite3.Row
+        tables = {record[0] for record in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        media_by_code = {}
+        if {"procasa_property_images", "procasa_image_evidence"}.issubset(tables):
+            image_rows = db.execute("SELECT image_id,property_code,position,original_url,final_url,source,source_attribute,"
+                                    "http_status,validation_status,image_sha256,mime_type,width,height,size_bytes,analysis_status "
+                                    "FROM procasa_property_images WHERE is_current=1 ORDER BY property_code,position,image_id").fetchall()
+            image_by_id = {}
+            for image in image_rows:
+                if image[8] not in {"REFERENCE_ONLY", "FETCH_PENDING", "CONTENT_VALIDATED"}:
+                    continue
+                key = str(image[1])
+                entry = {"image_id": image[0], "property_code": key,
+                         "property_identity": f"procasa:{key}", "position": image[2],
+                         "url": image[4] or image[3], "original_url": image[3],
+                         "source": image[5], "source_attribute": image[6],
+                         "http_status": image[7], "validation_status": image[8],
+                         "image_sha256": image[9], "mime_type": image[10],
+                         "width": image[11], "height": image[12], "size_bytes": image[13],
+                         "analysis_status": image[14], "current": True,
+                         "current_sha256": image[9]}
+                media_by_code.setdefault(key, {"images": [], "captions": [], "evidence": []})["images"].append(entry)
+                image_by_id[entry["image_id"]] = entry
+            if "procasa_media_snapshots" in tables:
+                latest_snapshots = db.execute("SELECT s.property_code,s.status,s.gallery_completeness,s.captured_at "
+                                              "FROM procasa_media_snapshots s JOIN (SELECT property_code,MAX(captured_at) captured_at "
+                                              "FROM procasa_media_snapshots GROUP BY property_code) x "
+                                              "ON x.property_code=s.property_code AND x.captured_at=s.captured_at").fetchall()
+                for code, media_state, completeness, captured_at in latest_snapshots:
+                    media_by_code.setdefault(str(code), {"images": [], "captions": [], "evidence": []}).update(
+                        {"gallery_status": media_state, "gallery_completeness": completeness,
+                         "gallery_checked_at": captured_at})
+            evidence_rows = db.execute("SELECT e.evidence_id,e.property_code,e.listing_key,e.property_identity,e.image_id,"
+                                       "e.image_sha256,e.feature_key,e.value_json,e.observation,e.evidence_text,e.provenance,"
+                                       "e.review_status,e.model_revision,e.prompt_version,e.schema_version,"
+                                       "i.image_sha256,i.is_current FROM procasa_image_evidence e "
+                                       "JOIN procasa_property_images i USING(image_id) "
+                                       "WHERE i.is_current=1 AND e.image_sha256=i.image_sha256 "
+                                       "ORDER BY e.property_code,e.feature_key,e.evidence_id").fetchall()
+            for evidence in evidence_rows:
+                code = str(evidence[1])
+                media = media_by_code.setdefault(code, {"images": [], "captions": [], "evidence": []})
+                if evidence[15] != evidence[5] or evidence[16] != 1:
+                    continue
+                if evidence[6] == "__caption__":
+                    caption = {"text": evidence[8], "image_id": evidence[4],
+                               "image_sha256": evidence[5], "current": True,
+                               "current_sha256": evidence[15], "property_code": code,
+                               "property_identity": evidence[3], "review_status": evidence[11]}
+                    if evidence[8] and caption not in media["captions"]:
+                        media["captions"].append(caption)
+                    continue
+                media["evidence"].append({"evidence_id": evidence[0], "property_code": code,
+                                          "listing_key": evidence[2], "property_identity": evidence[3],
+                                          "image_id": evidence[4], "image_sha256": evidence[5],
+                                          "feature_key": evidence[6], "value": json.loads(evidence[7]),
+                                          "observation": evidence[8], "evidence": evidence[9],
+                                          "provenance": evidence[10], "review_status": evidence[11],
+                                          "model_revision": evidence[12], "prompt_version": evidence[13],
+                                          "schema_version": evidence[14], "current": True,
+                                          "current_sha256": evidence[15]})
         output = []
         query = """SELECT p.property_json,o.operation_json
                    FROM procasa_properties p JOIN procasa_operations o USING(property_code)
@@ -800,6 +865,7 @@ def search_rows(path: str | Path, *, uf_conversion: dict | None = None,
                                      "NOT_PUBLISHED" if publication_flag is False else "UNKNOWN")
             item = {
                 "listing_key": op["listing_key"], "property_code": prop["property_code"],
+                "listing_identity": f"procasa:{prop['property_code']}:{op['operation']}",
                 "source_type": "PROCASA", "source_portal": "procasa",
                 "procasa_office_id": prop["procasa_office_id"],
                 "procasa_office": prop["procasa_office"],
@@ -835,6 +901,22 @@ def search_rows(path: str | Path, *, uf_conversion: dict | None = None,
                 "source_updated_at": source_updated,
                 "source_observed_at": prop["source_observed_at"],
             }
+            media = media_by_code.get(str(prop["property_code"]), {})
+            if media:
+                known_urls = set(item["photos"] or [])
+                for image in media.get("images", []):
+                    image_url = image.get("url")
+                    if image_url and image_url not in known_urls:
+                        item["photos"].append(image_url)
+                        known_urls.add(image_url)
+                item["photo_gallery_status"] = media.get("gallery_status", "RECOVERED_LOCALLY")
+                item["photo_gallery_completeness"] = media.get("gallery_completeness", "UNKNOWN")
+                item["photo_gallery_checked_at"] = media.get("gallery_checked_at")
+                item["image_captions"] = list(media.get("captions", []))
+                item["image_evidence"] = [entry for entry in media.get("evidence", [])
+                                           if not entry.get("listing_key")
+                                           or entry.get("listing_key") in {item["listing_key"], f"procasa:{prop['property_code']}"}]
+                item["property_images"] = media.get("images", [])
             if item["price_valid"] and isinstance(uf_conversion, dict):
                 rate = _decimal(uf_conversion.get("rate"))
                 rate_date = str(uf_conversion.get("date") or "")
@@ -877,6 +959,12 @@ def catalog_stats(path: str | Path) -> dict:
             "with_commune": sum(bool(x["commune"]) for x in properties),
             "with_sector": sum(bool(x["sector"]) for x in properties),
             "with_photos": sum(bool(x["photos"]) for x in properties),
+            "catalog_image_references": (db.execute("SELECT COUNT(*) FROM procasa_property_images WHERE is_current=1").fetchone()[0]
+                                         if "procasa_property_images" in tables else 0),
+            "catalog_image_assets": (db.execute("SELECT COUNT(*) FROM procasa_image_assets").fetchone()[0]
+                                     if "procasa_image_assets" in tables else 0),
+            "image_evidence_rows": (db.execute("SELECT COUNT(*) FROM procasa_image_evidence").fetchone()[0]
+                                    if "procasa_image_evidence" in tables else 0),
             "last_successful_sync_at": meta.get("last_successful_sync_at"),
             "source_update_max_age_days": DEFAULT_SOURCE_MAX_AGE_DAYS,
         }

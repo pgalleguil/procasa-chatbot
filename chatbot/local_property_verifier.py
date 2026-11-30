@@ -5,11 +5,13 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+import ipaddress
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
+import socket
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -26,6 +28,7 @@ PORTALS = {
     "chilepropiedades": {"domains": ("chilepropiedades.cl",), "minimum_delay": 2.0},
     "economicos": {"domains": ("economicos.cl",), "minimum_delay": 2.0},
     "procasa": {"domains": ("procasa.cl",), "minimum_delay": 2.0},
+    "procasa_images": {"domains": ("prop360.cl", "procasa.cl"), "minimum_delay": 2.0},
 }
 STATUS_TTL = {
     "CURRENT": timedelta(hours=12), "REMOVED": timedelta(days=3), "EXPIRED": timedelta(days=3),
@@ -253,14 +256,27 @@ def _price_observation(page: _PageData):
 
 
 class _PortalRedirectHandler(HTTPRedirectHandler):
-    def __init__(self, portal):
+    def __init__(self, portal, *, require_public_dns=False):
         super().__init__()
         self.portal = portal
+        self.require_public_dns = require_public_dns
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _safe_url(newurl, self.portal):
             raise URLError("redirect_outside_source_domain")
+        if self.require_public_dns and not _public_dns_destination(urlsplit(newurl).hostname or ""):
+            raise URLError("redirect_to_non_public_address")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _public_dns_destination(host: str) -> bool:
+    """Fail closed if a trusted media host resolves to any non-public address."""
+    try:
+        values = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        addresses = {ipaddress.ip_address(item[4][0]) for item in values}
+    except (OSError, ValueError):
+        return False
+    return bool(addresses) and all(address.is_global for address in addresses)
 
 
 class LocalAnnouncementVerifier:
@@ -417,7 +433,8 @@ class LocalAnnouncementVerifier:
                 price_currency=excluded.price_currency,price_status=excluded.price_status,photos_json=excluded.photos_json""", values)
         return result
 
-    def verify(self, row: dict, *, force: bool = False):
+    def verify(self, row: dict, *, force: bool = False, include_page_html: bool = False,
+               require_public_dns: bool = False, request_guard=None):
         key = str(row.get("listing_key") or "")
         url = str(row.get("canonical_url") or "")
         portal = _portal_for(row)
@@ -444,6 +461,8 @@ class LocalAnnouncementVerifier:
         if not ad_id:
             base["detail"] = "NO_STABLE_LISTING_ID"
             return self._save(row, base)
+        if request_guard:
+            request_guard("policy")
         allowed, policy_detail, delay = self._policy_allows(url, portal)
         if not allowed:
             status = ("BLOCKED" if policy_detail.endswith("POLICY_BLOCKED") or policy_detail.endswith("DISALLOWED")
@@ -453,8 +472,13 @@ class LocalAnnouncementVerifier:
             base.update(status=status, detail=policy_detail)
             return self._save(row, base)
         host = urlsplit(url).hostname or ""
+        if require_public_dns and not _public_dns_destination(host):
+            base.update(status="BLOCKED", detail="NON_PUBLIC_DNS_DESTINATION")
+            return self._save(row, base)
         self._sleep_for_host(host, delay)
-        opener = build_opener(_PortalRedirectHandler(portal))
+        opener = build_opener(_PortalRedirectHandler(portal, require_public_dns=require_public_dns))
+        if request_guard:
+            request_guard("page")
         request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"})
         try:
             with opener.open(request, timeout=self.timeout) as response:
@@ -550,7 +574,12 @@ class LocalAnnouncementVerifier:
                     detail="LIVE_LISTING_ID_CONFIRMED", identity_verified=True,
                     final_url=verified_url, price_value=price_value, price_currency=price_currency,
                     price_status=price_status, photos=image_urls)
-        return self._save(row, base)
+        saved = self._save(row, base)
+        # Callers that prepare local media may need the validated response for
+        # one in-memory parse. Raw HTML is deliberately never persisted.
+        if include_page_html and base.get("identity_verified") is True:
+            saved["page_html"] = body
+        return saved
 
     def stats(self, rows: dict[str, dict]):
         counts = defaultdict(Counter)

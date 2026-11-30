@@ -1095,6 +1095,16 @@ def run_search(
                     summary["successful_downloads"] += 1
                     summary["proxy_requests"] += 1
                 validation = validate_html(downloaded.html)
+                # A historical tombstone is not conclusive for an ad discovered live.
+                # Refresh this conflict once; never promote a cached removal to AD_REMOVED.
+                if downloaded.fetch_source == "cache" and validation["status"] == "LISTING_REMOVED":
+                    summary["cached_removal_rechecks"] = summary.get("cached_removal_rechecks", 0) + 1
+                    summary["request_attempts"] += 1
+                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id, force_refresh=True)
+                    if downloaded.fetch_source == "requests_proxy":
+                        summary["successful_downloads"] += 1
+                        summary["proxy_requests"] += 1
+                    validation = validate_html(downloaded.html)
                 availability = assess_yapo_availability(
                     downloaded.html,
                     fetch_source=str(getattr(downloaded, "fetch_source", "unknown") or "unknown"),
@@ -1119,7 +1129,13 @@ def run_search(
                 if validation["status"] in {"INVALID", "LISTING_REMOVED"}:
                     summary["invalid_or_removed_ads"] += 1
                     summary["errors_or_blocks"].append(f"listing_invalid_or_removed:{row['listing_id']}:{validation['status']}")
-                    removed = validation["status"] == "LISTING_REMOVED"
+                    removed = (
+                        validation["status"] == "LISTING_REMOVED"
+                        and downloaded.fetch_source != "cache"
+                        and availability.get("availability_status") == "DESACTIVADO"
+                    )
+                    if validation["status"] == "LISTING_REMOVED" and not removed:
+                        summary["errors_or_blocks"][-1] = f"listing_removed_unverified:{row['listing_id']}"
                     removed_classification = _removed_listing_classification(validation) if removed else {}
                     records_out.append({
                         **row, "filter_status": "PENDIENTE_VALIDACION",

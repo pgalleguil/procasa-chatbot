@@ -57,6 +57,9 @@ def intent(text, previous_agent=""):
         return "MIXED_NEEDS" if re.search(r'\bcomprar\b', msg) else "OWNER_SELL"
     if not re.match(r'no\b', msg) and re.search(r'\b(?:quiero|necesito) (?:arrendar|alquilar) mi\b', msg):
         return "OWNER_RENT"
+    # Explicit visit language from real conversations, without inventing a date.
+    if any(re.search(r'\b(?:coordinar verl[oa]|me (?:gustaria|encantaria) (?:verl[oa]|visitarl[oa])|es posible visitar|podemos agendar visita|cuando se puede (?:ver|visitar))\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
+        return "ASK_VISIT"
     for p in parts:
         if re.match(r'(?:no |tampoco |prefiero no |nunca |si )', p):
             continue
@@ -85,7 +88,7 @@ def intent(text, previous_agent=""):
         return "SEARCH_UPDATED"
     if re.search(r'\b(?:ahora puedo llegar a|mi presupuesto|presupuesto maximo)\b', msg):
         return "SEARCH_UPDATED"
-    if any(re.search(r'\b(?:cuanto cuesta|en cuanto (?:esta|sale|queda)|cual es el precio|gastos comunes|donde queda|tiene estacionamiento|me das detalles|quiero informacion|(?:puedes|puede|podrias|podria) (?:mandarme|enviarme|darme) mas info(?:rmacion)?|(?:mandame|enviame|dame) mas info(?:rmacion)?|cuantos dormitorios|esta disponible|es posible arrendarlo sin amoblar)\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
+    if any(re.search(r'\b(?:cuanto cuesta|en cuanto (?:esta|sale|queda)|cual es el precio|gastos comunes|donde (?:queda|se encuentra)|en que sector|cuales son (?:los requisitos|los metros|las condiciones)|que otros requisitos|aceptan subsidio|tiene recepcion para|tiene estacionamiento|me das detalles|quiero informacion|(?:puedes|puede|podrias|podria) (?:mandarme|enviarme|darme) mas info(?:rmacion)?|(?:mandame|enviame|dame) mas info(?:rmacion)?|cuantos dormitorios|esta disponible|es posible arrendarlo sin amoblar)\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
         return "ASK_INFO"
     # Reuse the established office/campaign vocabulary, with stricter
     # executive evidence guards. Do not import its campaign closure policy.

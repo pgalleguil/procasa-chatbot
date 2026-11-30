@@ -31,12 +31,14 @@ def audit_profiles(
     # Keep the original pilot classifications and availability untouched.
     usable = [deepcopy(row) for row in records
               if str(row.get("html_validation_status") or "").upper() == "OK"]
-    original = {_id: _state(row) for row in usable
-                if (_id := str(row.get("listing_id") or ""))}
+    ids = [str(row.get("listing_id") or "") for row in usable]
+    if any(not value for value in ids) or len(set(ids)) != len(ids):
+        raise ValueError("El lote debe contener IDs de anuncio únicos y no vacíos.")
+    original = {listing_id: _state(row) for listing_id, row in zip(ids, usable)}
     targets = [row for row in usable if _state(row) == "INCIERTO"]
     parsed_count = 0
     for row in usable:
-        detail = dict(row.get("details") or {})
+        detail = dict(row.get("details") or row)
         for field in ("listing_id", "seller_profile_id", "seller_profile_url",
                       "publicador_visible", "seller_type", "listing_advertiser_type",
                       "publisher_profile_context", "publisher_more_ads"):
@@ -107,11 +109,22 @@ def audit_profiles(
             "rail_property_count": len(rail.get("real_estate_listing_ids") or []),
             "local_batch_count": profile.get("local_batch_distinct_listing_count"),
             "classification_reason": str(result.get("reason") or ""),
+            "owner_evidence_count": len(result.get("owner_evidence") or []),
+            "owner_review_priority_signals": result.get("owner_review_priority_signals") or [],
+            "contradictions": result.get("contradictions") or [],
             "rule_ids": result.get("classification_rule_ids") or [],
             "requires_review": bool(result.get("requires_review")),
             "evidence": result.get("evidence") or [],
             "human_label": "",
         })
+    # Prioritize potential owners with actual owner evidence, then weak
+    # owner support, rather than assuming that a missing profile implies owner.
+    rows.sort(key=lambda item: (
+        0 if item["after"] in {"DUEÑO_PROBABLE", "DUEÑO_SEGURO"} else
+        1 if item["after"] == "INCIERTO" and item["owner_evidence_count"] else
+        2 if item["after"] == "INCIERTO" and item["owner_review_priority_signals"] else 3,
+        item["listing_id"],
+    ))
     summary = {
         "input_records": len(records),
         "classifiable_records": len(usable),
@@ -121,6 +134,10 @@ def audit_profiles(
         "targets_with_observed_profile": sum(row["profile_status"] == "OBSERVED" for row in rows),
         "targets_with_real_estate_rail": sum(row["rail_property_count"] > 0 for row in rows),
         "unique_target_profiles": len({row["seller_profile_id"] for row in rows if row["seller_profile_id"]}),
+        "profile_status_counts": dict(Counter(row["profile_status"] for row in rows)),
+        "remaining_uncertain_with_owner_evidence": sum(
+            row["after"] == "INCIERTO" and row["owner_evidence_count"] > 0 for row in rows
+        ),
         "transitions": [{"before": a, "after": b, "count": n} for (a, b), n in sorted(transitions.items())],
         "profile_metrics": profile_metrics,
         "precision_status": "NOT_MEASURED_NO_INDEPENDENT_LABELS",

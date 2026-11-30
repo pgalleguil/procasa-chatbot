@@ -12,7 +12,7 @@ import logging
 import re
 import unicodedata
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -507,7 +507,102 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     }
 
 
-REPORTING_VERSION = "commercial_funnel_v2"
+REPORTING_VERSION = "commercial_funnel_v3"
+
+
+# Topic-level evidence: a reply to one question does not resolve the others.
+# These patterns are intentionally narrow; unsupported answers require review.
+_FUNNEL_TOPICS = {
+    "PRECIO": r"\b(?:en cuanto (?:esta|sale|queda)|cuanto (?:cuesta|vale|sale)|cual es el (?:precio|valor)|precio de (?:venta|arriendo)|valor del arriendo)\b",
+    "UBICACION": r"\b(?:donde (?:queda|se encuentra)|en que sector|direccion (?:exacta|de la propiedad)|cual es la direccion)\b",
+    "TRANSPORTE": r"\b(?:metros? o micros?|micros?|transporte publico|estaciones? de metro)\b",
+    "ESTACIONAMIENTO": r"\b(?:estacionamiento|estacionamientos)\b",
+    "ASCENSOR": r"\bascensores?\b",
+    "BODEGA": r"\bbodegas?\b",
+    "CONTRIBUCIONES": r"\bcontribuciones\b",
+    "GASTOS_COMUNES": r"\bgastos comunes\b",
+    "DEUDA_HIPOTECARIA": r"\b(?:deuda hipotecaria|hipoteca)\b",
+    "MOBILIARIO": r"\b(?:sin amoblar|semiamoblad[oa]|sin muebles|amoblad[oa]|electrodomesticos|mobiliario)\b",
+    "DOCUMENTACION": r"\b(?:que (?:otros )?(?:requisitos|documentos|antecedentes)|que documentacion|orientacion sobre los antecedentes)\b",
+    "SUBSIDIO": r"\bsubsidio\b",
+    "FINANCIAMIENTO": r"\b(?:proceso de compra|compromiso (?:a|de) venta|financiamiento|credito|complementar renta|se puede complementar|cada uno debe tener esa renta)\b",
+    "FOTOS": r"\b(?:fotos|fotografias|video)\b",
+    "USO_COMERCIAL": r"\b(?:recepcion para fuente de soda|habilitad[oa] para|patente comercial|permiso municipal)\b",
+    "DISPONIBILIDAD": r"\b(?:esta disponible|sigue disponible|esta arrendad[oa])\b",
+}
+_FUNNEL_ANSWER = {
+    "PRECIO": r"\b(?:precio|valor|arriendo|venta|cuesta|sale)\b.{0,65}(?:\$\s*\d|\buf\s*\d|\b\d[\d.]{3,})",
+    "UBICACION": r"\b(?:se encuentra en|ubicad[oa] en|como referencia|avenida|sector)\b.{2,80}",
+    "TRANSPORTE": r"\b(?:micro|bus|metro|estacion)\b.{0,50}(?:\d|cerca|cuadras|minutos|metros)",
+    "ESTACIONAMIENTO": r"\b(?:no (?:tiene|cuenta con)|tiene|cuenta con|incluye|si tiene|si cuenta con)\b.{0,25}\bestacionamientos?\b|\bestacionamientos?\s*[:=]\s*\d",
+    "ASCENSOR": r"\b(?:no tiene|tiene|cuenta con)\b.{0,20}\bascensores?\b",
+    "BODEGA": r"\b(?:no tiene|tiene|cuenta con|incluye)\b.{0,25}\bbodega\b",
+    "CONTRIBUCIONES": r"\bcontribuciones\b.{0,50}\d|\$\s*\d[\d.]*\s*(?:cada|por)\s+cuota",
+    "GASTOS_COMUNES": r"\bgastos comunes\b.{0,30}\d",
+    "DEUDA_HIPOTECARIA": r"\b(?:no tiene deuda|sin deuda hipotecaria|tiene deuda hipotecaria)\b",
+    "MOBILIARIO": r"\b(?:se puede arrendar sin muebles|se entrega sin muebles|no se puede arrendar sin muebles|usted (?:vera|puede elegir) que le sirve)\b",
+    "DOCUMENTACION": r"\b(?:liquidaciones de sueldo|certificado de cotizaciones|contrato de trabajo|cedula de identidad)\b",
+    "SUBSIDIO": r"\b(?:acepta|aceptamos|no acepta|no aceptamos)\b.{0,20}\bsubsidio\b",
+    "FINANCIAMIENTO": r"\b(?:se puede complementar|no se puede complementar)\b",
+    "USO_COMERCIAL": r"\b(?:no esta habilitad[oa]|esta habilitad[oa])\b.{0,45}\b(?:fuente de soda|cafeteria|uso comercial)\b",
+    "DISPONIBILIDAD": r"\b(?:si esta disponible|esta disponible|no esta disponible|ya se arrendo|esta arrendad[oa])\b",
+}
+_FUNNEL_UNCERTAIN = re.compile(r"\b(?:voy a|debo|tengo que|habria que|consultare|consulto a|confirmare|no se|no tengo confirmado|no esta confirmado|apenas|cuando tenga|se lo envio|se los envio|le enviare|podria|posiblemente)\b")
+
+def _funnel_information_evidence(office_turns, customers, agents, dt):
+    """Descriptive evidence only. Never close CRM tasks or infer a complete answer."""
+    from .executive_semantics import plain, ambiguous
+    latest = {}
+    events = sorted(
+        [(dt(m.get("timestamp")), "OFFICE", m) for m in office_turns
+         if m.get("actor_type") == "customer" and dt(m.get("timestamp"))]
+        + [(dt(m.get("timestamp")), "EXECUTIVE", m) for m in customers
+           if dt(m.get("timestamp"))],
+        key=lambda x: x[0])
+    for stamp, source, m in events:
+        raw = str(m.get("content") or "")
+        value = plain(raw)
+        ref = m.get("provider_message_id") if source == "EXECUTIVE" else m.get("message_id")
+        if not ref or ambiguous(raw):
+            continue
+        explicit = "?" in raw or bool(re.search(
+            r"\b(?:en cuanto|cuanto|donde|cuales? (?:son|es)|quisiera saber|me gustaria saber|me confirma|me puedes|me puede|que otros requisitos|aceptan subsidio|tiene recepcion para|orientacion sobre)\b", value))
+        if not explicit:
+            continue
+        for topic, pattern in _FUNNEL_TOPICS.items():
+            if re.search(pattern, value):
+                latest[topic] = (stamp, source, str(ref))
+    resolved, unresolved = [], []
+    for topic, (stamp, source, ref) in latest.items():
+        after = [m for m in agents if dt(m.get("timestamp")) > stamp]
+        answer = None
+        for m in after:
+            raw = str(m.get("content") or "")
+            value = plain(raw)
+            if _FUNNEL_UNCERTAIN.search(value) or "?" in raw:
+                continue
+            pattern = _FUNNEL_ANSWER.get(topic)
+            if pattern and re.search(pattern, value):
+                answer = m
+                break
+            # A short yes/no is accepted ONLY for a single unambiguous
+            # immediately preceding binary question on this exact topic.
+            if source == "EXECUTIVE" and topic in {"SUBSIDIO", "ESTACIONAMIENTO", "ASCENSOR", "BODEGA", "DISPONIBILIDAD"} and re.fullmatch(r"(?:si+|no)(?:,? (?:se acepta|tiene|cuenta con|claro))?[.! ]*", value):
+                preceding = [c for c in customers if stamp <= dt(c.get("timestamp")) < dt(m.get("timestamp"))]
+                if len(preceding) == 1 and str(preceding[0].get("provider_message_id")) == ref:
+                    question = plain(preceding[0].get("content"))
+                    if sum(bool(re.search(p, question)) for p in _FUNNEL_TOPICS.values()) == 1 and re.search(r"\b(?:aceptan|tiene|cuenta con|esta disponible|hay)\b", question):
+                        answer = m
+                        break
+        item = {"topic": topic, "request_ref": ref, "source": source,
+                "requested_at": stamp.isoformat()}
+        if answer:
+            item["answer_ref"] = str(answer["provider_message_id"])
+            item["answered_at"] = dt(answer["timestamp"]).isoformat()
+            resolved.append(item)
+        else:
+            unresolved.append(item)
+    return resolved, unresolved
 
 
 def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
@@ -597,18 +692,28 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         kind = "OPT_OUT"
     elif current_intent in restricted:
         kind = current_intent
+    elif current_intent == "PROPERTY_DECLINED" and not (latest and latest[1] == "EXECUTIVE" and latest[2] in {"ASK_ALTERNATIVES", "SEARCH_UPDATED", "ASK_VISIT", "INTERESTED"}):
+        kind = current_intent
     else:
         kind = latest[2] if latest else (current_intent if current_intent != "NO_SIGNAL" else None)
     # A promise is not proof of delivery. Only flag a promise as pending
     # review, not as definitive failure; there can be offline management.
+    resolved_info, unresolved_info = _funnel_information_evidence(office_turns or [], customers, agents, dt)
     pending_promise = None
     if kind not in restricted:
         for m in agents:
-            if re.search(r"\b(?:voy a buscar|voy buscar|buscare|le envio lo solicitado|le enviare|se las envio|se las enviare|se los envio|se los enviare|voy a consultar|le confirmare|lo conversare con el propietario|le dare una respuesta|apenas tenga respuesta le escribo)\b", plain(m.get("content"))):
+            if re.search(r"\b(?:voy a buscar|voy buscar|voy a ver que podemos tener|voy a ver como|buscare|le envio lo solicitado|le enviare|se las envio|se las enviare|se los envio|se los enviare|voy a consultar|le confirmare|lo conversare con el propietario|le dare una respuesta|apenas tenga respuesta le escribo)\b", plain(m.get("content"))):
                 pending_promise = m
         if pending_promise:
             after = [m for m in agents if dt(m["timestamp"]) > dt(pending_promise["timestamp"])]
-            if any(re.search(r"https://(?:www\.)?procasa\.cl/\d+", str(m.get("content", "")), re.I) for m in after):
+            promise_text = plain(pending_promise.get("content"))
+            # A link is not evidence of resolving documentation/owner questions.
+            # An explicit promise of alternatives may be fulfilled by a new listing
+            # accompanied by an alternatives-specific explanation.
+            if re.search(r"\b(?:buscar|alternativas|cartera)\b", promise_text) and any(
+                re.search(r"https://(?:www\.)?procasa\.cl/\d+", str(m.get("content", "")), re.I)
+                and re.search(r"\b(?:otra|otras|alternativa|opcion|opciones)\b", plain(m.get("content")))
+                for m in after):
                 pending_promise = None
     categories = {
         "ASK_ALTERNATIVES": "ALTERNATIVAS_SOLICITADAS",
@@ -649,14 +754,52 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
             (dt(arrivals_agent[-1]["timestamp"]) - dt(arrivals_customer[-1]["timestamp"])).total_seconds()) <= 3600:
         visit_milestone = "LLEGADA_OBSERVADA"
         visit_refs += [str(arrivals_agent[-1]["provider_message_id"]), str(arrivals_customer[-1]["provider_message_id"])]
+    # Date/time agreement requires a customer acknowledgement after an
+    # executive proposal, not merely a proposed time or a calendar keyword.
+    if visit_milestone == "SOLICITADA":
+        proposals = [m for m in agents if re.search(
+            r"\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|manana|nos vemos)\b.{0,30}\b\d{1,2}(?:[.:]\d{2}|\s*hrs?)\b",
+            plain(m.get("content")))]
+        for proposal in reversed(proposals):
+            ptime = dt(proposal["timestamp"])
+            agreement = next((c for c in customers if ptime < dt(c["timestamp"]) <= ptime + timedelta(hours=24)
+                              and re.match(r"^(?:ok|perfecto|bueno|eso, hasta manana|confirmele|de acuerdo|nos vemos|hasta manana)\b",
+                                           plain(c.get("content")))
+                              and not re.search(r"\b(?:no puedo|no podre|cancel|cambiar)\b", plain(c.get("content")))), None)
+            if agreement:
+                visit_milestone = "COORDINADA_POR_CHAT"
+                visit_refs = [str(proposal["provider_message_id"]), str(agreement["provider_message_id"])]
+                break
+    post_visit_negotiation = False
+    if visit_milestone == "LLEGADA_OBSERVADA":
+        arrival_time = max(dt(arrivals_agent[-1]["timestamp"]), dt(arrivals_customer[-1]["timestamp"]))
+        post_visit_negotiation = any(dt(m["timestamp"]) > arrival_time and re.search(
+            r"\b(?:kit legal|cobro|comision|oferta|situacion crediticia|eso me complico|no se paga ese concepto)\b",
+            plain(m.get("content"))) for m in customers)
+    inventory_gap = any(re.search(r"\b(?:no tengo en estos momentos|no tengo ningun[oa]? (?:depto|departamento|casa|local)|no contamos con (?:propiedades|alternativas))\b", plain(m.get("content"))) for m in agents)
+    active_alternatives = any(x[2] in {"ASK_ALTERNATIVES","SEARCH_UPDATED"} for x in observations) or current_intent in {"ASK_ALTERNATIVES","SEARCH_UPDATED"}
     silence_count = len({m.get("provider_message_id") for m in scoped
                          if m.get("source") == "crm_exec_silence_api" and m.get("provider_echo_message_id")})
-    if mismatch and kind not in restricted:
+    if kind in restricted:
+        situation = categories.get(kind, "REVISAR_INTENCION")
+    elif mismatch:
         situation = "OPERACION_NO_COMPATIBLE"
+    elif post_visit_negotiation:
+        situation = "NEGOCIACION_POST_VISITA"
+    elif inventory_gap and active_alternatives:
+        situation = "ALTERNATIVAS_SIN_INVENTARIO_CONFIRMADO"
+    elif kind == "PROPERTY_DECLINED":
+        situation = "PROPIEDAD_DESCARTADA"
     elif pending_promise:
         situation = "GESTION_PROMETIDA_POR_VERIFICAR"
     elif contact_state == "CONTACTADO_SIN_RESPUESTA" and silence_count >= 3 and not kind:
         situation = "SEGUIMIENTO_AGOTADO"
+    elif kind == "ASK_INFO" and resolved_info and unresolved_info:
+        situation = "INFORMACION_PARCIAL"
+    elif kind == "ASK_INFO" and resolved_info and not unresolved_info:
+        situation = "CONSULTA_RESPONDIDA_POR_CHAT"
+    elif visit_milestone in {"COORDINADA_POR_CHAT", "LLEGADA_OBSERVADA"} and kind == "ASK_VISIT":
+        situation = "VISITA_COORDINADA" if visit_milestone == "COORDINADA_POR_CHAT" else "SEGUIMIENTO_POST_VISITA"
     elif kind:
         situation = categories.get(kind, (summary.get("executive_management") or {}).get("case_type") or "REVISAR_INTENCION")
     elif customers:
@@ -671,6 +814,10 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         responsible = "NO_INSISTIR"
     elif situation == "SEGUIMIENTO_AGOTADO":
         responsible = "NO_INSISTIR"
+    elif situation == "CONSULTA_RESPONDIDA_POR_CHAT":
+        responsible = "CLIENTE_O_SEGUIMIENTO"
+    elif situation in {"NEGOCIACION_POST_VISITA", "ALTERNATIVAS_SIN_INVENTARIO_CONFIRMADO", "INFORMACION_PARCIAL", "SEGUIMIENTO_POST_VISITA"}:
+        responsible = "REVISAR_EJECUTIVO"
     elif latest and latest[1] == "PORTAL" and outgoing and not responded and not mismatch and not pending_promise:
         responsible = "CLIENTE"
     return {
@@ -678,6 +825,9 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         "need_signal": kind, "visit_milestone": visit_milestone,
         "visit_evidence_refs": visit_refs, "accepted_silence_followups": silence_count,
         "portal_operation_mismatch": mismatch,
+        "information_answered": resolved_info, "information_unresolved": unresolved_info,
+        "inventory_gap_reported": inventory_gap,
+        "post_visit_negotiation": post_visit_negotiation,
         "commercial_situation": situation, "responsible_review": responsible,
         "capture_start": cutoff.isoformat() if cutoff else None,
         "capture_scope": "VERIFIED_EPOCH" if cutoff else "CAPTURED_TURNS_ONLY",

@@ -1066,3 +1066,72 @@ def test_first_stage_recovery_keeps_only_original_due_inquiry_evidence(monkeypat
     assert not worker._contact_evidence(db, doc, job, "+56912345678", monday)
     doc["messages"][0]["wasender_session_id"] = "other"
     assert worker._first_stage_recovery_evidence_time(doc, job, monday) is None
+
+
+
+def test_verified_followup_copy_adds_trusted_metadata_and_closes_third(monkeypatch):
+    from chatbot import executive_silence_llm as llm
+    monkeypatch.setattr(llm, "property_context", lambda *a: {
+        "tipo": "Departamento", "comuna": "Santiago",
+        "operaciones_publicadas": ["VENTA"]})
+    lead = {"prospecto": {"codigo": "6280"}}
+    anchor = {"content": "https://www.procasa.cl/6280"}
+    bodies = (
+        "¿Qué información necesita aclarar sobre el departamento?",
+        "¿Le gustaría revisar otras propiedades en Santiago?",
+        "¿Sigue buscando un departamento en Santiago?",
+    )
+    texts = [llm.finalize_followup_copy(None, lead, anchor, attempt=i,
+             text=body, executive_name="Mariela Arriagada")
+             for i, body in enumerate(bodies, 1)]
+    assert len(set(texts)) == 3
+    assert all("Su contacto en PROCASA: Mariela Arriagada." in t for t in texts)
+    assert all(t.endswith("https://www.procasa.cl/6280") for t in texts)
+    assert "no insistiremos" not in texts[0] and "no insistiremos" not in texts[1]
+    assert "no insistiremos" in texts[2]
+    assert llm.finalize_followup_copy(None, lead, anchor, attempt=1,
+             text=bodies[0], executive_name=None) is None
+    assert llm.finalize_followup_copy(None, lead,
+             {"content": "https://www.procasa.cl/62801"}, attempt=1,
+             text=bodies[0], executive_name="Mariela Arriagada") is None
+
+
+def test_polite_template_with_trailing_requirements_keeps_own_action_guard():
+    from chatbot.executive_silence_policy import expects_customer_reply
+    text = ("¿Hay alguna información que necesites confirmar o le gustaría coordinar una visita? "
+            "Le recuerdo que para postular necesita acreditar su renta. Quedo atenta")
+    assert expects_customer_reply(text)
+    assert not expects_customer_reply(text + " Voy a consultar al propietario.")
+    assert not expects_customer_reply("https://www.procasa.cl/5451")
+
+
+def test_office_history_recovers_same_conversation_from_verified_anchor():
+    from chatbot.executive_silence_llm import office_history
+    anchor = {"conversation_id": "c1", "timestamp": "2026-11-27T12:00:00+00:00"}
+    lead = {"messages": [
+        {"conversation_id": "c1", "timestamp": "2026-11-27T11:00:00+00:00",
+         "actor_type": "customer", "role": "user", "content": "Trabajo con madera."},
+        {"conversation_id": "c2", "timestamp": "2026-11-27T11:01:00+00:00",
+         "actor_type": "customer", "role": "user", "content": "Consulta de otro hilo."},
+    ]}
+    assert office_history(lead, anchor) == [{"actor": "CLIENTE_OFICINA", "texto": "Trabajo con madera."}]
+
+
+def test_requeue_draft_failure_has_no_provider_reservation_and_schedules_evening():
+    from chatbot import executive_silence_worker as worker
+    from unittest.mock import MagicMock
+    db, queue, leads, outbox = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    db.__getitem__.side_effect = {worker.QUEUE: queue, "leads": leads, worker.OUTBOX: outbox}.__getitem__
+    queue.find.return_value.limit.return_value = [
+        {"_id": "failed1", "lead_id": "lead1", "attempt": 1},
+        {"_id": "failed2", "lead_id": "lead2", "attempt": 1},
+    ]
+    leads.find_one.return_value = {"phone": "+56990944686"}
+    outbox.find_one.side_effect = [None, {"_id": "reserved"}]
+    worker._requeue_failed_drafts(db, dt("2026-11-30T10:30:00"))
+    queue.update_one.assert_called_once()
+    selector, update = queue.update_one.call_args.args
+    assert selector["_id"] == "failed1" and selector["phase"] == "pre_provider"
+    assert update["$set"]["state"] == "pending"
+    assert update["$set"]["draft_recovery_v6"] is True
+    assert update["$set"]["due_at"] == dt("2026-11-30T18:00:00")

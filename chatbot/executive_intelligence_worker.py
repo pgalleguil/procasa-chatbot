@@ -16,7 +16,8 @@ from uuid import uuid4
 from pymongo import ReturnDocument
 
 from .crm_metrics import active_assignment_cycle
-from .executive_conversation_intelligence import VERSION, classify_hybrid
+from .executive_conversation_intelligence import (VERSION, classify_hybrid,
+    REPORTING_VERSION, commercial_funnel_snapshot)
 from .executive_opportunities import merge_opportunities
 from .active_search import capture_active_search, find_matching_inventory
 from .active_search_followup import ensure_followup_task, refresh_active_search_batch
@@ -204,6 +205,76 @@ def _merge_search_into_summary(db, doc: dict, turns: list[dict],
         summary["followup_search_required"] = True
 
 
+def _funnel_snapshot(db, doc, summary):
+    """Read full canonical lead history, scoped to exact owner/cycle/session."""
+    marker, life = doc.get("commercial_intelligence") or {}, doc.get("lifecycle") or {}
+    owner, cycle, session = (str(life.get("assigned_to_user_id") or ""),
+                             str(life.get("current_assignment_cycle_id") or ""),
+                             str(marker.get("pending_session_id") or ""))
+    if not owner or not cycle or not session:
+        return None
+    base = db["leads"].find_one({"_id": doc["_id"],
+        "lifecycle.current_assignment_cycle_id": cycle,
+        "lifecycle.assigned_to_user_id": life.get("assigned_to_user_id")},
+        {"messages": 1, "conversation_id": 1, "source_events": 1}) or {}
+    if not base:
+        return None
+    messages = base.get("messages") or []
+    conv = str(base.get("conversation_id") or "")
+    executive = [m for m in messages if isinstance(m, dict)
+                 and m.get("channel") == "executive_whatsapp"
+                 and str(m.get("assignment_cycle_id")) == cycle
+                 and str(m.get("assigned_executive_id")) == owner
+                 and str(m.get("wasender_session_id")) == session]
+    office = [m for m in messages if isinstance(m, dict) and conv
+              and str(m.get("conversation_id") or "") == conv
+              and m.get("channel") in (None, "", "office_whatsapp", "whatsapp")
+              and m.get("source") in (None, "", "office_whatsapp", "wasender_inbound", "whatsapp_inbound", "whatsapp")]
+    event_ids = {str(e["source_event_id"]) for e in base.get("source_events") or []
+                 if isinstance(e, dict) and e.get("source_system") == "prop360" and e.get("source_event_id")}
+    portal = [m for m in messages if isinstance(m, dict)
+              and m.get("source") == "prop360" and m.get("channel") == "portal_form"
+              and str(m.get("source_event_id") or "") in event_ids]
+    # Capture epoch is deliberately not guessed from the first message.
+    health = db["crm_exec_whatsapp_capture_continuity"].find_one(
+        {"_id": session, "owner_id": owner, "status": "connected"},
+        {"connected_since": 1}) or {}
+    return commercial_funnel_snapshot(executive, office, portal, summary,
+                                      capture_start=health.get("connected_since"))
+
+
+def backfill_commercial_funnel(db, *, limit=20):
+    """Bounded reporting-only migration; never enqueue messages or tasks."""
+    repaired = 0
+    cursor = db["leads"].find({
+        "commercial_intelligence.status": "ready",
+        "commercial_intelligence.pending": False,
+        "commercial_intelligence.summary.funnel.version": {"$ne": REPORTING_VERSION},
+        "commercial_intelligence.last_processed_cycle_id": {"$exists": True},
+    }, {"_id": 1, "lifecycle": 1, "commercial_intelligence": 1}).limit(max(1, min(limit, 50)))
+    for doc in cursor:
+        marker, life = doc.get("commercial_intelligence") or {}, doc.get("lifecycle") or {}
+        cycle = life.get("current_assignment_cycle_id")
+        if not cycle or str(marker.get("last_processed_cycle_id")) != str(cycle):
+            continue
+        if not _is_authorized(db, doc):
+            continue
+        summary = marker.get("summary") or {}
+        snapshot = _funnel_snapshot(db, doc, summary)
+        if snapshot is None:
+            continue
+        result = db["leads"].update_one({
+            "_id": doc["_id"], "lifecycle.current_assignment_cycle_id": cycle,
+            "lifecycle.assigned_to_user_id": life.get("assigned_to_user_id"),
+            "commercial_intelligence.pending": False,
+            "commercial_intelligence.last_processed_message_id": marker.get("last_processed_message_id"),
+            "commercial_intelligence.summary.analyzed_at": summary.get("analyzed_at"),
+            "commercial_intelligence.summary.funnel.version": {"$ne": REPORTING_VERSION},
+        }, {"$set": {"commercial_intelligence.summary.funnel": snapshot}})
+        repaired += result.modified_count
+    return repaired
+
+
 def _finish(db, doc: dict, *, summary: dict | None, status: str) -> str:
     marker = doc.get("commercial_intelligence") or {}
     lifecycle = doc.get("lifecycle") or {}
@@ -334,6 +405,9 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     # must also prevent publishing its result.
     if not _is_authorized(db, doc):
         return _finish(db, doc, summary=None, status="stale_assignment")
+    snapshot = _funnel_snapshot(db, doc, summary)
+    if snapshot is not None:
+        summary["funnel"] = snapshot
     outcome = _finish(db, doc, summary=summary, status="ready")
     if (outcome == "ready" and doc.get("_active_search")
             and doc["_active_search"].get("followup_required")
@@ -511,6 +585,8 @@ async def executive_intelligence_worker_loop() -> None:
                         await asyncio.to_thread(silence_indexes, get_db())
                         silence_indexed = True
                     await asyncio.to_thread(process_due, get_db(), limit=2)
+                # Reporting backfill is independent of sending and formal CRM state.
+                await asyncio.to_thread(backfill_commercial_funnel, get_db(), limit=20)
                 # Every ~15 min, re-evaluate unmatched active searches against
                 # the current inventory after new listings / price reductions.
                 # This creates executive follow-up tasks, never customer sends.

@@ -104,6 +104,8 @@ def extract_yapo_publisher_more_ads(
         "publisher_profile_id": str(seller_profile_id or ""),
         "heading_text": "",
         "listing_ids": [],
+        "real_estate_listing_ids": [],
+        "real_estate_listing_urls": [],
         "distinct_listing_count": 0,
         "source": "yapo_detail_html:more_ads_heading",
     }
@@ -136,9 +138,13 @@ def extract_yapo_publisher_more_ads(
             if any(text.startswith("anuncios similares") for text in ancestor_headings):
                 break
             listing_ids: list[str] = []
+            property_urls: dict[str, str] = {}
             for anchor in ancestor.select("a[href]"):
                 href = str(anchor.get("href") or "").strip()
-                path = urlsplit(href).path
+                parsed = urlsplit(urljoin("https://www.yapo.cl/", href))
+                path = parsed.path
+                if parsed.scheme != "https" or parsed.hostname not in {"www.yapo.cl", "yapo.cl"}:
+                    continue
                 if "/user/profile/" in path.casefold():
                     continue
                 match = re.search(r"/(\d{6,})/?$", path)
@@ -149,6 +155,8 @@ def extract_yapo_publisher_more_ads(
                     continue
                 if listing_id not in listing_ids:
                     listing_ids.append(listing_id)
+                if re.fullmatch(r"/bienes-raices-(?:venta|alquiler)-[^/]+/[^/]+/\d{6,}/?", path, re.I):
+                    property_urls.setdefault(listing_id, f"https://{parsed.hostname}{path}")
             if listing_ids:
                 return {
                     "status": "extracted",
@@ -156,6 +164,8 @@ def extract_yapo_publisher_more_ads(
                     "publisher_profile_id": str(seller_profile_id or ""),
                     "heading_text": heading_text,
                     "listing_ids": listing_ids,
+                    "real_estate_listing_ids": list(property_urls),
+                    "real_estate_listing_urls": list(property_urls.values()),
                     "distinct_listing_count": len(listing_ids),
                     "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
                 }

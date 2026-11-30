@@ -28,8 +28,9 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOURCE_PRIORITY_ORDER, fold,
-    _feature_evidence, normalized_price_clp, number, parse_spatial_query_features,
-    price_in_profile_range, property_source_group, public_text, validate_profile)
+    _feature_evidence, _image_caption_view_evidence, normalized_price_clp, number, parse_spatial_query_features,
+    _listing_view_evidence, _view_feature_evidence, price_in_profile_range,
+    property_source_group, public_text, validate_profile)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
@@ -449,6 +450,17 @@ def build_profile(query: str, filters: dict[str, Any], facets: dict[str, Any]) -
         "maximum_attributes": maximum_attributes,
         **features,
     }
+    profile["match_scope"] = {
+        "operation": True,
+        "region": bool(filters.get("region") or parsed.get("region")),
+        "commune": bool(parsed.get("comunas") or
+                        ("communes" in filters and len(communes) < len(known_communes))),
+        "property_type": bool(parsed.get("property_types") or
+                             ("property_types" in filters and len(property_types) < len(known_types))),
+        "source_portal": bool(profile["source_portals_filter_enabled"] and source_portals
+                              and len(source_portals) < len(sources_all)),
+        "source_group": len(selected_groups) < len(SOURCE_PRIORITY_ORDER),
+    }
     if min_price is not None:
         profile["min_price_clp"] = min_price
     explicit_clp_budget = any(filters.get(key) not in (None, "") for key in ("max_price_clp", "min_price_clp"))
@@ -493,10 +505,19 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
             if actual is not None and actual >= minimum:
                 matched.append(f"{key}: {actual} (mín. {minimum})")
         for feature in profile.get("required_features", []):
-            if _feature_evidence(original, feature) is True and _spatial_claim(feature):
-                claim, is_distance = _spatial_claim(feature)
-                matched.append((f"La ficha declara {claim}; distancia no validada por coordenadas"
-                                if is_distance else f"La ficha describe {claim}; no hay verificación independiente del entorno"))
+            if _feature_evidence(original, feature) is True:
+                if fold(feature) == "vista al mar/playa":
+                    matched.append("La descripción de fotografía respalda vista al mar o playa; confirmar visualmente antes de recomendar")
+                elif _spatial_claim(feature):
+                    claim, is_distance = _spatial_claim(feature)
+                    matched.append((f"La ficha declara {claim}; distancia no validada por coordenadas"
+                                    if is_distance else f"La ficha describe {claim}; no hay verificación independiente del entorno"))
+            elif fold(feature) == "vista al mar/playa" and _listing_view_evidence(original) is True:
+                matched.append("El anuncio declara vista al mar o playa, pero falta evidencia visual (fotografía o descripción de imagen) en el catálogo")
+            elif (fold(feature) == "vista al mar/playa"
+                  and _image_caption_view_evidence(original) is True
+                  and original.get("image_captions_verified") is not True):
+                matched.append("La descripción automática de imagen sugiere vista al mar o playa, pendiente de validación humana")
         for feature in profile.get("excluded_features", []):
             if _feature_evidence(original, feature) is False and _spatial_claim(feature):
                 matched.append(f"La ficha declara {_spatial_distance_claim(feature)}; distancia no validada por coordenadas")
@@ -526,29 +547,40 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
 def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     """Count evidence-backed request criteria; this is not a model probability."""
     checks: list[tuple[str, bool | None]] = []
+    scope = profile.get("match_scope") or {}
+    query = fold(profile.get("query"))
+
+    def requested(name: str, fallback: bool) -> bool:
+        return bool(scope[name]) if name in scope else fallback
 
     def add(label: str, value: bool | None):
         checks.append((label, value if isinstance(value, bool) else None))
 
     add("Operación", fold(row.get("operation")) == fold(profile.get("operation")))
-    commune = fold(row.get("commune"))
     selected_communes = {fold(value) for value in profile.get("comunas", [])}
-    add("Comuna", (commune in selected_communes) if commune else None)
-    property_type = fold(row.get("property_type"))
+    query_mentions_commune = any(re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", query)
+                                 for value in selected_communes)
+    if requested("commune", query_mentions_commune):
+        commune = fold(row.get("commune"))
+        add("Comuna", (commune in selected_communes) if commune else None)
     selected_types = {fold(value) for value in profile.get("property_types", [])}
-    add("Tipo", (property_type in selected_types) if property_type else None)
+    query_mentions_type = any(re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", query)
+                              for value in selected_types)
+    if requested("property_type", query_mentions_type):
+        property_type = fold(row.get("property_type"))
+        add("Tipo", (property_type in selected_types) if property_type else None)
 
     requested_region = fold(profile.get("region"))
-    if requested_region:
+    if requested("region", bool(requested_region)):
         row_region = fold(row.get("region"))
         add("Región", (row_region == requested_region) if row_region else None)
 
-    if profile.get("source_portals_filter_enabled"):
+    if requested("source_portal", False):
         selected_sources = {fold(value) for value in profile.get("source_portals", [])}
         source = fold(row.get("source_portal") or row.get("source_type"))
         add("Fuente", source in selected_sources)
     selected_groups = set(profile.get("source_groups", SOURCE_PRIORITY_ORDER))
-    if selected_groups != set(SOURCE_PRIORITY_ORDER):
+    if requested("source_group", selected_groups != set(SOURCE_PRIORITY_ORDER)):
         add("Origen", property_source_group(row) in selected_groups)
 
     has_budget = (profile.get("max_price_clp") not in (None, MAX_BUDGET_CLP)
@@ -573,6 +605,9 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
     for feature in profile.get("excluded_features", []):
         evidence = _feature_evidence(row, feature)
         add(f"Lejos de {feature}", (evidence is False) if evidence is not None else None)
+    for feature in profile.get("preferred_features", []):
+        evidence = _feature_evidence(row, feature)
+        add(feature, (evidence is True) if evidence is not None else None)
 
     target = profile.get("verified_location") or {}
     if target:

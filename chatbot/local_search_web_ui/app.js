@@ -323,9 +323,9 @@
     if (card.description) content.append(el("p", "property-description", card.description));
     const featureText = (card.features_display || "").split(" · ").filter(Boolean).slice(0, 5);
     if (featureText.length) { const features = el("div", "feature-chips"); featureText.forEach(text => features.append(el("span", "feature-chip", text))); content.append(features); }
-    const declaredEvidence = (card.coincidencias || []).find(item => /^(La ficha declara|La ficha describe)/.test(item));
-    const unknownFeatures = (card.match_unknown || []).filter(item => /cercan|distancia|sector|tranquil|colegio|supermerc|metro|plaza|discoteca|barrio rojo/i.test(item));
-    if (declaredEvidence) content.append(el("p", "evidence-note confirmed", `Evidencia: ${declaredEvidence}`));
+    const declaredEvidence = (card.coincidencias || []).find(item => /^(La ficha declara|La ficha describe|El anuncio declara|La descripción de fotografía respalda|La descripción automática de imagen sugiere)/.test(item));
+    const unknownFeatures = (card.match_unknown || []).filter(item => /cercan|distancia|sector|tranquil|colegio|supermerc|metro|plaza|discoteca|barrio rojo|vista|playa|mar/i.test(item));
+    if (declaredEvidence) content.append(el("p", "evidence-note unknown", `Evidencia pendiente de confirmar: ${declaredEvidence}`));
     else if (unknownFeatures.length) content.append(el("p", "evidence-note unknown", `Sin evidencia en la ficha: ${unknownFeatures.slice(0, 3).join("; ")}`));
     const bottom = el("div", "card-bottom"); const source = el("div", "source-line");
     source.append(el("span", "source-pill", card.source_group_label || "Anunciante sin clasificar"));

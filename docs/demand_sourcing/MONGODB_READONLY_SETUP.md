@@ -33,9 +33,9 @@ En **Security → Network Access**, permite la IP pública actual de este comput
 En Atlas, abre **Connect → Drivers** para copiar el host SRV del clúster. En Windows, busca **Editar las variables de entorno de la cuenta** y crea una variable de usuario:
 
 - Nombre: `MONGODB_READONLY_URI`
-- Valor: `mongodb+srv://procasa_search_reader:<CONTRASENA_URL_ENCODED>@<HOST_DEL_CLUSTER>/URLS?authSource=admin&retryWrites=false&w=majority&appName=ProcasaLocalReadonly`
+- Valor: URI completo que entrega Atlas para el usuario de solo lectura, guardado únicamente en la variable de Windows.
 
-Sustituye el host por el entregado por Atlas y la contraseña por la contraseña del usuario, codificando como URL los caracteres reservados. Conserva `authSource=admin` y la ruta de base `URLS`. La variable queda en el perfil local de Windows; no la guardes en el repositorio ni en `demand_config.json`.
+Atlas genera el URI con host SRV y credenciales; copia ese valor directamente a la variable. Comprueba que use la base `URLS` y `authSource=admin`. La variable queda en el perfil local de Windows; no escribas el URI en el repositorio ni en `demand_config.json`.
 
 Cierra todas las instancias del buscador y vuelve a abrirlo desde el acceso directo para que Windows entregue la variable al proceso. Si la URI falla, revisa host, contraseña codificada, `authSource`, IP permitida y el rol efectivo del usuario.
 

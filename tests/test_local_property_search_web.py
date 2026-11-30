@@ -124,6 +124,14 @@ def test_soft_metro_proximity_language_is_a_preference_not_a_hard_requirement():
      ["cercanía a supermercado", "cercanía a servicios de salud"], [], []),
     ("Departamento en venta en Las Condes, no cerca del metro",
      [], ["cercanía al metro"], []),
+    ("Departamento venta vista playa",
+     ["vista al mar/playa"], [], []),
+    ("Departamento venta vista despejada hacia el mar",
+     ["vista al mar/playa"], [], []),
+    ("Departamento venta idealmente con vista al mar",
+     [], [], ["vista al mar/playa"]),
+    ("Departamento venta sin vista a la playa",
+     [], ["vista al mar/playa"], []),
 ])
 def test_common_customer_location_requests_are_interpreted_as_hard_filters_or_preferences(
         query, required, excluded, preferred):
@@ -160,6 +168,53 @@ def test_requirement_match_percent_counts_only_explicit_evidence_not_model_score
                              "match_unknown": []}
     assert unknown_metrics == {"match_percent": 75, "match_confirmed": 3, "match_total": 4,
                                "match_unknown": ["cercanía a supermercado"]}
+
+
+def test_match_percent_ignores_unrequested_communes_and_counts_sea_view_evidence():
+    search_facets = catalog_facets({
+        "nunoa": {"commune": "Ñuñoa", "property_type": "Departamento", "source_portal": "PROCASA"},
+        "vina": {"commune": "Viña del Mar", "property_type": "Casa", "source_portal": "PROCASA"},
+    })
+    profile, _ = build_profile("departamento venta vista playa", {}, search_facets)
+    assert profile["required_features"] == ["vista al mar/playa"]
+    assert profile["match_scope"]["commune"] is False
+    assert profile["match_scope"]["property_type"] is True
+
+    unknown = request_match_metrics(profile, {
+        "operation": "VENTA", "commune": "Ñuñoa", "property_type": "Departamento",
+        "description": "Vista despejada y luminosa",
+    })
+    explicit = request_match_metrics(profile, {
+        "operation": "VENTA", "commune": "Ñuñoa", "property_type": "Departamento",
+        "image_captions": ["Vista panorámica hacia la playa"], "image_captions_verified": True,
+    })
+    assert unknown == {"match_percent": 67, "match_confirmed": 2, "match_total": 3,
+                       "match_unknown": ["vista al mar/playa"]}
+    assert explicit == {"match_percent": 100, "match_confirmed": 3, "match_total": 3,
+                        "match_unknown": []}
+
+
+def test_listing_text_claim_does_not_count_as_visual_evidence_for_sea_view():
+    facets_data = catalog_facets({
+        "nunoa": {"commune": "Ñuñoa", "property_type": "Departamento", "source_portal": "PROCASA"},
+        "vina": {"commune": "Viña del Mar", "property_type": "Casa", "source_portal": "PROCASA"},
+    })
+    profile, _ = build_profile("departamento venta vista playa", {}, facets_data)
+    claimed = request_match_metrics(profile, {
+        "operation": "VENTA", "commune": "Ñuñoa", "property_type": "Departamento",
+        "description": "Vista panorámica hacia la playa",
+    })
+    assert claimed == {"match_percent": 67, "match_confirmed": 2, "match_total": 3,
+                       "match_unknown": ["vista al mar/playa"]}
+
+    candidate = {"listing_key": "claim-only", "operation": "VENTA", "commune": "Ñuñoa",
+                 "property_type": "Departamento", "description": "Vista panorámica hacia la playa",
+                 "source_type": "PROCASA", "source_portal": "PROCASA"}
+    result = LocalPropertyIndex([candidate]).search(profile, now=datetime(2026, 11, 27, tzinfo=timezone.utc))
+    result.update({"elapsed_ms": 1, "catalog_sha256": "fixture", "as_of": "2026-11-27T00:00:00+00:00"})
+    explained = explain_cards(result, {"claim-only": candidate}, profile)
+    assert explained["compatible_count"] == 0
+    assert any("falta evidencia visual" in reason for reason in explained["review"][0]["coincidencias"])
 
 
 def test_named_school_is_not_misread_as_a_second_commune_filter():

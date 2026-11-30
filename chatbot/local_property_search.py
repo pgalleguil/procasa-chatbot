@@ -50,6 +50,19 @@ _SPATIAL_NEAR = r"(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocos?\s+paso
 _SPATIAL_FAR = r"(?:lejos|alejad[oa]s?|distante[s]?|apartad[oa]s?)"
 _SPATIAL_CONNECTORS = r"(?:(?:de|del|a|al|la|el|los|las|un|una|unos|unas)\s+){0,3}"
 _SPATIAL_SOFT = re.compile(r"\b(?:ideal(?:mente)?|ojala|ojal[aá]|preferible|deseable|si\s+tiene|de\s+preferencia)\b")
+_VIEW_FEATURE = "vista al mar/playa"
+_VIEW_ALIASES = {
+    "vista al mar/playa", "vista al mar", "vista a la playa", "vista playa", "vista al oceano",
+    "sea view", "ocean view", "beach view", "sea_view", "ocean_view", "beach_view",
+}
+_VIEW_CLAIM = re.compile(
+    r"(?:\b(?:vista|vistas|visual|visuales)"
+    r"(?:\s+(?:despejada|panoramica|privilegiada|directa|frontal|parcial|amplia|abierta)){0,3}"
+    r"\s+(?:(?:al|a\s+la|a|del|de\s+la|de|hacia\s+el|hacia\s+la|hacia)\s+)?"
+    r"(?:mar|oceano|playa|costa|litoral)\b|"
+    r"\b(?:se\s+)?(?:puede\s+)?(?:ve|observa|aprecia|divisa)\s+"
+    r"(?:(?:el|la)\s+)?(?:mar|oceano|playa|costa|litoral)\b)"
+)
 
 
 def fold(value):
@@ -236,10 +249,16 @@ def property_text(row):
         features = " ".join(f"{k} {v}" for k, v in features.items())
     elif isinstance(features, (list, tuple, set)):
         features = " ".join(str(v) for v in features)
+    image_captions = public_value(row.get("image_captions") or [])
+    if isinstance(image_captions, dict):
+        image_captions = " ".join(f"{key} {value}" for key, value in image_captions.items())
+    elif isinstance(image_captions, (list, tuple, set)):
+        image_captions = " ".join(str(value) for value in image_captions)
     return " ".join(public_text(v) for v in (
         row.get("property_type"), row.get("commune"), row.get("title"),
         row.get("description"), row.get("search_text"),
-        features, " ".join(f"{k} {attrs[k]}" for k in ATTRIBUTES if k in attrs)
+        features, " ".join(f"{k} {attrs[k]}" for k in ATTRIBUTES if k in attrs),
+        "Descripción de fotografías " + str(image_captions) if image_captions else ""
     ) if v)
 
 def profile_text(profile):
@@ -355,6 +374,17 @@ def parse_spatial_query_features(query):
         target = preferred if soft and soft.start() <= quiet_match.start() else required
         if "sector tranquilo" not in target:
             target.append("sector tranquilo")
+    view_match = _VIEW_CLAIM.search(text)
+    if view_match:
+        prefix = text[max(0, view_match.start() - 45):view_match.start()]
+        if re.search(r"\b(?:sin|no|evitar|evitando|excluir|excluyendo)\b(?:\s+[\w]+){0,3}\s*$", prefix):
+            target = excluded
+        elif soft and soft.start() <= view_match.start():
+            target = preferred
+        else:
+            target = required
+        if _VIEW_FEATURE not in target:
+            target.append(_VIEW_FEATURE)
     return {key: values for key, values in (("required_features", required),
                                             ("excluded_features", excluded),
                                             ("preferred_features", preferred)) if values}
@@ -442,6 +472,99 @@ def _spatial_spec(term):
     return None
 
 
+def _view_text_evidence(text):
+    normalized = fold(text)
+    positive = negative = False
+    negation = re.compile(r"\b(?:sin|no|evitar|evitando|excluir|excluyendo)\b(?:\s+[\w]+){0,3}\s*$")
+    for match in _VIEW_CLAIM.finditer(normalized):
+        prefix = normalized[max(0, match.start() - 45):match.start()]
+        if negation.search(prefix):
+            negative = True
+        else:
+            positive = True
+    if positive == negative:
+        return None
+    return positive
+
+
+def _listing_view_evidence(row):
+    listing = dict(row)
+    listing.pop("image_captions", None)
+    listing.pop("visual_features", None)
+    return _view_text_evidence(property_text(listing))
+
+
+def _image_caption_view_evidence(row):
+    captions = row.get("image_captions") or []
+    if isinstance(captions, str):
+        captions = [captions]
+    elif isinstance(captions, dict):
+        captions = [" ".join(f"{key} {value}" for key, value in captions.items())]
+    values = [evidence for caption in captions if isinstance(caption, str)
+              if (evidence := _view_text_evidence(caption)) is not None]
+    known = set(values)
+    return next(iter(known)) if len(known) == 1 else None
+
+
+def _view_feature_evidence(row):
+    """Require image-derived evidence for positive sea/beach-view matches.
+
+    Listing copy can advertise a view that the property photos do not show. A
+    positive text claim is therefore surfaced for review, but it does not make
+    this hard visual requirement compatible by itself.
+    """
+    aliases = {fold(value).replace("_", " ") for value in _VIEW_ALIASES}
+    values = []
+    true_values = {"true", "yes", "si", "incluida", "incluido", "tiene", "visible"}
+    false_values = {"false", "no", "sin", "no tiene", "no incluye", "no visible"}
+    visual_verified = (row.get("image_captions_verified") is True
+                       or row.get("visual_features_verified") is True)
+    caption_evidence = _image_caption_view_evidence(row)
+    listing_evidence = _listing_view_evidence(row)
+    if not visual_verified and caption_evidence is not None:
+        # A machine caption that conflicts with listing copy is unresolved, not
+        # enough to either confirm or reject the requested view.
+        if listing_evidence is not None and listing_evidence != caption_evidence:
+            return None
+    for source in ((row.get("visual_features") or {},) if visual_verified else ()):
+        if isinstance(source, dict):
+            for key, value in source.items():
+                if fold(key).replace("_", " ") not in aliases:
+                    continue
+                if isinstance(value, bool):
+                    values.append(value)
+                elif isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
+                    values.append(bool(value))
+                elif isinstance(value, str):
+                    normalized = fold(value)
+                    if normalized in true_values:
+                        values.append(True)
+                    elif normalized in false_values:
+                        values.append(False)
+                    else:
+                        evidence = _view_text_evidence(value)
+                        if evidence is not None:
+                            values.append(evidence)
+        elif isinstance(source, (list, tuple, set)):
+            for item in source:
+                normalized = fold(item).replace("_", " ")
+                if normalized in aliases:
+                    values.append(True)
+                else:
+                    evidence = _view_text_evidence(item)
+                    if evidence is not None:
+                        values.append(evidence)
+    if visual_verified:
+        if caption_evidence is not None:
+            values.append(caption_evidence)
+    # An explicit denial in listing data is useful negative evidence. A positive
+    # listing claim alone remains unknown until imagery supplies corroboration.
+    if listing_evidence is False:
+        values.append(False)
+    known = set(values)
+    return next(iter(known)) if len(known) == 1 else None
+
+
 def _spatial_text_evidence(text, spec):
     normalized = fold(text)
     if spec["kind"] == "quiet":
@@ -512,6 +635,8 @@ def _spatial_feature_evidence(row, spec):
 
 def _feature_evidence(row, term):
     normalized_term = fold(term).replace("_", " ")
+    if normalized_term in {fold(value).replace("_", " ") for value in _VIEW_ALIASES}:
+        return _view_feature_evidence(row)
     if normalized_term in {"metro", "estacion de metro", "estacion del metro",
                            "cercania al metro", "cerca del metro", "near metro",
                            "metro proximity", "cerca de metro", "cerca de la estacion de metro"}:

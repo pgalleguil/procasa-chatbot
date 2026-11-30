@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 import pytest
-from chatbot.local_property_search import LocalPropertyIndex, normalized_price_clp
+from chatbot.local_property_search import LocalPropertyIndex, normalized_price_clp, property_text
 
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
 PROFILE = {"operation": "VENTA", "comunas": ["Maipú"], "property_types": ["CASA"], "max_price_clp": 100_000_000, "query": "patio amplio", "minimum_attributes": {"bedrooms": 3}}
@@ -148,6 +148,53 @@ def test_hybrid_semantic_ranking_cannot_turn_unknown_metro_proximity_into_a_matc
         "REQUIRED_FEATURE_CERCANIA_AL_METRO": 1,
         "OVER_BUDGET": 1,
     }
+
+
+@pytest.mark.parametrize(("description", "expected"), [
+    ("Vista panorámica hacia el mar", "review"),
+    ("Vista despejada a la playa", "review"),
+    ("Departamento con vista despejada", "review"),
+    ("A pasos de la playa", "review"),
+    ("Sin vista al mar", "excluded"),
+])
+def test_listing_copy_alone_cannot_confirm_a_sea_view_requirement(description, expected):
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"],
+               "query": "departamento venta vista playa"}
+    result = LocalPropertyIndex([row("candidate", description=description)]).search(profile, now=NOW)
+    assert len(result["compatible"]) == (expected == "compatible")
+    assert len(result["review"]) == (expected == "review")
+    assert sum(result["excluded"].values()) == (expected == "excluded")
+    if expected == "review":
+        assert "UNKNOWN_REQUIRED_FEATURE_VISTA_AL_MAR_PLAYA" in result["review"][0]["review_reasons"]
+
+
+def test_image_caption_can_supply_incremental_visual_evidence_for_a_sea_view():
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
+    candidate = row("captioned", description="Departamento luminoso",
+                    image_captions=["Desde la terraza se ve el mar y la playa"],
+                    image_captions_verified=True)
+    result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+    assert result["compatible_count"] == 1
+    assert result["compatible"][0]["listing_key"] == "captioned"
+    assert "mar y la playa" in property_text(candidate)
+
+
+def test_unverified_image_caption_is_suggestive_but_not_a_confirmed_sea_view():
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
+    candidate = row("unverified-caption", description="Departamento luminoso",
+                    image_captions=["Vista panorámica hacia la playa"])
+    result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
+
+
+def test_caption_and_listing_contradiction_keeps_sea_view_in_review():
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
+    candidate = row("conflict", description="Sin vista al mar",
+                    image_captions=["Vista panorámica hacia la playa"])
+    result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
 
 
 @pytest.mark.parametrize(("term", "description", "expected"), [
@@ -375,6 +422,30 @@ def test_incremental_cache(tmp_path):
     assert e.calls == ["uno","dos","uno actualizado"]
     EmbeddingCache(tmp_path / "cache.db", "model-b").load_or_encode(["a"],["uno"],e)
     assert e.calls[-1] == "uno"
+
+
+def test_new_image_caption_is_added_to_embedding_text_incrementally(tmp_path):
+    np = pytest.importorskip("numpy")
+    from chatbot.local_embedding_cache import EmbeddingCache
+
+    class Encoder:
+        def __init__(self):
+            self.calls = []
+        def encode(self, texts):
+            self.calls.extend(texts)
+            return np.array([[1., 0.] for _ in texts])
+
+    encoder = Encoder()
+    cache = EmbeddingCache(tmp_path / "image-captions.sqlite", "bge-m3-test")
+    first = row("caption-target", description="Departamento luminoso")
+    second = row("unchanged", description="Casa con patio")
+    cache.load_or_encode(["caption-target", "unchanged"],
+                         [property_text(first), property_text(second)], encoder)
+    first_with_caption = {**first, "image_captions": ["Vista panorámica hacia la playa"]}
+    cache.load_or_encode(["caption-target", "unchanged"],
+                         [property_text(first_with_caption), property_text(second)], encoder)
+    assert len(encoder.calls) == 3
+    assert "Vista panorámica hacia la playa" in encoder.calls[-1]
 
 def test_cache_namespace_needs_immutable_revision():
     from chatbot.local_embedding_cache import model_namespace

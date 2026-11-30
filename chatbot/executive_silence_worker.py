@@ -675,7 +675,7 @@ def _dispatch_locked(db, job, doc, decision, *, now, post=None):
             return "model_invalid"
         usage = {"version": "verified_stage_fallback_v1", "fallback_reason": type(exc).__name__}
     if text and any(isinstance(m, dict) and m.get("channel") == "executive_whatsapp"
-                    and _plain(m.get("content")) == _plain(text)
+                    and _plain(str(m.get("content") or "").split("\n\nSu contacto en PROCASA: ", 1)[0]) == _plain(text)
                     for m in doc.get("messages") or []):
         db[QUEUE].update_one({"_id": job["_id"], "lease": job["lease"]},
                              {"$set": {"draft_error": "draft_repeat"}})
@@ -923,12 +923,28 @@ def _requeue_failed_drafts(db, now):
         phone = normalize_phone_strict((doc or {}).get("phone"))
         if not phone or db[OUTBOX].find_one({"_id": _attempt_key(phone, job.get("attempt", 1))}, {"_id": 1}):
             continue
+        # Avoid evaluating expired inquiry evidence at midday before the valid
+        # recovery window. The normal decision independently checks the original
+        # slot, authorization, and sequence; this does not grant permission.
+        due = now
+        local = as_chile(now)
+        if job.get("attempt", 1) == 1:
+            day = local.date()
+            if not is_business_day(day) or local.hour >= 20:
+                day += timedelta(days=1)
+                while not is_business_day(day):
+                    day += timedelta(days=1)
+                due = CHILE.localize(datetime(day.year, day.month, day.day, 9)).astimezone(timezone.utc)
+            elif local.hour < 9:
+                due = CHILE.localize(datetime(day.year, day.month, day.day, 9)).astimezone(timezone.utc)
+            elif 10 <= local.hour < 18:
+                due = next_followup_slot(now)
         # A recovery is only a queue entry; the policy retains all timing gates.
         db[QUEUE].update_one({
             "_id": job["_id"], "state": "model_invalid", "phase": "pre_provider",
             "draft_recovery_v6": {"$ne": True}, "lease": {"$exists": False},
         }, {"$set": {"state": "pending", "reason": "draft_recovery_v6",
-                     "draft_recovery_v6": True, "due_at": now},
+                     "draft_recovery_v6": True, "due_at": due},
             "$unset": {"draft_retry_count": "", "draft_error": ""}})
 
 

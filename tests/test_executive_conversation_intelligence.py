@@ -392,7 +392,8 @@ def test_funnel_hot_reply_before_first_human_message_is_a_reply():
     human["timestamp"] = "2026-11-16T16:22:00+00:00"
     result = commercial_funnel_snapshot([auto, client, human], [], [], {})
     assert result["contact_state"] == "RESPONDIO_EJECUTIVO"
-    assert result["commercial_situation"] == "INFORMACION_SOLICITADA"
+    assert result["commercial_situation"] == "CONSULTA_RESPONDIDA_POR_CHAT"
+    assert result["information_answered"][0]["topic"] == "SUBSIDIO"
     assert result["reporting_only"] is True
 
 
@@ -421,4 +422,67 @@ def test_funnel_visit_coordination_and_arrival_are_not_sale():
     result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, confirmed, at1, at2], [], [], {})
     assert result["visit_milestone"] == "LLEGADA_OBSERVADA"
     assert "at2" in result["visit_evidence_refs"]
+    assert result["reporting_only"] is True
+
+
+def test_funnel_price_answer_is_not_pending():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "En cuanto está la parcela", "ask")
+    answer = turn("human_agent", "Buenas tardes, el arriendo de la parcela es 2.900.792", "answer")
+    answer["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, answer], [], [], {})
+    assert result["commercial_situation"] == "CONSULTA_RESPONDIDA_POR_CHAT"
+    assert result["information_answered"][0]["answer_ref"] == "answer"
+    assert result["responsible_review"] == "CLIENTE_O_SEGUIMIENTO"
+    assert not result["information_unresolved"]
+
+
+def test_funnel_partial_answer_does_not_resolve_transport():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "Dónde se encuentra? El galpón cuáles son los metros o micros que se encuentran cerca?", "ask")
+    answer = turn("human_agent", "Se encuentra en la comuna de La Pintana, como referencia avenida Gabriela y acceso sur", "answer")
+    answer["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, answer], [], [], {})
+    assert result["commercial_situation"] == "INFORMACION_PARCIAL"
+    assert [x["topic"] for x in result["information_answered"]] == ["UBICACION"]
+    assert [x["topic"] for x in result["information_unresolved"]] == ["TRANSPORTE"]
+
+
+def test_funnel_pending_documentation_is_not_resolved_by_property_link():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "Qué otros requisitos son", "ask")
+    promise = turn("human_agent", "Se los envío cuando llegue a mi casa", "promise")
+    promise["timestamp"] = "2026-11-16T16:22:00+00:00"
+    link = turn("human_agent", "https://www.procasa.cl/1234", "link")
+    link["timestamp"] = "2026-11-16T16:23:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, promise, link], [], [], {})
+    assert result["commercial_situation"] == "GESTION_PROMETIDA_POR_VERIFICAR"
+    assert result["information_unresolved"][0]["topic"] == "DOCUMENTACION"
+
+
+def test_funnel_inventory_gap_is_not_client_silence():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "Estoy en búsqueda de un departamento de 1-2 dormitorios", "ask")
+    answer = turn("human_agent", "No tengo en estos momentos, lo siento", "answer")
+    answer["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, answer], [], [], {})
+    assert result["commercial_situation"] == "ALTERNATIVAS_SIN_INVENTARIO_CONFIRMADO"
+    assert result["responsible_review"] == "REVISAR_EJECUTIVO"
+
+
+def test_funnel_post_visit_negotiation_is_not_old_pending_visit():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "Podemos agendar visita?", "ask")
+    confirmed = turn("human_agent", "Confirmado a las 17.30", "confirmed")
+    confirmed["timestamp"] = "2026-11-16T16:22:00+00:00"
+    at1 = turn("human_agent", "Ya llegué", "at1")
+    at1["timestamp"] = "2026-11-16T17:29:00+00:00"
+    at2 = turn("customer", "Llegué", "at2")
+    at2["timestamp"] = "2026-11-16T17:31:00+00:00"
+    objection = turn("customer", "La verdad eso me complicó porque en otros lados no se paga ese concepto", "objection")
+    objection["timestamp"] = "2026-11-16T18:30:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, confirmed, at1, at2, objection], [], [], {})
+    assert result["commercial_situation"] == "NEGOCIACION_POST_VISITA"
+    assert result["visit_milestone"] == "LLEGADA_OBSERVADA"
+    assert result["post_visit_negotiation"] is True
     assert result["reporting_only"] is True

@@ -99,12 +99,15 @@ def cancel_pending_batches_for_human(db, *, phone, takeover_at=None):
 def _human_takeover_after_batch_start(db, *, phone, started_at):
     try:
         lead = db["leads"].find_one(
-            {"phone": phone}, {"human_takeover_at": 1, "lifecycle.human_takeover_at": 1}
+            {"phone": phone}, {"human_takeover_at": 1, "lifecycle.human_takeover_at": 1, "is_paused": 1}
         ) or {}
     except (KeyError, AssertionError, AttributeError):
         # Minimal queue-only test doubles and isolated queue consumers do not
         # necessarily expose the leads repository.
         return False
+    # A paused conversation must also suppress batches generated before handoff.
+    if lead.get("is_paused") is True:
+        return True
     takeover = lead.get("human_takeover_at") or (lead.get("lifecycle") or {}).get("human_takeover_at")
     if not takeover:
         return False

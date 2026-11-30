@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from chatbot.local_property_search_web import build_profile, catalog_facets, create_app, parse_natural_query
+from chatbot.local_property_search_web import build_profile, catalog_facets, create_app, explain_cards, parse_natural_query
 from chatbot.local_property_search import LocalPropertyIndex
 from scripts.local_property_search_app import classify_result, result_rows
 from scripts.prepare_local_property_search_catalog import prepare_catalog
@@ -108,10 +108,104 @@ def test_soft_metro_proximity_language_is_a_preference_not_a_hard_requirement():
     assert parsed["preferred_features"] == ["cercanía al metro"]
 
 
+@pytest.mark.parametrize(("query", "required", "excluded", "preferred"), [
+    ("Casa en arriendo en Las Condes, 3 dormitorios, 2 baños y 1 estacionamiento, hasta $1.200.000, cerca de un colegio particular",
+     ["cercanía a colegio"], [], []),
+    ("Departamento en venta en Las Condes, 2 dormitorios, cerca del Colegio San Ignacio",
+     ["cercanía a colegio: san ignacio"], [], []),
+    ("Casa en venta en Maipú, cerca de una plaza y en un sector tranquilo",
+     ["cercanía a plaza", "sector tranquilo"], [], []),
+    ("Departamento en arriendo en Maipú, lejos de discotecas y del barrio rojo",
+     [], ["cercanía a discotecas", "cercanía a barrio rojo"], []),
+    ("Casa en venta en Las Condes, idealmente cerca de un parque",
+     [], [], ["cercanía a parque"]),
+    ("Departamento venta Las Condes cerca de supermercado y farmacia",
+     ["cercanía a supermercado", "cercanía a servicios de salud"], [], []),
+    ("Departamento en venta en Las Condes, no cerca del metro",
+     [], ["cercanía al metro"], []),
+])
+def test_common_customer_location_requests_are_interpreted_as_hard_filters_or_preferences(
+        query, required, excluded, preferred):
+    parsed = parse_natural_query(query, facets())
+    assert parsed.get("required_features", []) == required
+    assert parsed.get("excluded_features", []) == excluded
+    assert parsed.get("preferred_features", []) == preferred
+
+
+def test_natural_query_combines_baseline_attributes_budget_and_neighborhood_requirements():
+    query = ("Casa en arriendo en Las Condes, 3 dormitorios, 2 baños, 1 estacionamiento, "
+             "hasta $1.200.000, cerca de un colegio particular y tranquila")
+    profile, _ = build_profile(query, {}, facets())
+    assert profile["operation"] == "arriendo"
+    assert profile["comunas"] == ["Las Condes"]
+    assert profile["property_types"] == ["CASA"]
+    assert profile["minimum_attributes"] == {"bedrooms": 3, "bathrooms": 2, "parking": 1}
+    assert profile["max_price_clp"] == 1_200_000
+    assert profile["required_features"] == ["cercanía a colegio", "sector tranquilo"]
+
+
+def test_named_school_is_not_misread_as_a_second_commune_filter():
+    search_facets = catalog_facets({
+        "providencia": {"commune": "Providencia", "property_type": "DEPARTAMENTO", "source_portal": "PROCASA"},
+        "san-ignacio": {"commune": "San Ignacio", "property_type": "DEPARTAMENTO", "source_portal": "PROCASA"},
+    })
+    parsed = parse_natural_query("departamento en venta en Providencia, cerca del Colegio San Ignacio", search_facets)
+    assert parsed["comunas"] == ["Providencia"]
+    assert parsed["required_features"] == ["cercanía a colegio: san ignacio"]
+
+
+def test_property_type_parser_prefers_exact_catalog_type_over_compound_variants():
+    search_facets = catalog_facets({
+        "house": {"commune": "Maipú", "property_type": "Casa", "source_portal": "PROCASA"},
+        "house-parcel": {"commune": "Maipú", "property_type": "Casa / Parcela", "source_portal": "PROCASA"},
+        "office": {"commune": "Las Condes", "property_type": "Oficina", "source_portal": "PROCASA"},
+        "office-local": {"commune": "Las Condes", "property_type": "Oficina / Local Comercial", "source_portal": "PROCASA"},
+    })
+    assert parse_natural_query("casa en venta en Maipú", search_facets)["property_types"] == ["Casa"]
+    assert parse_natural_query("oficina en arriendo en Las Condes", search_facets)["property_types"] == ["Oficina"]
+
+
 def test_unconfirmed_metro_requirement_is_labeled_as_pending_not_a_match():
     result = classify_result({"review_reasons": ["UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO"]}, False)
     assert result["ajuste"] == "Datos obligatorios pendientes"
     assert result["motivos"] == ["La ficha no confirma cercanía al metro"]
+
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("UNKNOWN_REQUIRED_FEATURE_CERCANIA_A_COLEGIO", "La ficha no confirma cercanía a un colegio"),
+    ("UNKNOWN_REQUIRED_FEATURE_CERCANIA_A_COLEGIO_SAN_IGNACIO", "La ficha no confirma cercanía al colegio indicado"),
+    ("UNKNOWN_REQUIRED_FEATURE_CERCANIA_A_PLAZA", "La ficha no confirma cercanía a una plaza"),
+    ("UNKNOWN_REQUIRED_FEATURE_SECTOR_TRANQUILO", "La ficha no confirma un entorno tranquilo"),
+])
+def test_unconfirmed_common_requirements_are_labeled_as_pending(reason, expected):
+    result = classify_result({"review_reasons": [reason]}, False)
+    assert result["ajuste"] == "Datos obligatorios pendientes"
+    assert result["motivos"] == [expected]
+
+
+def test_spatial_match_explanation_does_not_claim_coordinate_verification():
+    from chatbot.local_property_search import LocalPropertyIndex
+    candidate = {**ROWS["listing-1"], "listing_key": "near-plaza", "operation": "VENTA",
+                 "source_type": "PROCASA", "source_portal": "PROCASA",
+                 "property_type": "DEPARTAMENTO", "commune": "Las Condes", "price_clp": 250_000_000,
+                 "price_currency": "CLP", "price_uf": None,
+                 "price_valid": True, "published": True, "operational_state": "ACTIVE",
+                 "internal_available": True, "internal_availability_state": "AVAILABLE_PER_PROP360",
+                 "source_update_fresh": True, "source_updated_at": "2026-11-27T00:00:00+00:00",
+                 "last_price_verified_at": datetime(2026, 11, 27, tzinfo=timezone.utc),
+                 "description": "A una cuadra de la plaza"}
+    profile = {"operation": "venta", "comunas": ["Las Condes"], "property_types": ["DEPARTAMENTO"],
+               "max_price_clp": 300_000_000, "minimum_attributes": {"bedrooms": 2},
+               "required_features": ["cercanía a plaza"]}
+    result = LocalPropertyIndex([candidate]).search(profile, now=datetime(2026, 11, 27, tzinfo=timezone.utc))
+    result.update({"elapsed_ms": 0, "catalog_sha256": "fixture", "as_of": "2026-11-27T00:00:00+00:00"})
+    result.setdefault("mode", "bm25")
+    result.setdefault("reranked", False)
+    explained = explain_cards(result, {"near-plaza": candidate}, profile)
+    assert explained["compatible_count"] == 1, explained["review"][0].get("review_reasons")
+    assert any("La ficha declara cercanía a una plaza" in item
+               and "distancia no validada por coordenadas" in item
+               for item in explained["compatible"][0]["coincidencias"])
 
 
 def test_end_to_end_parser_hard_filters_and_semantic_ranking_are_separate():
@@ -309,6 +403,12 @@ def test_procasa_sync_requires_sqlite_path_and_never_falls_back_to_mongo_uri(tmp
     monkeypatch.setenv("MONGODB_READONLY_URI", "mongodb://read-only-test-placeholder")
     app = create_app(engine, tmp_path / "history-with-sync.sqlite", testing=True)
     with TestClient(app) as client:
+        for _ in range(100):
+            status = client.get("/api/status").json()
+            if status["ready"] and status["active_jobs"] == 0:
+                break
+            time.sleep(.01)
+        assert status["ready"] is True, status
         response = client.post("/api/catalog/procasa-sync", json={})
         assert response.status_code == 202
         job_id = response.json()["job_id"]

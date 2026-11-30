@@ -131,9 +131,37 @@ def classify_result(item, verified):
             status = "Disponibilidad interna pendiente de confirmación"
     else:
         status = "Publicación verificada" if verified else "Por verificar — no ofrecer aún"
+    def reason_text(reason):
+        if reason in REASONS:
+            return REASONS[reason]
+        if reason.startswith("UNKNOWN_REQUIRED_FEATURE_"):
+            code = reason.removeprefix("UNKNOWN_REQUIRED_FEATURE_")
+            labels = {
+                "CERCANIA_AL_METRO": "cercanía al metro",
+                "CERCANIA_A_COLEGIO": "cercanía a un colegio",
+                "CERCANIA_A_UNIVERSIDAD": "cercanía a una universidad",
+                "CERCANIA_A_PLAZA": "cercanía a una plaza",
+                "CERCANIA_A_PARQUE": "cercanía a un parque o área verde",
+                "CERCANIA_A_SUPERMERCADO": "cercanía a un supermercado",
+                "CERCANIA_A_SERVICIOS_DE_SALUD": "cercanía a servicios de salud",
+                "CERCANIA_A_DISCOTECAS": "distancia de lugares de vida nocturna",
+                "CERCANIA_A_BARRIO_ROJO": "distancia de un barrio/zona roja",
+                "SECTOR_TRANQUILO": "un entorno tranquilo",
+            }
+            label = next((value for key, value in labels.items() if code == key or code.startswith(key + "_")),
+                         "el requisito espacial indicado")
+            if code.startswith("CERCANIA_A_COLEGIO_"):
+                label = "cercanía al colegio indicado"
+            return "La ficha no confirma " + label
+        if reason.startswith("UNKNOWN_FORBIDDEN_FEATURE_"):
+            return "No hay información suficiente para confirmar que la propiedad esté lejos del elemento solicitado"
+        if reason.startswith("UNKNOWN_"):
+            return "Falta " + LABELS.get(reason[8:].lower(), reason[8:].replace("_", " ").lower())
+        return REASONS.get(reason, reason)
+
     return {"ajuste": fit,
             "estado": status,
-            "motivos":[REASONS.get(r, "Falta " + LABELS.get(r[8:].lower(), r)) if r.startswith("UNKNOWN_") else REASONS.get(r,r) for r in reasons]}
+            "motivos":[reason_text(r) for r in reasons]}
 
 def result_rows(result, catalog):
     rows = []

@@ -31,6 +31,22 @@ _CHILEAN_PHONE = re.compile(
 )
 _PRIVATE_FIELD = re.compile(r"(?:owner|contact|email|e-mail|mail|phone|telephone|telefono|teléfono|whatsapp|conversation|lead|crm|agent_name)", re.I)
 
+_SPATIAL_TARGETS = (
+    ("cercanía al metro", r"(?:estacion(?:es)?(?:\s+(?:de|del))?\s+)?metro", {"near_metro", "near metro", "metro proximity", "cerca del metro", "cercania_al_metro"}),
+    ("cercanía a colegio", r"(?:colegios?|escuelas?|liceos?|jardines?\s+infantiles?)", {"near_school", "school nearby", "colegio_cerca", "cerca_colegio"}),
+    ("cercanía a universidad", r"(?:universidades?|campus)", {"near_university", "university nearby"}),
+    ("cercanía a plaza", r"plazas?", {"near_plaza", "plaza cercana"}),
+    ("cercanía a parque", r"(?:parques?|areas?\s+verdes?)", {"near_park", "near_green_area", "park nearby"}),
+    ("cercanía a supermercado", r"supermercados?", {"near_supermarket", "supermarket nearby"}),
+    ("cercanía a servicios de salud", r"(?:hospitales?|clinicas?|consultorios?|farmacias?|centros?\s+medicos?)", {"near_health_service", "near_hospital", "near_pharmacy"}),
+    ("cercanía a discotecas", r"(?:discotecas?|clubs?\s+nocturnos?|pubs?|bares?)", {"near_nightlife", "near_discotheque", "nightlife nearby"}),
+    ("cercanía a barrio rojo", r"(?:barrios?\s+rojos?|zonas?\s+rojas?|zonas?\s+de\s+prostitucion)", {"near_red_light_district"}),
+)
+_SPATIAL_NEAR = r"(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocos?\s+pasos|a\s+(?:una|dos|tres|cuatro|cinco|\d+)\s+cuadras?|a\s+pocas?\s+cuadras?|a\s+corta\s+distancia|a\s+(?:uno|dos|tres|cuatro|cinco|\d+)\s+minutos?\s+(?:a\s+pie|caminando)|al\s+lado|frente\s+a)"
+_SPATIAL_FAR = r"(?:lejos|alejad[oa]s?|distante[s]?|apartad[oa]s?)"
+_SPATIAL_CONNECTORS = r"(?:(?:de|del|a|al|la|el|los|las|un|una|unos|unas)\s+){0,3}"
+_SPATIAL_SOFT = re.compile(r"\b(?:ideal(?:mente)?|ojala|ojal[aá]|preferible|deseable|si\s+tiene|de\s+preferencia)\b")
+
 
 def fold(value):
     return "".join(c for c in unicodedata.normalize("NFKD", str(value or "").casefold())
@@ -238,6 +254,103 @@ def _recent(value, hours, now):
     return 0 <= age <= hours * 3600
 
 
+def _spatial_relation(text, start, end):
+    """Return near/far/None for an explicit relation attached to a place."""
+    before = text[max(0, start - 100):start]
+    after = text[end:end + 70]
+    near_before = re.search(r"\b" + _SPATIAL_NEAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", before)
+    far_before = re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", before)
+    near_after = re.match(r"\s*(?:(?:esta|queda|se\s+encuentra)\s+)?" + _SPATIAL_NEAR + r"\b", after)
+    far_after = re.match(r"\s*(?:(?:esta|queda|se\s+encuentra)\s+)?" + _SPATIAL_FAR + r"\b", after)
+    joiner = re.search(r"\b(?:y|e|o)\s+(?:(?:de|del|a|al|la|el|los|las)\s+)*$", before)
+    inherited = None
+    if joiner:
+        prior = before[:joiner.start()]
+        if re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", prior):
+            inherited = "far"
+        elif re.search(r"\b" + _SPATIAL_NEAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", prior):
+            inherited = "near"
+        else:
+            for _base, previous_target, _aliases in _SPATIAL_TARGETS:
+                suffix = r"(?:\s+[\w]+){0,5}\s*$"
+                if re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"(?:" + previous_target + r")" + suffix, prior):
+                    inherited = "far"
+                    break
+                if re.search(r"\b" + _SPATIAL_NEAR + r"\s+" + _SPATIAL_CONNECTORS + r"(?:" + previous_target + r")" + suffix, prior):
+                    inherited = "near"
+                    break
+    if inherited:
+        if inherited == "near" and re.search(r"\b(?:no|sin|evitar|excluir)\b(?:\s+[\w]+){0,5}\s*$", before[:joiner.start()]):
+            return "far"
+        return inherited
+    if far_before or far_after:
+        return "far"
+    relation_start = near_before.start() if near_before else None
+    if near_before or near_after:
+        if relation_start is not None:
+            context = before[:relation_start]
+        else:
+            context = before
+        if re.search(r"\b(?:no|sin|evitar|evitando|excluir|excluyendo|nunca|lejos)\b(?:\s+[\w]+){0,5}\s*$", context):
+            return "far"
+        return "near"
+    return None
+
+
+def _school_name_after(text, end):
+    tail = re.split(r"[,;.!?]|\b(?:y|e|pero|ademas|hasta|con|que|en|para|por|idealmente|ojala|cerca|lejos|proximo|proxima)\b",
+                    text[end:], maxsplit=1)[0]
+    ignored = {"un", "una", "el", "la", "los", "las", "particular", "particulares", "privado",
+               "privada", "publico", "publica", "municipal", "subvencionado", "subvencionada"}
+    words = [word for word in re.findall(r"[a-z0-9]+", tail) if word not in ignored]
+    if len(words) >= 2:
+        return " ".join(words[:5])
+    # A single unambiguous school-name prefix is not enough to identify a school.
+    return None
+
+
+def parse_spatial_query_features(query):
+    """Extract explicit proximity/ambience requirements without inferring facts.
+
+    The returned terms are shared with the catalog evidence evaluator. Distance
+    language in the request is interpreted as a filter, never as catalog evidence.
+    """
+    text = fold(query)
+    required, excluded, preferred = [], [], []
+    soft = _SPATIAL_SOFT.search(text)
+    for base, target_pattern, _aliases in _SPATIAL_TARGETS:
+        for match in re.finditer(r"(?<!\w)(?:" + target_pattern + r")(?!\w)", text):
+            relation = _spatial_relation(text, match.start(), match.end())
+            if relation is None:
+                continue
+            term = base
+            if base == "cercanía a colegio":
+                name = _school_name_after(text, match.end())
+                if name:
+                    term = base + ": " + name
+            if relation == "far":
+                target = excluded
+            elif soft and soft.start() <= match.start():
+                target = preferred
+            else:
+                target = required
+            if term not in target:
+                target.append(term)
+    quiet_patterns = (
+        r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?)\b",
+        r"\b(?:sin|lejos\s+del?)\s+ruido\b",
+        r"\bsin\s+(?:fiestas?|bulla)\b",
+    )
+    quiet_match = next((match for pattern in quiet_patterns if (match := re.search(pattern, text))), None)
+    if quiet_match:
+        target = preferred if soft and soft.start() <= quiet_match.start() else required
+        if "sector tranquilo" not in target:
+            target.append("sector tranquilo")
+    return {key: values for key, values in (("required_features", required),
+                                            ("excluded_features", excluded),
+                                            ("preferred_features", preferred)) if values}
+
+
 def _feature_text_evidence(text, term):
     """Interpret explicit mentions conservatively, including nearby negation."""
     phrase = fold(term)
@@ -300,12 +413,103 @@ def _structured_feature(row, term):
     return None
 
 
+def _spatial_spec(term):
+    normalized = fold(term).replace("_", " ")
+    if normalized in {"sector tranquilo", "barrio tranquilo", "zona tranquila", "quiet area", "quiet neighborhood"}:
+        return {"kind": "quiet", "aliases": {"quiet_area", "quiet neighborhood", "sector_tranquilo", "barrio_tranquilo"}}
+    for base, target_pattern, aliases in _SPATIAL_TARGETS:
+        base_folded = fold(base)
+        entity = None
+        if normalized.startswith(base_folded + ":"):
+            entity = normalized.split(":", 1)[1].strip()
+        elif normalized != base_folded and normalized not in {fold(x).replace("_", " ") for x in aliases}:
+            continue
+        spec = {"kind": "near", "target_pattern": target_pattern, "aliases": set(aliases) | {base_folded}, "label": base}
+        if entity:
+            spec["entity"] = entity
+            if base == "cercanía a colegio":
+                spec["target_pattern"] = r"(?:colegios?|escuelas?|liceos?|jardines?\s+infantiles?)\s+" + r"\s+".join(re.escape(x) for x in entity.split())
+        return spec
+    return None
+
+
+def _spatial_text_evidence(text, spec):
+    normalized = fold(text)
+    if spec["kind"] == "quiet":
+        positive = bool(re.search(r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?|sin\s+ruido|no\s+hay\s+ruido|no\s+(?:es\s+)?ruidos[oa])\b", normalized))
+        negative = False
+        for match in re.finditer(r"\b(?:ruidos[oa]s?|bullicios[oa]s?|ruido\s+constante|mucho\s+ruido|con\s+ruido|con\s+bulla)\b", normalized):
+            prefix = normalized[max(0, match.start() - 25):match.start()]
+            if not re.search(r"\bno\s+(?:es\s+)?$", prefix):
+                negative = True
+        if re.search(r"\bno\s+(?:es|parece|resulta)\s+(?:un\s+)?(?:sector\s+|barrio\s+|zona\s+)?tranquil[oa]\b", normalized):
+            negative = True
+        if positive == negative:
+            return None
+        return positive
+    target_pattern = spec["target_pattern"]
+    positive = negative = False
+    for match in re.finditer(r"(?<!\w)(?:" + target_pattern + r")(?!\w)", normalized):
+        relation = _spatial_relation(normalized, match.start(), match.end())
+        positive = positive or relation == "near"
+        negative = negative or relation == "far"
+    if positive == negative:
+        return None
+    return positive
+
+
+def _spatial_feature_evidence(row, spec):
+    values = []
+    aliases = {fold(value).replace("_", " ") for value in spec["aliases"]}
+    entity = spec.get("entity")
+    for source in (row.get("attributes") or {}, public_value(row.get("features") or {})):
+        if isinstance(source, dict):
+            for key, value in source.items():
+                normalized_key = fold(key).replace("_", " ")
+                if normalized_key not in aliases and not (entity and entity in normalized_key and "school" in normalized_key):
+                    continue
+                if entity and normalized_key in aliases:
+                    # A generic near-school flag does not identify the requested school.
+                    if not isinstance(value, str) or entity not in fold(value):
+                        continue
+                if isinstance(value, bool):
+                    values.append(value)
+                elif isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value in (0, 1):
+                    values.append(bool(value))
+                elif isinstance(value, str):
+                    normalized_value = fold(value)
+                    if normalized_value in {"true", "yes", "si", "cerca", "cercano", "proximo"}:
+                        values.append(True)
+                    elif normalized_value in {"false", "no", "lejos", "distante"}:
+                        values.append(False)
+                    else:
+                        evidence = _spatial_text_evidence(value, spec)
+                        if evidence is not None:
+                            values.append(evidence)
+        elif isinstance(source, (list, tuple, set)):
+            for item in source:
+                if fold(item).replace("_", " ") in aliases and not entity:
+                    values.append(True)
+                else:
+                    evidence = _spatial_text_evidence(item, spec)
+                    if evidence is not None:
+                        values.append(evidence)
+    text_evidence = _spatial_text_evidence(property_text(row), spec)
+    if text_evidence is not None:
+        values.append(text_evidence)
+    known = set(values)
+    return next(iter(known)) if len(known) == 1 else None
+
+
 def _feature_evidence(row, term):
     normalized_term = fold(term).replace("_", " ")
     if normalized_term in {"metro", "estacion de metro", "estacion del metro",
                            "cercania al metro", "cerca del metro", "near metro",
                            "metro proximity", "cerca de metro", "cerca de la estacion de metro"}:
         return _near_metro_evidence(row)
+    spatial = _spatial_spec(term)
+    if spatial:
+        return _spatial_feature_evidence(row, spatial)
     known = _structured_feature(row, term)
     if known is not None:
         return known
@@ -369,7 +573,7 @@ def _near_metro_text_evidence(text):
     """Recognize clear listing claims without inferring proximity from semantics."""
     normalized = fold(text)
     station = r"(?:estacion(?:es)?(?:\s+(?:de|del))?\s+)?metro"
-    near = r"(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocas\s+cuadras|a\s+corta\s+distancia)"
+    near = _SPATIAL_NEAR
     positive_patterns = (
         rf"\b{near}\s+(?:(?:de|del|al|a)\s+)?(?:la\s+)?{station}\b",
         rf"\ba\s+pocos\s+pasos\s+de\s+(?:la\s+)?{station}\b",

@@ -79,6 +79,8 @@ def test_structured_features_and_negations_are_hard_requirements():
     ("Departamento a pasos del metro", "compatible"),
     ("Cercano a la estación de metro", "compatible"),
     ("Metro a pocos pasos", "compatible"),
+    ("A una cuadra del metro", "compatible"),
+    ("A 5 minutos caminando de la estación de metro", "compatible"),
     ("Tiene estación de metro en el sector", "review"),
     ("Cerca de supermercados; estación Metro Los Leones", "review"),
     ("Lejos del metro", "excluded"),
@@ -146,6 +148,69 @@ def test_hybrid_semantic_ranking_cannot_turn_unknown_metro_proximity_into_a_matc
         "REQUIRED_FEATURE_CERCANIA_AL_METRO": 1,
         "OVER_BUDGET": 1,
     }
+
+
+@pytest.mark.parametrize(("term", "description", "expected"), [
+    ("cercanía a colegio", "A pasos del Colegio San Ignacio", "compatible"),
+    ("cercanía a colegio", "Colegio en el sector", "review"),
+    ("cercanía a colegio: san ignacio", "A pasos del Colegio San Ignacio", "compatible"),
+    ("cercanía a colegio: san ignacio", "Cerca del Colegio San Pablo", "review"),
+    ("cercanía a colegio: san ignacio", "A pasos del colegio, nombre no informado", "review"),
+    ("cercanía a plaza", "A una cuadra de la plaza", "compatible"),
+    ("cercanía a plaza", "Hay una plaza en la comuna", "review"),
+    ("cercanía a plaza", "Lejos de la plaza", "excluded"),
+    ("cercanía a parque", "Parque a pocos pasos", "compatible"),
+    ("cercanía a supermercado", "Cerca del supermercado", "compatible"),
+    ("cercanía a servicios de salud", "A pasos de una farmacia", "compatible"),
+    ("sector tranquilo", "Barrio tranquilo y silencioso", "compatible"),
+    ("sector tranquilo", "Sector no ruidoso", "compatible"),
+    ("sector tranquilo", "Zona muy ruidosa", "excluded"),
+    ("sector tranquilo", "Barrio residencial", "review"),
+    ("cercanía a discotecas", "A pasos de una discoteca", "excluded"),
+    ("cercanía a discotecas", "Lejos de discotecas", "compatible"),
+    ("cercanía a barrio rojo", "Lejos del barrio rojo", "compatible"),
+])
+def test_common_location_and_neighborhood_requirements_need_explicit_evidence(term, description, expected):
+    required = [] if term in {"cercanía a discotecas", "cercanía a barrio rojo"} else [term]
+    excluded = [term] if term in {"cercanía a discotecas", "cercanía a barrio rojo"} else []
+    result = LocalPropertyIndex([row("candidate", description=description)]).search(
+        {**PROFILE, "required_features": required, "excluded_features": excluded}, now=NOW)
+    assert len(result["compatible"]) == (expected == "compatible")
+    assert len(result["review"]) == (expected == "review")
+    assert sum(result["excluded"].values()) == (expected == "excluded")
+
+
+def test_named_school_structured_nearby_flag_does_not_prove_the_requested_school():
+    result = LocalPropertyIndex([row("candidate", attributes={"near_school": True}, description="A pasos de un colegio")]).search(
+        {**PROFILE, "required_features": ["cercanía a colegio: san ignacio"]}, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
+
+
+def test_high_semantic_and_reranker_scores_cannot_promote_unknown_place_or_ambience_evidence():
+    class Vector:
+        def __matmul__(self, other):
+            return 0.99
+
+    class Embedder:
+        def encode(self, texts):
+            return [Vector() for _ in texts]
+
+    class Reranker:
+        def score(self, query, texts):
+            return [100_000 for _ in texts]
+
+    profile = {**PROFILE, "query": "casa venta Maipú cerca de colegio y en sector tranquilo",
+               "required_features": ["cercanía a colegio", "sector tranquilo"]}
+    rows = [row("claimed", description="A pasos del Colegio San Ignacio, barrio tranquilo"),
+            row("missing-school", description="Barrio tranquilo y silencioso"),
+            row("missing-quiet", description="Cerca del Colegio San Ignacio"),
+            row("wrong", description="Colegio del sector, ambiente ruidoso")]
+    result = LocalPropertyIndex(rows, Embedder(), reranker=Reranker()).search(profile, now=NOW)
+    assert result["mode"] == "hybrid" and result["reranked"] is True
+    assert [item["listing_key"] for item in result["compatible"]] == ["claimed"]
+    assert {item["listing_key"] for item in result["review"]} == {"missing-school", "missing-quiet"}
+    assert result["excluded"] == {"REQUIRED_FEATURE_SECTOR_TRANQUILO": 1}
 
 
 def test_text_indexing_and_results_redact_direct_contact_details():

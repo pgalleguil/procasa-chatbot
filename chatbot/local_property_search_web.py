@@ -28,7 +28,8 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOURCE_PRIORITY_ORDER, fold,
-    _feature_evidence, normalized_price_clp, number, price_in_profile_range, property_source_group, public_text, validate_profile)
+    _feature_evidence, normalized_price_clp, number, parse_spatial_query_features,
+    price_in_profile_range, property_source_group, public_text, validate_profile)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
@@ -41,13 +42,6 @@ KNOWN_FEATURES = {
     "gimnasio", "amoblado", "aire acondicionado", "condominio", "mascotas",
     "jardin", "parrilla", "ascensor", "seguridad", "lavanderia",
 }
-NEAR_METRO_FEATURE = "cercanía al metro"
-_METRO_REFERENCE = r"(?:estacion(?:es)?(?:\s+(?:de|del))?\s+)?metro"
-_NEAR_METRO_PATTERNS = (
-    rf"\b(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocas\s+cuadras|a\s+corta\s+distancia)\s+(?:(?:de|del|al|a)\s+)?(?:la\s+)?{_METRO_REFERENCE}\b",
-    rf"\ba\s+pocos\s+pasos\s+de\s+(?:la\s+)?{_METRO_REFERENCE}\b",
-    rf"\b{_METRO_REFERENCE}\s+(?:cerca|a\s+pocos\s+pasos)\b",
-)
 PRIVATE_QUERY_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\d)(?:\+?56[\s().-]*)?(?:9[\s().-]*\d{4}[\s().-]?\d{4}|2[\s().-]*\d{4}[\s().-]?\d{4})(?!\d)")
 
 
@@ -213,6 +207,7 @@ def _parse_number(text: str) -> float | None:
 
 def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
     text = fold(query)
+    spatial_features = parse_spatial_query_features(query)
     if re.search(r"\b(arriendo|arrendar|arrienda|alquiler|alquilar)\b", text):
         operation = "arriendo"
     elif re.search(r"\b(venta|vender|comprar|compra)\b", text):
@@ -223,7 +218,18 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
     if re.search(r"\b(region metropolitana|metropolitana|rm|region metropolitana de santiago)\b", text):
         result["region"] = "Región Metropolitana"
     communes = [item["name"] for item in facets.get("communes", [])]
-    matched = [name for name in communes if re.search(r"(?<!\w)" + re.escape(fold(name)) + r"(?!\w)", text)]
+    named_school_spans = []
+    for feature in spatial_features.get("required_features", []) + spatial_features.get("preferred_features", []):
+        if feature.startswith("cercanía a colegio:"):
+            entity = fold(feature.split(":", 1)[1].strip())
+            pattern = r"(?<!\w)(?:colegio|escuela|liceo)\s+" + r"\s+".join(re.escape(x) for x in entity.split()) + r"(?!\w)"
+            named_school_spans.extend(match.span() for match in re.finditer(pattern, text))
+    matched = []
+    for name in communes:
+        occurrences = list(re.finditer(r"(?<!\w)" + re.escape(fold(name)) + r"(?!\w)", text))
+        if occurrences and not all(any(start <= hit.start() and hit.end() <= end for start, end in named_school_spans)
+                                   for hit in occurrences):
+            matched.append(name)
     if matched:
         result["comunas"] = sorted(matched, key=len, reverse=True)
     types = [item["name"] for item in facets.get("property_types", [])]
@@ -233,7 +239,11 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
                 ("local", ("local comercial", "local")), ("bodega", ("bodega",)))
     for label, variants in synonyms:
         if any(re.search(r"(?<!\w)" + re.escape(fold(v)) + r"(?!\w)", text) for v in variants):
-            found = [name for name in types if label in fold(name)]
+            found = [name for name in types if fold(name) == label]
+            if not found:
+                candidates = [name for name in types if label in fold(name)]
+                if candidates:
+                    found = [min(candidates, key=lambda name: (fold(name).count("/"), len(fold(name)), fold(name)))]
             if found:
                 result["property_types"] = found
                 break
@@ -261,9 +271,15 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         result["minimum_attributes"] = minima
     required, excluded, preferred = [], [], []
     soft_language = re.search(r"\b(ideal(?:mente)?|ojala|ojal[aá]|preferible|deseable|si tiene|de preferencia)\b", text)
-    for feature in KNOWN_FEATURES:
+    for feature in sorted(KNOWN_FEATURES):
         term = r"(?<!\w)" + re.escape(feature) + r"(?!\w)"
         if not re.search(term, text):
+            continue
+        if feature == "estacionamiento" and minima.get("parking"):
+            # A numeric parking requirement is already checked against the
+            # structured parking count; do not also require a boolean feature.
+            continue
+        if feature == "bodega" and minima.get("storage"):
             continue
         if re.search(r"\b(?:sin|no|evitar|excluir)\s+(?:tener\s+|con\s+)?(?:\w+\s+){0,2}" + term, text):
             excluded.append(feature)
@@ -271,13 +287,11 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
             preferred.append(feature)
         else:
             required.append(feature)
-    metro_matches = [re.search(pattern, text) for pattern in _NEAR_METRO_PATTERNS]
-    metro_match = next((match for match in metro_matches if match), None)
-    if metro_match:
-        if soft_language and soft_language.start() <= metro_match.start():
-            preferred.append(NEAR_METRO_FEATURE)
-        else:
-            required.append(NEAR_METRO_FEATURE)
+    for key, values in spatial_features.items():
+        for value in values:
+            target = required if key == "required_features" else excluded if key == "excluded_features" else preferred
+            if value not in target:
+                target.append(value)
     if required:
         result["required_features"] = required
     if excluded:
@@ -477,8 +491,13 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
             if actual is not None and actual >= minimum:
                 matched.append(f"{key}: {actual} (mín. {minimum})")
         for feature in profile.get("required_features", []):
-            if fold(feature) == fold(NEAR_METRO_FEATURE) and _feature_evidence(original, feature) is True:
-                matched.append("La ficha declara cercanía al metro; distancia no validada por coordenadas")
+            if _feature_evidence(original, feature) is True and _spatial_claim(feature):
+                claim, is_distance = _spatial_claim(feature)
+                matched.append((f"La ficha declara {claim}; distancia no validada por coordenadas"
+                                if is_distance else f"La ficha describe {claim}; no hay verificación independiente del entorno"))
+        for feature in profile.get("excluded_features", []):
+            if _feature_evidence(original, feature) is False and _spatial_claim(feature):
+                matched.append(f"La ficha declara {_spatial_distance_claim(feature)}; distancia no validada por coordenadas")
         card["coincidencias"] = matched
     output = {
         "compatible": [card for card in cards if card["grupo"] == "compatible"],
@@ -499,6 +518,53 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
                                                        "portal_error_count", "price_rejected_count", "link_modified_count"}:
             output[key] = value
     return output
+
+
+def _spatial_claim(feature: str) -> tuple[str, bool] | None:
+    normalized = fold(feature)
+    labels = {
+        "cercanía al metro": "cercanía al metro",
+        "cercanía a colegio": "cercanía a un colegio",
+        "cercanía a universidad": "cercanía a una universidad",
+        "cercanía a plaza": "cercanía a una plaza",
+        "cercanía a parque": "cercanía a un parque o área verde",
+        "cercanía a supermercado": "cercanía a un supermercado",
+        "cercanía a servicios de salud": "cercanía a servicios de salud",
+        "cercanía a discotecas": "cercanía a lugares de vida nocturna",
+        "cercanía a barrio rojo": "cercanía a un barrio/zona roja",
+    }
+    if normalized == "sector tranquilo":
+        return "el entorno tranquilo indicado en el anuncio", False
+    if normalized.startswith("cercania a colegio:"):
+        name = normalized.split(":", 1)[1].strip()
+        if name:
+            return "cercanía al colegio " + name, True
+    for key, label in labels.items():
+        if normalized == fold(key):
+            return label, True
+    return None
+
+
+def _spatial_distance_claim(feature: str) -> str:
+    normalized = fold(feature)
+    if normalized == "cercania al metro":
+        return "que está lejos del metro"
+    if normalized.startswith("cercania a colegio:"):
+        return "que está lejos del colegio indicado"
+    targets = {
+        "cercania a colegio": "un colegio",
+        "cercania a universidad": "una universidad",
+        "cercania a plaza": "una plaza",
+        "cercania a parque": "un parque o área verde",
+        "cercania a supermercado": "un supermercado",
+        "cercania a servicios de salud": "servicios de salud",
+        "cercania a discotecas": "lugares de vida nocturna",
+        "cercania a barrio rojo": "un barrio/zona roja",
+    }
+    for key, label in targets.items():
+        if normalized == key:
+            return f"que está lejos de {label}"
+    return "que está lejos del elemento indicado"
 
 
 def _csv_cell(value: Any) -> Any:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
 from html import unescape
@@ -22,6 +23,35 @@ _RELATED_RE = re.compile(r"related|recomend|similar|sugerid|carousel|sponsored",
 _CARD_RE = re.compile(r"ad|tile|listing|card|publication|publicacion", re.I)
 _PROFILE_PATH_RE = re.compile(r"^/user/profile/id/(\d{5,})/?$")
 _COMMERCIAL_CUE_RE = re.compile(r"\b(?:corretaje|corredor(?:a)?|inmobiliaria|honorarios|comision(?:es)?)\b", re.I)
+_OWNER_CUE_PATTERNS = {
+    "OWNER_ROLE_SELF": re.compile(r"\b(?:soy|somos)\s+(?:el\s+|la\s+)?(?:dueñ[oa]s?|propietari[oa]s?)\b", re.I),
+    "OWNER_DIRECT_SALE": re.compile(r"\b(?:dueñ[oa]s?|propietari[oa]s?)\s+direct[oa]s?\b", re.I),
+    "OWNER_FIRST_PERSON_SALE": re.compile(r"\b(?:vendo|vendemos)\s+(?:mi|nuestra|nuestro)\s+(?:propiedad|casa|departamento|depto|vivienda|inmueble)\b", re.I),
+}
+
+
+def _normalized_listing_title(value: str) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return " ".join(re.findall(r"[a-z0-9]+", text))
+
+
+def _exact_duplicate_profile_cards(listings: list[dict[str, Any]]) -> list[list[str]]:
+    """Conservatively flag same-title cards for one location/type/operation."""
+    grouped: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    for item in listings:
+        title = _normalized_listing_title(str(item.get("title") or ""))
+        comuna = _normalized_listing_title(str(item.get("comuna") or ""))
+        listing_id = str(item.get("listing_id") or "").strip()
+        if not title or not comuna or not listing_id:
+            continue
+        key = (
+            title, comuna,
+            str(item.get("operation") or "").casefold(),
+            str(item.get("property_type") or "").casefold(),
+        )
+        grouped[key].append(listing_id)
+    return [sorted(ids) for ids in grouped.values() if len(set(ids)) > 1]
 
 
 def _profile_url(profile_id: str, candidate_url: str = "") -> str:
@@ -117,6 +147,10 @@ def parse_publisher_profile_page(
                 if location:
                     break
         operation, property_type = _operation_and_type(href)
+        owner_cues = sorted(
+            cue for cue, pattern in _OWNER_CUE_PATTERNS.items()
+            if pattern.search(card_text)
+        )
         item = {
             "listing_id": listing_id,
             "url": href.split("#", 1)[0],
@@ -126,6 +160,7 @@ def parse_publisher_profile_page(
             "property_type": property_type,
             "availability_status": "NO_VERIFICADO",
             "commercial_text_cues": sorted({cue.casefold() for cue in _COMMERCIAL_CUE_RE.findall(card_text)}),
+            "owner_declaration_cues": owner_cues,
         }
         previous = listing_by_id.get(listing_id)
         if previous is None:
@@ -135,6 +170,7 @@ def parse_publisher_profile_page(
                 if not previous.get(field) and item.get(field):
                     previous[field] = item[field]
             previous["commercial_text_cues"] = sorted(set(previous["commercial_text_cues"]) | set(item["commercial_text_cues"]))
+            previous["owner_declaration_cues"] = sorted(set(previous["owner_declaration_cues"]) | set(owner_cues))
 
     next_anchor = None
     has_pagination_controls = False
@@ -177,6 +213,12 @@ def parse_publisher_profile_page(
         "commercial_text_cues": sorted({
             cue for item in listing_by_id.values() for cue in item["commercial_text_cues"]
         }),
+        "commercial_cue_listing_count": sum(bool(item["commercial_text_cues"]) for item in listing_by_id.values()),
+        "profile_owner_declaration_cues": sorted({
+            cue for item in listing_by_id.values() for cue in item["owner_declaration_cues"]
+        }),
+        "profile_owner_declaration_listing_count": sum(bool(item["owner_declaration_cues"]) for item in listing_by_id.values()),
+        "potential_exact_duplicate_groups": _exact_duplicate_profile_cards(list(listing_by_id.values())),
         "next_page_url": next_url,
         "has_pagination_controls": has_pagination_controls,
         "pagination_end_signal": pagination_end_signal,
@@ -330,13 +372,17 @@ def enrich_batch_publisher_profiles(
     maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50))
     # Resolve ambiguous commercial identities before spending the limited
     # profile budget on advertisers already classified with strong evidence.
-    def profile_priority(profile_id: str) -> tuple[int, int, str]:
+    def profile_priority(profile_id: str) -> tuple[int, int, int, str]:
         indexes = groups[profile_id]
+        audit_priority = max(
+            int(records[index].get("_profile_audit_priority") or 0)
+            for index in indexes
+        )
         uncertain = sum(
             str((records[index].get("classification") or {}).get("state") or "").upper() == "INCIERTO"
             for index in indexes
         )
-        return (-uncertain, -len(indexes), profile_id)
+        return (-audit_priority, -uncertain, -len(indexes), profile_id)
 
     ordered = sorted(groups, key=profile_priority)
     cache: dict[str, dict[str, Any]] = {}

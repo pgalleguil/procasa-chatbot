@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -21,6 +22,7 @@ def _ad():
         "publisher_profile_context": {
             "seller_profile_id": "12345", "status": "OBSERVED",
             "enumeration_scope": "exact_seller_profile_page",
+            "profile_observed_at": datetime.now(timezone.utc).isoformat(),
             "observed_listings": listings,
         },
     }
@@ -39,6 +41,42 @@ def test_owner_claim_conflicting_with_profile_activity_remains_uncertain():
     result = classify_yapo_listing(ad)
     assert result["state"] == "INCIERTO"
     assert result["requires_review"] is True
+
+
+def test_stale_profile_snapshot_does_not_drive_broker_probability():
+    ad = _ad()
+    ad["publisher_profile_context"]["profile_observed_at"] = "2020-01-01T00:00:00+00:00"
+    assert _diverse_profile_property_evidence(ad) == []
+
+
+def test_exact_duplicate_property_cards_are_collapsed_before_counting():
+    ad = _ad()
+    rows = ad["publisher_profile_context"]["observed_listings"]
+    rows[1].update({"title": rows[0]["title"], "comuna": rows[0]["comuna"]})
+    rows[2].update({"title": rows[0]["title"], "comuna": rows[0]["comuna"]})
+    assert _diverse_profile_property_evidence(ad) == []
+
+
+def test_diverse_profile_evidence_reports_exact_duplicate_cards():
+    ad = _ad()
+    listings = ad["publisher_profile_context"]["observed_listings"]
+    duplicate = {**listings[0], "listing_id": "12345681"}
+    listings.append(duplicate)
+    evidence = _diverse_profile_property_evidence(ad)
+    assert evidence
+    assert evidence[0]["distinct_property_candidate_count"] == 3
+    assert evidence[0]["potential_exact_duplicate_groups"] == [["12345678", "12345681"]]
+
+
+def test_repeated_brokerage_cues_on_exact_profile_are_probable_only():
+    ad = _ad()
+    ads = ad["publisher_profile_context"]["observed_listings"]
+    ads[0]["commercial_text_cues"] = ["corretaje"]
+    ads[1]["commercial_text_cues"] = ["corredor"]
+    result = classify_yapo_listing(ad)
+    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["evidence_strength"] == "MEDIA"
+    assert "PROFILE_REPEATED_BROKERAGE_CUES" in result["classification_rule_ids"]
 
 
 @pytest.mark.parametrize("case", ["different_profile", "duplicate_cards", "same_location", "missing_current", "unverified"])
@@ -184,3 +222,36 @@ def test_targeted_audit_uses_existing_batch_without_network_or_mutation(monkeypa
     assert summary["transitions"] == [{"before": "INCIERTO", "after": "CORREDOR_PROBABLE", "count": 1}]
     assert rows[0]["human_label"] == ""
     assert summary["mongo_writes"] == 0
+
+
+def test_profile_audit_compares_all_states_and_merges_only_verified_live_rows():
+    from copy import deepcopy
+    from scrapers.scraper_yapo.audit_uncertain_profiles import audit_profiles
+    ad = _ad()
+    record = {**ad, "html_validation_status": "OK", "classification": {"state": "INCIERTO"},
+              "details": deepcopy(ad)}
+    prior_live = [{
+        "listing_id": "12345678", "before": "INCIERTO", "after": "CORREDOR_PROBABLE",
+        "profile_status": "OBSERVED", "profile_observed_listing_count": 20,
+        "profile_enumeration_complete": False, "rule_ids": ["PROFILE_DIVERSE_PROPERTY_ADS"],
+        "classification_reason": "Actividad diversa del perfil; requiere revisión.",
+        "evidence": ["PROFILE_DIVERSE_PROPERTY_ADS"], "human_label": "",
+    }]
+    summary, rows = audit_profiles(
+        [record], merged_live_rows=prior_live,
+        merged_live_summary={"profile_metrics": {"profile_requests_attempted": 2, "profile_requests_skipped_after_block": 48}},
+    )
+    assert summary["classification_counts_before"]["INCIERTO"] == 1
+    assert summary["classification_counts_after"]["CORREDOR_PROBABLE"] == 1
+    assert summary["changed_record_count"] == 1
+    assert summary["merge_live_evidence_rows"] == 1
+    assert summary["profile_metrics"]["profile_requests_skipped_after_block"] == 48
+    assert rows[0]["profile_status"] == "OBSERVED"
+
+
+def test_profile_audit_targets_only_corridor_records_with_owner_conflicts():
+    from scrapers.scraper_yapo.audit_uncertain_profiles import _profile_priority
+    record = {"seller_profile_id": "12345", "listing_advertiser_type": "Propietario"}
+    result = {"state": "CORREDOR_PROBABLE", "owner_evidence": [{"rule_id": "OWNER"}]}
+    assert _profile_priority(record, result) == 2
+    assert _profile_priority({"seller_profile_id": "12345"}, {"state": "CORREDOR_SEGURO"}) == 0

@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from functools import lru_cache
 from typing import Any, Iterable
@@ -742,23 +743,35 @@ def _publisher_more_ads_evidence(extracted: dict[str, Any]) -> list[dict[str, An
     }]
 
 
-def _diverse_profile_property_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
-    """Corroborate probable brokerage from diverse ads on the exact seller profile.
-
-    Observed ad IDs are not necessarily distinct properties or active listings.
-    Require multiple distinct titles and locations, not just a raw ad count;
-    this remains a heuristic requiring review, never confirmed brokerage.
-    """
+def _fresh_exact_profile_context(extracted: dict[str, Any]) -> dict[str, Any] | None:
     profile = extracted.get("publisher_profile_context") or {}
     profile_id = str(extracted.get("seller_profile_id") or "").strip()
-    current_id = str(extracted.get("listing_id") or "").strip()
-    if not isinstance(profile, dict) or not profile_id or not current_id:
-        return []
-    if (str(profile.get("seller_profile_id") or "") != profile_id
+    if (not isinstance(profile, dict) or not profile_id
+            or str(profile.get("seller_profile_id") or "") != profile_id
             or profile.get("status") != "OBSERVED"
             or profile.get("enumeration_scope") != "exact_seller_profile_page"):
-        return []
-    by_id = {}
+        return None
+    observed_at = str(profile.get("profile_observed_at") or "").strip()
+    try:
+        observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        if observed.tzinfo is None:
+            observed = observed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    now = datetime.now(timezone.utc)
+    observed = observed.astimezone(timezone.utc)
+    if observed > now + timedelta(minutes=5) or observed < now - timedelta(days=30):
+        return None
+    return profile
+
+
+def _profile_listing_facts(extracted: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list[list[str]]]:
+    """Normalize exact-profile cards and collapse only conservative exact duplicates."""
+    profile = _fresh_exact_profile_context(extracted)
+    current_id = str(extracted.get("listing_id") or "").strip()
+    if profile is None or not current_id:
+        return {}, []
+    by_id: dict[str, dict[str, Any]] = {}
     for item in profile.get("observed_listings") or []:
         if not isinstance(item, dict):
             continue
@@ -766,28 +779,116 @@ def _diverse_profile_property_evidence(extracted: dict[str, Any]) -> list[dict[s
         title = normalize_text(str(item.get("title") or "")).strip()
         location = normalize_text(str(item.get("comuna") or "")).strip()
         if ad_id.isdigit() and title and location:
-            by_id.setdefault(ad_id, (title, location))
+            by_id.setdefault(ad_id, {
+                "listing_id": ad_id,
+                "title": title,
+                "comuna": location,
+                "operation": normalize_text(str(item.get("operation") or "")).strip(),
+                "property_type": normalize_text(str(item.get("property_type") or "")).strip(),
+                "commercial_text_cues": sorted({normalize_text(str(cue)) for cue in item.get("commercial_text_cues") or [] if cue}),
+                "owner_declaration_cues": sorted({str(cue) for cue in item.get("owner_declaration_cues") or [] if cue}),
+            })
     if current_id not in by_id:
+        return {}, []
+
+    grouped: dict[tuple[str, str, str, str], list[str]] = {}
+    for ad_id, item in by_id.items():
+        fingerprint = (
+            item["title"], item["comuna"], item["operation"], item["property_type"],
+        )
+        grouped.setdefault(fingerprint, []).append(ad_id)
+    duplicate_groups = [sorted(ids) for ids in grouped.values() if len(set(ids)) > 1]
+    return by_id, duplicate_groups
+
+
+def _diverse_profile_property_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+    """Corroborate probable brokerage from diverse cards on the exact seller profile.
+
+    Raw ad count is not property count. Exact same-title cards at the same
+    location, operation and type are collapsed before diversity is measured.
+    The signal remains medium strength, requires review, and never proves a
+    brokerage identity or live availability by itself.
+    """
+    profile = _fresh_exact_profile_context(extracted)
+    if profile is None:
         return []
-    if (len(by_id) < 3 or len({title for title, _ in by_id.values()}) < 3
-            or len({location for _, location in by_id.values()}) < 2):
+    by_id, duplicate_groups = _profile_listing_facts(extracted)
+    if not by_id:
         return []
+    unique_cards: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for item in by_id.values():
+        key = (item["title"], item["comuna"], item["operation"], item["property_type"])
+        unique_cards.setdefault(key, item)
+    cards = list(unique_cards.values())
+    titles = {item["title"] for item in cards}
+    locations = {item["comuna"] for item in cards}
+    operations = {item["operation"] for item in cards if item["operation"]}
+    property_types = {item["property_type"] for item in cards if item["property_type"] and item["property_type"] != "desconocido"}
+    if len(cards) < 3 or len(titles) < 3 or len(locations) < 2:
+        return []
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
     return [{
         "evidence_id": f"PROFILE_DIVERSE_PROPERTY_ADS:{profile_id}",
         "rule_id": "PROFILE_DIVERSE_PROPERTY_ADS",
         "family": "publisher_linked_listing_activity",
         "field": "publisher_profile_context",
         "fragment": (
-            f"Perfil Yapo {profile_id}: {len(by_id)} avisos observados con "
-            f"{len({title for title, _ in by_id.values()})} títulos distintos y "
-            f"{len({location for _, location in by_id.values()})} ubicaciones distintas; "
-            "no acredita propiedades únicas ni disponibilidad actual."
+            f"Perfil Yapo exacto: {len(by_id)} anuncios observados, "
+            f"{len(cards)} publicaciones distintas tras colapsar {sum(len(group) - 1 for group in duplicate_groups)} "
+            f"duplicados exactos, {len(locations)} comunas, {len(operations)} operaciones y "
+            f"{len(property_types)} tipos de inmueble; no acredita cartera profesional ni disponibilidad actual."
         ),
         "strength": "MEDIA",
         "position_start": None, "position_end": None,
         "provenance": "exact_seller_profile_page",
         "publisher_profile_id": profile_id,
         "listing_ids": sorted(by_id),
+        "distinct_property_candidate_count": len(cards),
+        "potential_exact_duplicate_groups": duplicate_groups,
+        "observed_communes": sorted(locations),
+        "observed_operations": sorted(operations),
+        "observed_property_types": sorted(property_types),
+        "profile_enumeration_complete": bool(profile.get("profile_enumeration_complete")),
+    }]
+
+
+def _profile_repeated_brokerage_cue_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use brokerage text in multiple exact-profile ads as probable-only evidence."""
+    by_id, duplicate_groups = _profile_listing_facts(extracted)
+    if not by_id:
+        return []
+    duplicate_ids = {listing_id for group in duplicate_groups for listing_id in group}
+    seen_cards: set[tuple[str, str, str, str]] = set()
+    attributed_cards: list[dict[str, Any]] = []
+    strong_terms = {"corretaje", "corredor", "corredora", "inmobiliaria"}
+    all_cues: set[str] = set()
+    for ad_id, item in by_id.items():
+        key = (item["title"], item["comuna"], item["operation"], item["property_type"])
+        if key in seen_cards:
+            continue
+        seen_cards.add(key)
+        cues = {normalize_text(cue) for cue in item.get("commercial_text_cues") or []}
+        all_cues.update(cues)
+        if cues & strong_terms:
+            attributed_cards.append(item)
+    # Exact duplicate cards do not count as independent corroboration.
+    independent_cue_ids = {item["listing_id"] for item in attributed_cards if item["listing_id"] not in duplicate_ids}
+    if len(independent_cue_ids) < 2:
+        return []
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
+    return [{
+        "evidence_id": f"PROFILE_REPEATED_BROKERAGE_CUES:{profile_id}",
+        "rule_id": "PROFILE_REPEATED_BROKERAGE_CUES",
+        "family": "publisher_linked_commercial_activity",
+        "field": "publisher_profile_context",
+        "fragment": f"En al menos dos publicaciones distintas del perfil exacto aparecen señales inmobiliarias: {', '.join(sorted(all_cues & strong_terms))}.",
+        "strength": "MEDIA",
+        "position_start": None,
+        "position_end": None,
+        "provenance": "exact_seller_profile_page_listing_cards",
+        "publisher_profile_id": profile_id,
+        "listing_ids": sorted(independent_cue_ids),
+        "profile_enumeration_complete": bool((_fresh_exact_profile_context(extracted) or {}).get("profile_enumeration_complete")),
     }]
 
 
@@ -1463,6 +1564,10 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     for item in diverse_profile_evidence:
         broker_evidence.append(item)
         broker_rule_ids.append(item["rule_id"])
+    profile_commercial_evidence = _profile_repeated_brokerage_cue_evidence(extracted)
+    for item in profile_commercial_evidence:
+        broker_evidence.append(item)
+        broker_rule_ids.append(item["rule_id"])
     for item in contextual["broker_role_signature_evidence"]:
         broker_evidence.append({
             "evidence_id": f"BROKER_DESCRIPTION_ROLE_SIGNATURE:{len(broker_evidence)}",
@@ -1515,7 +1620,7 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         "|strength:probable" in item for item in contextual["unknown_business_identity_evidence"]
     ) or listing_agent_type or bool(contextual["broker_role_signature_evidence"]) or bool(
         contextual["company_fee_signature_evidence"]
-    ) or bool(contextual["broker_business_signature_evidence"]) or bool(diverse_profile_evidence)
+    ) or bool(contextual["broker_business_signature_evidence"]) or bool(diverse_profile_evidence) or bool(profile_commercial_evidence)
     confirmed_company_identity = bool(
         company["company_like_suspected"]
         and any(
@@ -1635,10 +1740,10 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     requires_review = bool(
         contradictions or contextual["family_or_representative_signals"]
         or missing_information or state == "INCIERTO"
-        or (state == "CORREDOR_PROBABLE" and bool(diverse_profile_evidence))
+        or (state == "CORREDOR_PROBABLE" and bool(diverse_profile_evidence or profile_commercial_evidence))
     )
     review_reasons = []
-    if state == "CORREDOR_PROBABLE" and diverse_profile_evidence:
+    if state == "CORREDOR_PROBABLE" and (diverse_profile_evidence or profile_commercial_evidence):
         review_reasons.append("Confirmar actividad de corretaje del perfil y descartar anuncios duplicados o cartera propia.")
     if contradictions:
         review_reasons.extend(item["reason"] for item in contradictions)

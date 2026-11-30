@@ -255,7 +255,7 @@ def test_saved_batch_runner_reclassifies_profiles_before_persistence(monkeypatch
     assert all(item["classification"]["manual_review_required"] is True for item in result)
 
 
-def test_real_id_28073704_unattributed_brokerage_fee_is_probable_not_safe():
+def test_real_id_28073704_unattributed_brokerage_fee_is_not_broker_identity():
     result = classify_yapo_listing({
         "listing_id": "28073704",
         "publicador_visible": "hector",
@@ -265,13 +265,12 @@ def test_real_id_28073704_unattributed_brokerage_fee_is_probable_not_safe():
         "title": "Extraordinaria y Hermosa casa de 3 pisos en Maipu",
         "description": "Se debe considerar el 2% de honorarios de Corretaje.",
     })
-    assert result["state"] == "CORREDOR_PROBABLE"
-    assert result["evidence_strength"] == "MEDIA"
+    assert result["state"] == "INCIERTO"
+    assert result["requires_review"] is True
     fee = next(item for item in result["broker_evidence"] if item.get("rule_id") == "BROKERAGE_FEE_CHARGED")
     assert fee["attribution"] == "unattributed_charge"
     assert fee["attribution_rule_id"] == "BROKERAGE_FEE_PUBLISHER_CHARGES_OR_UNATTRIBUTED"
-    assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
-    assert result["requires_review"] is True
+    assert "CORREDOR_PROBABLE" != result["state"]
 
 
 def test_third_party_fee_does_not_make_the_publisher_a_broker():
@@ -282,7 +281,7 @@ def test_third_party_fee_does_not_make_the_publisher_a_broker():
         "title": "Vendo mi casa",
         "description": "Vendo mi casa. El comprador pagará al corredor externo 2% de honorarios de corretaje.",
     })
-    assert result["state"] == "INCIERTO"
+    assert result["state"] == "DUEÑO_PROBABLE"
     assert not result["state"].startswith("CORREDOR")
     fee = next(item for item in result["broker_evidence"] if item.get("rule_id") == "BROKERAGE_FEE_CHARGED")
     assert fee["attribution"] == "third_party_charges"

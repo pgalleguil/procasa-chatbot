@@ -456,7 +456,10 @@ _OWNER_SUPPORT_RULES = (
 )
 
 _OWNER_FAMILY_RULES = (
-    ("FAMILY_OR_REPRESENTATIVE", "family_or_representative", "MEDIA", r"\b(?:familia(?:r)?|propiedad familiar|mis padres|los padres|mi madre|mi padre|herederos?|heredada|heredado|copropietarios?|copropietarias?|representante|familiar del dueno|mi porcentaje de propiedad)\b|\b(?:vendo|vendemos)\s+(?:la\s+)?(?:casa|propiedad)\s+de\s+(?:mis|los)\s+padres\b"),
+    # Treat only explicit agency/representation as an identity conflict.
+    # Marketing copy such as "casa familiar" or "ideal para una familia"
+    # says who the property suits, not who owns or publishes it.
+    ("EXPLICIT_FAMILY_REPRESENTATION", "family_or_representative", "MEDIA", r"\b(?:represento\s+(?:a\s+|al\s+)?(?:mi\s+)?(?:madre|padre|padres|familiar|propietario|dueno)|representamos\s+(?:a\s+|a\s+los\s+|a\s+las\s+|a\s+el\s+|al\s+|a\s+la\s+)?(?:propietarios|duenos|padres|dueno|duena|propietario|propietaria)|(?:soy|somos|actuo|actuamos)\s+(?:el\s+)?representante\s+(?:de|legal\s+de)|en\s+representacion\s+de|por\s+encargo\s+de|como\s+(?:apoderado|apoderada|mandatario|mandataria)\s+de)\b|\b(?:vendo|vendemos|estoy\s+vendiendo|estamos\s+vendiendo)\s+(?:la\s+)?(?:casa|propiedad|vivienda|inmueble)\s+de\s+(?:mis\s+padres|mi\s+(?:madre|padre)|los\s+padres)\b|\b(?:copropietario|copropietaria|copropietarios|copropietarias)\s+(?:de|junto\s+a)\b"),
 )
 
 _OWNER_NEGATION_RULES = (
@@ -1156,7 +1159,7 @@ def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, st
         return None
     description = re.sub(r"<[^>]+>", " ", str(extracted.get("description") or extracted.get("descripcion") or ""))
     pattern = re.compile(
-        r"\b(?:contactar(?:\s+al)?|contacto|comunicarse\s+con)\s*(?:a|con)?\s*:?\s*"
+        r"\b(?:contactar\b(?:\s+al)?|contacto\b|comunicarse\b\s+con)\s*(?:a|con)?\s*:?\s*"
         r"([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:\s+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,3})",
         re.IGNORECASE,
     )
@@ -1439,14 +1442,23 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         "|strength:probable" in item for item in contextual["unknown_business_identity_evidence"]
     ) or listing_agent_type or bool(contextual["broker_role_signature_evidence"]) or bool(
         contextual["company_fee_signature_evidence"]
-    ) or bool(contextual["broker_business_signature_evidence"]) or bool(
-        contextual["publisher_fee_signal"] and not contextual["direct_deal_candidate"]
+    ) or bool(contextual["broker_business_signature_evidence"])
+    confirmed_company_identity = bool(
+        company["company_like_suspected"]
+        and any(
+            _publisher_field_is_confirmed(extracted, item.split(":", 1)[0])
+            for item in company["company_like_evidence"]
+        )
     )
-    confirmed_company_identity = bool(company["company_like_suspected"] and any(
-        _publisher_field_is_confirmed(extracted, item.split(":", 1)[0])
-        for item in company["company_like_evidence"]
-    ))
-    commercial_conflict = bool(contextual["commercial_contradiction_signals"] or contextual["broker_self_declarations"])
+    # A brokerage fee can be paid by a third party and can appear in ordinary
+    # sale terms. Only first-party role/service evidence conflicts with an
+    # owner's declaration; fee text remains visible as audit evidence.
+    commercial_conflict = bool(
+        contextual["broker_self_declaration_confirmed"]
+        or contextual["broker_business_signature_evidence"]
+        or contextual["broker_role_signature_evidence"]
+        or contextual["company_fee_signature_evidence"]
+    )
     contradictions: list[dict[str, Any]] = []
     if owner_evidence and (strong_broker_identity or probable_broker or commercial_conflict or confirmed_company_identity):
         contradictions.append({
@@ -1479,7 +1491,7 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     if owner_evidence and contextual["family_or_representative_signals"]:
         contradictions.append({
             "rule_id": "OWNER_DECLARATION_WITH_REPRESENTATION",
-            "reason": "La publicación menciona herencia, familia o representación; la identidad del dueño no queda acreditada.",
+            "reason": "La publicación declara representación de otra persona; la identidad del dueño anunciante requiere revisión.",
             "evidence_ids": [f"{item['rule_id']}:{item['field']}:{item['position_start']}" for item in contextual["family_or_representative_signals"]],
         })
     owner_attribution_conflict = bool(
@@ -1489,13 +1501,21 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         or contextual["family_or_representative_signals"]
     )
 
-    if strong_broker_identity:
+    if strong_broker_identity and not owner_evidence:
         state = "CORREDOR_SEGURO"
         reason = broker_identity.get("reason") if broker_identity else "La descripción identifica al anunciante con una firma y servicios inmobiliarios de primera parte."
         source = broker_identity.get("source") if broker_identity else "description_business_signature"
+    elif strong_broker_identity and owner_evidence:
+        state = "INCIERTO"
+        reason = "La identidad profesional del publicador contradice el atributo o declaración de propietario del aviso; requiere revisión."
+        source = "contradictory_context"
     elif explicit_owner_declaration and probable_broker:
         state = "INCIERTO"
         reason = "Una declaración atribuible de propietario coexiste con una señal de corretaje; requiere revisión de la contradicción."
+        source = "contradictory_context"
+    elif owner_evidence and probable_broker:
+        state = "INCIERTO"
+        reason = "El atributo de propietario del aviso contradice señales de corretaje probables; requiere revisión manual."
         source = "contradictory_context"
     elif probable_broker and not strong_owner:
         state = "CORREDOR_PROBABLE"
@@ -1544,14 +1564,14 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     if contradictions:
         review_reasons.extend(item["reason"] for item in contradictions)
     if contextual["family_or_representative_signals"]:
-        review_reasons.append("Se detectaron herencia, copropiedad o representación familiar; no acredita titularidad del anunciante.")
+        review_reasons.append("Se detectó una declaración explícita de representación; requiere verificar quién publica.")
     if missing_information:
         review_reasons.append("Falta información del publicador: " + ", ".join(missing_information) + ".")
     if state == "INCIERTO" and not review_reasons:
         review_reasons.append("Revisión manual: no se detectó una señal concluyente de propietario o corredor.")
 
     if strong_broker_identity or (
-        strong_owner and not contextual["owner_third_party_mentions"] and not seller_contact_mismatch
+        strong_owner and not owner_attribution_conflict and not commercial_conflict
     ):
         evidence_strength = "ALTA"
     elif probable_broker or owner_evidence or contextual["family_or_representative_signals"]:

@@ -411,6 +411,47 @@ def _contact_badges_text(scopes: list[Any]) -> str:
     return _strip_html(" ".join(values))
 
 
+def _usable_phone_from_scopes(scopes: list[Any]) -> str:
+    """Return only a public phone value, never a bare "Llamar" button signal."""
+    selectors = "a[href^='tel:'], [data-qa='phone'], [data-qa='contact-phone'], .phone, .telephone, .telefono"
+    for scope in scopes:
+        for node in scope.select(selectors):
+            raw = str(node.get("href") or "")
+            if raw.lower().startswith("tel:"):
+                raw = raw[4:].split("?", 1)[0]
+            if not raw:
+                raw = node.get_text(" ", strip=True)
+            value = re.sub(r"[^+\d]", "", unescape(str(raw)))
+            digit_count = sum(char.isdigit() for char in value)
+            if 8 <= digit_count <= 12:
+                return value
+    return ""
+
+
+def _usable_email_from_scopes(scopes: list[Any]) -> str:
+    selectors = "a[href^='mailto:'], [data-qa='email'], [data-qa='contact-email'], .email"
+    for scope in scopes:
+        for node in scope.select(selectors):
+            raw = str(node.get("href") or "")
+            if raw.lower().startswith("mailto:"):
+                raw = raw[7:].split("?", 1)[0]
+            if not raw:
+                raw = node.get_text(" ", strip=True)
+            match = re.search(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", unescape(str(raw)), re.I)
+            if match:
+                return match.group(0)
+    return ""
+
+
+def _usable_whatsapp_url(scopes: list[Any]) -> str:
+    for scope in scopes:
+        for node in scope.select("a[href]"):
+            href = str(node.get("href") or "").strip()
+            if re.match(r"https?://(?:api\.)?(?:wa\.me|whatsapp\.com)/", href, re.I):
+                return href
+    return ""
+
+
 def _publicador_visible(scopes: list[Any]) -> tuple[str, str]:
     candidates = [
         ".seller-name",
@@ -739,6 +780,24 @@ def extract_listing_fields(
             "description_sources": [],
             "publicador_visible": "",
             "contact_name": "",
+            "contact_available": False,
+            "contact_identity_available": False,
+            "contact_button_available": False,
+            "contact_phone": "",
+            "contact_phone_available": False,
+            "contact_phone_button_available": False,
+            "contact_phone_data_available": False,
+            "contact_email": "",
+            "contact_email_available": False,
+            "contact_email_button_available": False,
+            "contact_email_data_available": False,
+            "contact_form_available": False,
+            "contact_form_button_available": False,
+            "contact_whatsapp_url": "",
+            "contact_whatsapp_available": False,
+            "contact_whatsapp_button_available": False,
+            "contact_whatsapp_data_available": False,
+            "contact_data_available": False,
             "contact_logo_alt": "",
             "seller_type": "",
             "listing_advertiser": "",
@@ -813,22 +872,23 @@ def extract_listing_fields(
     action_scope = soup.select_one("main .ActionLeadButtons")
     action_nodes = action_scope.find_all(["a", "button"]) if action_scope is not None else []
     action_text = " ".join(node.get_text(" ", strip=True) for node in action_nodes)
-    contact_phone_available = any(
-        scope.select_one("a[href^='tel:'], [data-qa='phone'], [data-qa='contact-phone'], .phone, .telephone, .telefono")
-        for scope in publisher_scopes
-    ) or bool(action_scope and re.search(r"\b(?:llamar|tel[eé]fono)\b", action_text, re.I))
-    contact_email_available = any(
-        scope.select_one("a[href^='mailto:'], [data-qa='email'], [data-qa='contact-email'], .email")
-        for scope in publisher_scopes
-    )
-    contact_email_available = bool(contact_email_available or (action_scope and action_scope.select_one("a[href^='mailto:']")))
+    contact_data_scopes = [*publisher_scopes, *([action_scope] if action_scope is not None else [])]
+    contact_phone = _usable_phone_from_scopes(contact_data_scopes)
+    contact_email = _usable_email_from_scopes(contact_data_scopes)
+    contact_whatsapp_url = _usable_whatsapp_url(contact_data_scopes)
+    contact_phone_button_available = bool(re.search(r"\b(?:llamar|tel[eé]fono)\b", action_text, re.I))
+    contact_email_button_available = bool(re.search(r"\b(?:correo|email|e-mail)\b", action_text, re.I))
     contact_form_available = bool(action_scope and re.search(r"\b(?:contactar|enviar mensaje|hacer una pregunta)\b", action_text, re.I)) or any(
         scope.select_one("form[action*='contact'], form[action*='mensaje'], [data-qa='contact-button']")
         or any(re.search(r"\b(?:contactar|enviar mensaje|hacer una pregunta)\b", node.get_text(" ", strip=True), re.I)
                for node in scope.find_all(["a", "button"]))
         for scope in publisher_scopes
     )
-    contact_whatsapp_available = bool(action_scope and re.search(r"\bwhatsapp\b", action_text, re.I))
+    contact_whatsapp_button_available = bool(action_scope and re.search(r"\bwhatsapp\b", action_text, re.I))
+    contact_button_available = bool(
+        contact_phone_button_available or contact_email_button_available
+        or contact_form_available or contact_whatsapp_button_available
+    )
 
     seller_type, seller_type_selector = _scoped_first_text(
         publisher_scopes,
@@ -984,11 +1044,24 @@ def extract_listing_fields(
         "description_sources": description_sources,
         "publicador_visible": publicador_visible,
         "contact_name": contact_name,
-        "contact_available": bool(contact_name or contact_phone_available or contact_email_available or contact_form_available),
-        "contact_phone_available": bool(contact_phone_available),
-        "contact_email_available": bool(contact_email_available),
+        "contact_available": bool(contact_button_available or contact_phone or contact_email or contact_whatsapp_url),
+        "contact_identity_available": bool(contact_name),
+        "contact_button_available": contact_button_available,
+        "contact_phone": contact_phone,
+        "contact_phone_available": bool(contact_phone),
+        "contact_phone_button_available": contact_phone_button_available,
+        "contact_phone_data_available": bool(contact_phone),
+        "contact_email": contact_email,
+        "contact_email_available": bool(contact_email),
+        "contact_email_button_available": contact_email_button_available,
+        "contact_email_data_available": bool(contact_email),
         "contact_form_available": bool(contact_form_available),
-        "contact_whatsapp_available": contact_whatsapp_available,
+        "contact_form_button_available": bool(contact_form_available),
+        "contact_whatsapp_url": contact_whatsapp_url,
+        "contact_whatsapp_available": bool(contact_whatsapp_url),
+        "contact_whatsapp_button_available": contact_whatsapp_button_available,
+        "contact_whatsapp_data_available": bool(contact_whatsapp_url),
+        "contact_data_available": bool(contact_phone or contact_email or contact_whatsapp_url),
         "contact_logo_alt": contact_logo_alt,
         "seller_type": seller_type,
         "listing_advertiser_type": listing_advertiser_type,

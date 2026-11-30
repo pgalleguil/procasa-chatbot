@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import sys
@@ -20,12 +21,14 @@ try:
     from .classifier_rules import classify_yapo_batch, classify_yapo_listing
     from .config import AppConfig
     from .discovery import discover_listing_urls, normalize_yapo_url
-    from .downloader import assess_yapo_availability, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
+    from .downloader import assess_yapo_availability, check_yapo_availability_live, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from .enrich import _enrich_property_fields
     from .extractor import extract_listing_fields
     from .mongo_store import MongoStore
     from .proxy_manager import ProxyManager
     from .publisher_profile import enrich_batch_publisher_profiles
+    from .quality import calculate_quality_score
+    from .uf_rate import OfficialUFRetrievalError, chile_today, refresh_config_uf
     from .search_config import (
         FILTER_EVIDENCE,
         PROPERTY_CATEGORIES,
@@ -40,12 +43,14 @@ except ImportError:  # direct script execution
     from scrapers.scraper_yapo.classifier_rules import classify_yapo_batch, classify_yapo_listing
     from scrapers.scraper_yapo.config import AppConfig
     from scrapers.scraper_yapo.discovery import discover_listing_urls, normalize_yapo_url
-    from scrapers.scraper_yapo.downloader import assess_yapo_availability, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
+    from scrapers.scraper_yapo.downloader import assess_yapo_availability, check_yapo_availability_live, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from scrapers.scraper_yapo.enrich import _enrich_property_fields
     from scrapers.scraper_yapo.extractor import extract_listing_fields
     from scrapers.scraper_yapo.mongo_store import MongoStore
     from scrapers.scraper_yapo.proxy_manager import ProxyManager
     from scrapers.scraper_yapo.publisher_profile import enrich_batch_publisher_profiles
+    from scrapers.scraper_yapo.quality import calculate_quality_score
+    from scrapers.scraper_yapo.uf_rate import OfficialUFRetrievalError, chile_today, refresh_config_uf
     from scrapers.scraper_yapo.search_config import (
         FILTER_EVIDENCE,
         PROPERTY_CATEGORIES,
@@ -466,7 +471,9 @@ def _audit_coverage(records: list[dict[str, Any]]) -> dict[str, Any]:
         "description": lambda row: bool(str(row.get("description") or "").strip()),
         "photographs": lambda row: bool(row.get("images") or row.get("image_urls")),
         "contact_identity": lambda row: bool(row.get("contact_name") or row.get("publicador_visible")),
+        "contact_button_available": lambda row: bool(row.get("contact_button_available")),
         "contact_available": lambda row: bool(row.get("contact_available")),
+        "contact_data_available": lambda row: bool(row.get("contact_data_available")),
         "contact_phone_available": lambda row: bool(row.get("contact_phone_available") or row.get("contact_phone")),
         "contact_email_available": lambda row: bool(row.get("contact_email_available") or row.get("contact_email")),
         "contact_form_available": lambda row: bool(row.get("contact_form_available")),
@@ -490,7 +497,7 @@ def _audit_coverage(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _quality_gate_summary(records: list[dict[str, Any]], errors: list[str]) -> dict[str, Any]:
-    """Evaluate the documented Stage 5 thresholds without inventing a score formula."""
+    """Evaluate documented Stage 5 thresholds over scored, extractable records."""
     total = len(records)
     coverage = _audit_coverage(records)
     fields = coverage["fields"]
@@ -556,13 +563,17 @@ def _quality_gate_summary(records: list[dict[str, Any]], errors: list[str]) -> d
         "qa_verdict": "PASSED_QA" if all(item["status"] == "PASSED" for item in checks.values()) else "FAILED_QA",
         "quality_score_average": round(float(score_average), 2) if score_average is not None else None,
         "quality_score_records": len(scores),
+        "quality_score_excluded_records": sum(
+            (row.get("quality_score") is None)
+            for row in records
+        ),
         "classification_reason_coverage_count": reason_count,
         "classification_evidence_coverage_count": evidence_count,
         "critical_errors_count": critical_errors,
         "unclassified_documents_count": unclassified,
         "qa_verdict_note": (
-            "quality_score no está medido en el lote; se requiere calcularlo antes de PASSED_QA."
-            if not scores else "Umbrales Stage 5 evaluados sobre los registros del lote."
+            "quality_score no está medido en fichas extraíbles del lote."
+            if not scores else "quality_score v1 suma integridad (30), identidad documentada (20), disponibilidad FlashProxy reciente (20) y extracción (30, incluidos datos de contacto utilizables); no representa probabilidad de propietario."
         ),
     }
 
@@ -724,7 +735,10 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
     fields = (
         "schema_version", "origen", "source_portal", "source", "run_id", "batch_id",
         "listing_id", "url", "canonical_url", "source_search_url", "page_number",
-        "resolved_url", "url_changed_after_fetch", "search_presence_status",
+        "resolved_url", "url_changed_after_fetch", "availability_url_changed",
+        "availability_http_status", "availability_html_validation_status", "current_resolved_url",
+        "current_canonical_url", "historic_html_snapshot_used", "extraction_fetch_source",
+        "mongo_existing_match", "sample_selection_role", "search_presence_status",
         "region", "region_original", "region_search_scope", "region_source", "region_evidence",
         "comuna", "comuna_original",
         "comuna_slug", "operation", "operacion", "property_type", "tipo_propiedad",
@@ -732,7 +746,11 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "precio_original_num", "precio_uf", "precio_clp", "uf_value_clp", "uf_date", "uf_source",
         "filter_status", "filter_validation",
         "title", "description", "publicador_visible", "publicador", "seller_name",
-        "contact_name", "contact_phone", "contact_email", "contact_available",
+        "contact_name", "contact_identity_available", "contact_phone", "contact_email", "contact_available",
+        "contact_button_available", "contact_data_available", "contact_phone_button_available",
+        "contact_email_button_available", "contact_form_button_available", "contact_whatsapp_button_available",
+        "contact_phone_data_available", "contact_email_data_available", "contact_whatsapp_data_available",
+        "contact_whatsapp_url",
         "contact_phone_available", "contact_email_available", "contact_form_available",
         "contact_whatsapp_available",
         "image_urls", "enlaces_fotos",
@@ -744,6 +762,9 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "classification_state", "classification_reason", "classification_evidence_strength",
         "classification_requires_review", "classification_contradictions",
         "availability_status", "availability_checked_at", "availability_source",
+        "availability_evidence", "availability_transport_error", "availability_check_blocked",
+        "quality_score", "quality_score_status", "quality_score_version", "quality_score_components",
+        "quality_score_weights", "quality_score_note",
         "assignment_ready", "exclude_from_assignment", "assignment_block_reasons",
         "classification_debug", "gestion", "pipeline_state",
         "pipeline_complete", "scrape_stage", "needs_rescrape", "html_validation_status",
@@ -768,6 +789,7 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
                 "gestion", "image_urls", "enlaces_fotos", "attributes", "raw_attributes", "details",
                 "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates",
                 "classification_debug", "region_evidence",
+                "availability_evidence", "quality_score_components", "quality_score_weights",
             ):
                 row[field] = json.dumps(row.get(field), ensure_ascii=False, separators=(",", ":"))
             writer.writerow(row)
@@ -883,6 +905,9 @@ def run_search(
     additional_existing_urls: set[str] | None = None,
     record_callback: Callable[[dict[str, Any], str], None] | None = None,
     include_existing: bool = False,
+    prioritize_new_with_control: bool = False,
+    historical_control_limit: int = 0,
+    verify_current_availability: bool = False,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -890,6 +915,27 @@ def run_search(
         raise TypeError("run_search requiere SearchConfig validado.")
     config = config or AppConfig()
     config.ensure_layout()
+    uf_refresh_error = str(getattr(config, "uf_refresh_error", "") or "")
+    uf_retrieved_at = str(getattr(config, "uf_retrieved_at", "") or "")
+    uf_auto_refresh = bool(getattr(config, "uf_auto_refresh_on_live", False))
+    if search.live and uf_auto_refresh and str(getattr(config, "uf_refresh_attempt_date", "") or "") != chile_today().isoformat():
+        try:
+            rate = refresh_config_uf(config)
+            uf_retrieved_at = rate.retrieved_at
+        except OfficialUFRetrievalError as exc:
+            # A stale environment default must never be used silently for a
+            # live search or a cross-currency filter.
+            config.uf_valor_clp = 0.0
+            config.uf_fecha = ""
+            config.uf_source = ""
+            config.uf_retrieved_at = ""
+            uf_retrieved_at = ""
+            uf_refresh_error = f"uf_rate_unverified:{type(exc).__name__}"
+            config.uf_refresh_attempt_date = chile_today().isoformat()
+            config.uf_refresh_status = "FAILED"
+            config.uf_refresh_error = uf_refresh_error
+    elif search.live and uf_auto_refresh and str(getattr(config, "uf_refresh_attempt_date", "") or "") == chile_today().isoformat():
+        uf_refresh_error = str(getattr(config, "uf_refresh_error", "") or "")
     batch_id = search.batch_id or config.generate_batch_id()
     timestamp = datetime.now(timezone.utc).isoformat()
     scopes = search.start_urls()
@@ -913,6 +959,11 @@ def run_search(
         "mongo_existing_processed_for_audit": 0,
         "controlled_sample_target": search.max_listings,
         "controlled_sample_processed": 0, "controlled_sample_complete": False,
+        "selection_policy": "new_first_with_historical_control" if prioritize_new_with_control else "new_only_unless_audit_enabled",
+        "historical_control_limit": historical_control_limit,
+        "candidate_pool_size": search.candidate_pool_size or search.max_listings,
+        "new_priority_selected": 0, "historical_control_selected": 0,
+        "new_candidates_in_pool": 0, "historical_candidates_in_pool": 0,
         "mongo_dedup_status": "not_attempted", "filter_matches": 0,
         "staging_existing": 0, "staging_upsert_callbacks": 0,
         "excluded_out_of_filter": 0, "pending_filter_validation": 0,
@@ -920,10 +971,17 @@ def run_search(
         "preliminary_classification_counts": {}, "extraction_error_counts": {},
         "proxy_requests": 0, "request_attempts": 0, "successful_downloads": 0,
         "cache_responses": 0, "invalid_or_removed_ads": 0,
+        "availability_checks": 0, "availability_live_confirmed": 0,
+        "availability_not_verified": 0, "availability_blocked_count": 0,
+        "availability_transport_errors": 0, "availability_url_change_count": 0,
+        "availability_from_fresh_detail_download": 0,
+        "portal_blocked_count": 0,
         "deepseek_calls": 0, "deepseek_enabled": False, "mongo_writes": 0,
         "assignment_runs": 0, "distribution_runs": 0, "notifications": 0,
         "uf_value_clp": config.uf_valor_clp, "uf_date": config.uf_fecha,
         "uf_source": str(getattr(config, "uf_source", "") or ""),
+        "uf_retrieved_at": uf_retrieved_at,
+        "uf_refresh_status": str(getattr(config, "uf_refresh_status", "") or ("FAILED" if uf_refresh_error else ("SII_OFFICIAL" if uf_retrieved_at else ("not_refreshed" if search.live else "offline_config")))),
         "uf_conversion_fresh": _fresh_uf_rate(config.uf_valor_clp, config.uf_fecha),
         "filter_evidence": FILTER_EVIDENCE,
         "all_region_communes_supported": False,
@@ -957,13 +1015,20 @@ def run_search(
         summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
         summary["files"] = _save_search_outputs(summary, records_out, output_dir)
         return summary
+    if verify_current_availability and getattr(proxy_manager, "provider", "flashproxy") != "flashproxy":
+        summary["pagination_cause"] = "flashproxy_required"
+        summary["errors_or_blocks"].append("FlashProxy no está seleccionado; se bloqueó la conexión con otro proxy.")
+        summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
+        summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
+        summary["files"] = _save_search_outputs(summary, records_out, output_dir)
+        return summary
 
     discovery_report: dict[str, Any] = {}
     try:
         discovered = discover_listing_urls(
             [url for url, _ in scopes],
             max_pages=search.max_pages,
-            max_urls=search.max_listings,
+            max_urls=search.candidate_pool_size or search.max_listings,
             until_end=True,
             batch_id=batch_id,
             target_communes=list(search.communes),
@@ -995,6 +1060,8 @@ def run_search(
         "successful_downloads": int(discovery_report.get("successful_downloads") or 0),
         "cache_responses": int(discovery_report.get("cache_responses") or 0),
     })
+    if uf_refresh_error:
+        summary["errors_or_blocks"].append(uf_refresh_error)
     summary["search_filters_verified"] = bool(pages) and all(
         bool((page.get("filter_validation") or {}).get("verified"))
         for page in pages
@@ -1027,6 +1094,9 @@ def run_search(
             **row, "url": normalized_url, "listing_id": listing_id,
             "source_search_url": source_url,
             "search_commune": commune,
+            "search_operation": str(getattr(search, "operation", "") or ""),
+            "search_property_type": str(getattr(search, "property_type", "") or ""),
+            "search_region": str(getattr(search, "region", "") or ""),
             "region_slug": str(getattr(search, "region_slug")),
         })
 
@@ -1045,8 +1115,12 @@ def run_search(
             store = MongoStore(config)
             ids = [row["listing_id"] for row in unique]
             urls = [str(value) for row in unique for value in (row.get("url"), row.get("canonical_url")) if value]
-            existing_ids = store.existing_listing_ids(ids)
-            existing_urls = store.existing_listing_urls(urls)
+            mongo_ids = {str(value) for value in store.existing_listing_ids(ids) if str(value)}
+            mongo_urls = {
+                normalize_yapo_url(str(value))
+                for value in store.existing_listing_urls(urls)
+                if normalize_yapo_url(str(value))
+            }
             staging_ids = {str(value) for value in (additional_existing_ids or set()) if str(value)}
             staging_urls = {
                 normalize_yapo_url(str(value))
@@ -1057,24 +1131,73 @@ def run_search(
                 row["listing_id"] in staging_ids or normalize_yapo_url(row["url"]) in staging_urls
                 for row in unique
             )
-            existing_ids = set(existing_ids) | staging_ids
-            existing_urls = set(existing_urls) | staging_urls
             summary["mongo_dedup_verified"] = True
             summary["mongo_dedup_status"] = (
                 "verified_read_only_main_and_staging"
                 if staging_ids or staging_urls else "verified_read_only"
             )
             summary["mongo_existing"] = sum(
-                row["listing_id"] in existing_ids or normalize_yapo_url(row["url"]) in existing_urls
+                row["listing_id"] in mongo_ids or normalize_yapo_url(row["url"]) in mongo_urls
                 for row in unique
             )
-            new_records = [
+            staged_records = [
                 row for row in unique
-                if row["listing_id"] not in existing_ids
-                and normalize_yapo_url(row["url"]) not in existing_urls
+                if row["listing_id"] in staging_ids or normalize_yapo_url(row["url"]) in staging_urls
             ]
+            eligible_rows = [row for row in unique if row not in staged_records]
+            new_candidates = [
+                row for row in eligible_rows
+                if row["listing_id"] not in mongo_ids and normalize_yapo_url(row["url"]) not in mongo_urls
+            ]
+            historical_candidates = [row for row in eligible_rows if row not in new_candidates]
+            summary["new_candidates_in_pool"] = len(new_candidates)
+            summary["historical_candidates_in_pool"] = len(historical_candidates)
+            if prioritize_new_with_control:
+                target = search.max_listings or 0
+                control_count = min(max(0, historical_control_limit), target, len(historical_candidates))
+                control_candidates = sorted(
+                    historical_candidates,
+                    key=lambda item: hashlib.sha256(
+                        f"{batch_id}:{item['listing_id']}:historical-control".encode("utf-8")
+                    ).hexdigest(),
+                )
+                chosen_new = new_candidates[:max(0, target - control_count)]
+                chosen_history = control_candidates[:control_count]
+                remaining = max(0, target - len(chosen_new) - len(chosen_history))
+                if remaining:
+                    extra_new = new_candidates[len(chosen_new):len(chosen_new) + remaining]
+                    chosen_new.extend(extra_new)
+                    remaining -= len(extra_new)
+                if remaining:
+                    chosen_history.extend(
+                        row for row in control_candidates[control_count:control_count + remaining]
+                    )
+                new_records = [
+                    {**row, "mongo_existing_match": False, "sample_selection_role": "NEW_PRIORITY"}
+                    for row in chosen_new
+                ] + [
+                    {**row, "mongo_existing_match": True, "sample_selection_role": "HISTORICAL_CONTROL"}
+                    for row in chosen_history
+                ]
+                summary["new_priority_selected"] = len(chosen_new)
+                summary["historical_control_selected"] = len(chosen_history)
+                summary["mongo_existing_processed_for_audit"] = len(chosen_history)
+            else:
+                new_records = [
+                    {**row, "mongo_existing_match": False, "sample_selection_role": "NEW_PRIORITY"}
+                    for row in new_candidates
+                ]
             if include_existing:
-                new_records = list(unique)
+                new_records = [
+                    {
+                        **row,
+                        "mongo_existing_match": row["listing_id"] in mongo_ids or normalize_yapo_url(row["url"]) in mongo_urls,
+                        "sample_selection_role": "HISTORICAL_CONTROL"
+                        if row["listing_id"] in mongo_ids or normalize_yapo_url(row["url"]) in mongo_urls
+                        else "NEW_PRIORITY",
+                    }
+                    for row in unique
+                ]
                 summary["mongo_existing_processed_for_audit"] = summary["mongo_existing"]
         except Exception as exc:
             summary["mongo_dedup_verified"] = False
@@ -1084,6 +1207,7 @@ def run_search(
     summary["new_ads"] = max(0, len(unique) - summary["mongo_existing"]) if summary["mongo_dedup_verified"] else None
     summary["records_selected_for_processing"] = len(new_records)
 
+    availability_stop_due_to_block = False
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
         for row in new_records:
             summary["request_attempts"] += int(find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
@@ -1111,7 +1235,44 @@ def run_search(
                     validation_status=str(validation.get("status") or ""),
                     status_code=getattr(downloaded, "status_code", None),
                     flashproxy_verified=str(getattr(downloaded, "proxy_provider", "")) == "flashproxy",
+                    detail_page=bool(_listing_id(row["url"])),
                 )
+                availability_extra: dict[str, Any] = {}
+                if verify_current_availability:
+                    summary["availability_checks"] += 1
+                    if downloaded.fetch_source == "cache":
+                        if availability_stop_due_to_block:
+                            availability_extra = {
+                                "availability_transport_error": "batch_stopped_after_proxy_block",
+                                "availability_check_blocked": True,
+                            }
+                        else:
+                            live_availability = check_yapo_availability_live(row["url"], config, proxy_manager)
+                            availability = {
+                                key: value for key, value in live_availability.items()
+                                if key.startswith("availability_")
+                            }
+                            availability_extra = {
+                                key: value for key, value in live_availability.items()
+                                if key in {"current_resolved_url", "current_canonical_url"}
+                            }
+                            if live_availability.get("availability_check_blocked"):
+                                availability_stop_due_to_block = True
+                                summary["availability_blocked_count"] += 1
+                            if live_availability.get("availability_transport_error"):
+                                summary["availability_transport_errors"] += 1
+                            if live_availability.get("availability_url_changed"):
+                                summary["availability_url_change_count"] += 1
+                    else:
+                        summary["availability_from_fresh_detail_download"] += 1
+                        availability_extra = {
+                            "current_resolved_url": str(getattr(downloaded, "resolved_url", "") or row["url"]),
+                            "current_canonical_url": "",
+                        }
+                    if availability.get("availability_status") in {"ACTIVO", "DESACTIVADO"}:
+                        summary["availability_live_confirmed"] += 1
+                    else:
+                        summary["availability_not_verified"] += 1
                 if downloaded.blocked or validation["status"] == "BLOCKED":
                     summary["errors_or_blocks"].append(f"listing_blocked:{row['listing_id']}")
                     records_out.append({
@@ -1123,7 +1284,9 @@ def run_search(
                         "scrape_stage": "needs_rescrape", "needs_rescrape": True,
                         "pipeline_state": "NEEDS_RESCRAPE", "pipeline_complete": False,
                         **availability,
+                        **availability_extra,
                     })
+                    records_out[-1].update(calculate_quality_score(records_out[-1]))
                     emit_staging_checkpoint(records_out[-1], "preliminary")
                     continue
                 if validation["status"] in {"INVALID", "LISTING_REMOVED"}:
@@ -1152,10 +1315,22 @@ def run_search(
                         "exclude_from_assignment": True,
                         "assignment_block_reasons": ["ad_removed"] if removed else ["html_invalid_needs_rescrape"],
                         **availability,
+                        **availability_extra,
                     })
+                    records_out[-1].update(calculate_quality_score(records_out[-1]))
                     emit_staging_checkpoint(records_out[-1], "preliminary")
                     continue
                 extracted = extract_listing_fields(downloaded.html, source_url=row["url"])
+                if verify_current_availability and downloaded.fetch_source != "cache":
+                    availability_extra["current_canonical_url"] = str(extracted.get("canonical_url") or "")
+                    current_url = normalize_yapo_url(str(
+                        availability_extra.get("current_canonical_url")
+                        or availability_extra.get("current_resolved_url")
+                        or row["url"]
+                    ))
+                    if current_url != normalize_yapo_url(row["url"]):
+                        summary["availability_url_change_count"] += 1
+                    availability_extra["availability_url_changed"] = current_url != normalize_yapo_url(row["url"])
                 detail_commune_source = str(extracted.get("comuna") or "")
                 detail_commune_evidence = extracted.get("comuna_evidence") if isinstance(extracted.get("comuna_evidence"), dict) else {}
                 detail_commune_provenance = str(extracted.get("comuna_source") or "")
@@ -1284,15 +1459,22 @@ def run_search(
                     "contact_name": extracted.get("contact_name") or "",
                     "contact_phone": extracted.get("contact_phone") or "",
                     "contact_email": extracted.get("contact_email") or "",
-                    "contact_available": bool(
-                        extracted.get("contact_available") or extracted.get("contact_name")
-                        or extracted.get("contact_phone") or extracted.get("contact_email")
-                        or extracted.get("contact_form_available") or extracted.get("contact_whatsapp_available")
-                    ),
+                    "contact_available": bool(extracted.get("contact_available")),
+                    "contact_identity_available": bool(extracted.get("contact_identity_available") or extracted.get("contact_name")),
+                    "contact_button_available": bool(extracted.get("contact_button_available")),
+                    "contact_phone_button_available": bool(extracted.get("contact_phone_button_available")),
+                    "contact_email_button_available": bool(extracted.get("contact_email_button_available")),
+                    "contact_form_button_available": bool(extracted.get("contact_form_button_available") or extracted.get("contact_form_available")),
+                    "contact_whatsapp_button_available": bool(extracted.get("contact_whatsapp_button_available")),
+                    "contact_data_available": bool(extracted.get("contact_data_available")),
                     "contact_phone_available": bool(extracted.get("contact_phone_available") or extracted.get("contact_phone")),
                     "contact_email_available": bool(extracted.get("contact_email_available") or extracted.get("contact_email")),
                     "contact_form_available": bool(extracted.get("contact_form_available")),
                     "contact_whatsapp_available": bool(extracted.get("contact_whatsapp_available")),
+                    "contact_phone_data_available": bool(extracted.get("contact_phone_data_available") or extracted.get("contact_phone")),
+                    "contact_email_data_available": bool(extracted.get("contact_email_data_available") or extracted.get("contact_email")),
+                    "contact_whatsapp_data_available": bool(extracted.get("contact_whatsapp_data_available") or extracted.get("contact_whatsapp_url")),
+                    "contact_whatsapp_url": str(extracted.get("contact_whatsapp_url") or ""),
                     "images": images,
                     "image_urls": images,
                     "enlaces_fotos": images,
@@ -1317,12 +1499,15 @@ def run_search(
                     "classification": classification,
                     "classification_evidence": evidence,
                     **availability,
+                    **availability_extra,
                     "extraction_issues": extraction_issues,
                     "html_validation_status": validation["status"],
                     "html_validation_reason": validation["reason"],
                     "html_path": str(downloaded.html_path),
                     "html_source_path": str(downloaded.html_path),
                     "fetch_source": downloaded.fetch_source,
+                    "extraction_fetch_source": downloaded.fetch_source,
+                    "historic_html_snapshot_used": downloaded.fetch_source == "cache",
                     "scrape_stage": "processed",
                     "pipeline_state": pipeline_state,
                     "pipeline_complete": schema_pipeline_complete,
@@ -1343,6 +1528,7 @@ def run_search(
                     "deepseek_call_executed": False,
                     "mongo_write_executed": False,
                 }
+                result.update(calculate_quality_score(result))
                 records_out.append(result)
                 emit_staging_checkpoint(result, "preliminary")
                 if filter_validation["status"] == "PASA":
@@ -1354,6 +1540,9 @@ def run_search(
             except RuntimeError as exc:
                 if str(exc).startswith("yapo_staging_checkpoint_failed:"):
                     raise
+                if "YAPO_BLOCKED" in str(exc).upper():
+                    summary["portal_blocked_count"] += 1
+                    availability_stop_due_to_block = True
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1366,6 +1555,9 @@ def run_search(
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
             except Exception as exc:
+                if "YAPO_BLOCKED" in str(exc).upper():
+                    summary["portal_blocked_count"] += 1
+                    availability_stop_due_to_block = True
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1433,13 +1625,21 @@ def run_search(
     )
     summary["controlled_sample_processed"] = len(records_out)
     summary["controlled_sample_complete"] = bool(
-        include_existing and search.max_listings is not None
+        (include_existing or prioritize_new_with_control) and search.max_listings is not None
         and len(records_out) == search.max_listings
         and summary["search_filters_verified"] and summary["mongo_dedup_verified"]
         and summary["detail_processing_complete"]
     )
+    summary["controlled_sample_candidate_pool_exhausted"] = bool(
+        prioritize_new_with_control
+        and len(new_records) < int(search.max_listings or 0)
+    )
     summary["search_presence_count"] = len(unique)
     summary["resolved_url_change_count"] = sum(bool(item.get("url_changed_after_fetch")) for item in records_out)
+    summary["availability_url_change_count"] = max(
+        summary["availability_url_change_count"],
+        sum(bool(item.get("availability_url_changed")) for item in records_out),
+    )
     summary["data_quality_coverage"] = _audit_coverage(records_out)
     summary["classification_audit_metrics"] = _classification_audit_metrics(records_out)
     summary.update(_quality_gate_summary(records_out, summary["errors_or_blocks"]))

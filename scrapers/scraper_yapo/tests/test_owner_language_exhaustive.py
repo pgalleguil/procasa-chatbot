@@ -88,10 +88,10 @@ def test_html_case_and_long_description_keep_exact_evidence_and_all_source_text(
     assert len(description) > 10_000
 
 
-def test_family_sale_is_a_separate_review_signal_not_owner_or_broker():
+def test_family_marketing_language_is_not_identity_or_representation_evidence():
     result = classify_yapo_listing({"description": "Vendemos la casa de nuestra familia, propiedad heredada."})
     assert result["state"] == "INCIERTO"
-    assert result["family_or_representative_signals"]
+    assert result["family_or_representative_signals"] == []
     assert result["owner_evidence"] == []
     assert result["broker_evidence"] == []
     assert result["requires_review"] is True

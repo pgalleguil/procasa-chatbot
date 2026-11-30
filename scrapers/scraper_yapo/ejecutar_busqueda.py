@@ -38,6 +38,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--superficie-max-m2")
     parser.add_argument("--max-pages", type=int, help="Límite de páginas; si corta resultados, la corrida queda incompleta")
     parser.add_argument("--max-listings", type=int, help="Límite de anuncios conservados; la paginación continúa hasta el final o --max-pages y el informe marca la selección como truncada")
+    parser.add_argument("--candidate-pool-size", type=int,
+                        help="Tamaño de candidatos que se revisan en Mongo antes de seleccionar --max-listings")
     parser.add_argument("--include-existing", action="store_true",
                         help="Procesa también coincidencias históricas para una auditoría; MongoDB se consulta en modo solo lectura")
     parser.add_argument("--output-dir", default="", help="Carpeta de reportes; por defecto scrapers/scraper_yapo/reports/general_search")
@@ -72,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             surface_max_m2=args.superficie_max_m2,
             max_pages=args.max_pages,
             max_listings=args.max_listings,
+            candidate_pool_size=args.candidate_pool_size,
             output_dir=args.output_dir,
             batch_id=args.batch_id,
             live=args.live,

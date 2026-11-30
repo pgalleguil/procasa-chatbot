@@ -122,7 +122,9 @@ def test_duplicate_url_audit_ignores_missing_canonicals_and_counts_real_duplicat
 
 @pytest.mark.parametrize(
     "validation_status,expected_stage,expected_rescrape",
-    [("LISTING_REMOVED", "ad_removed", False), ("INVALID", "needs_rescrape", True)],
+    # A removal marker alone is not current proof unless the response is
+    # confirmed as a fresh FlashProxy availability check.
+    [("LISTING_REMOVED", "needs_rescrape", True), ("INVALID", "needs_rescrape", True)],
 )
 def test_html_validation_maps_removed_and_invalid_to_distinct_stages(
     monkeypatch, tmp_path, validation_status, expected_stage, expected_rescrape,
@@ -158,8 +160,11 @@ def test_html_validation_maps_removed_and_invalid_to_distinct_stages(
     assert row["scrape_stage"] == expected_stage
     assert row["needs_rescrape"] is expected_rescrape
     assert row["html_validation_status"] == validation_status
+    assert row["search_operation"] == search.operation
+    assert row["search_property_type"] == search.property_type
+    assert row["search_region"] == search.region
     assert row["assignment_ready"] is False
-    if validation_status == "LISTING_REMOVED":
+    if expected_stage == "ad_removed":
         assert row["classification"]["state"] == "AD_REMOVED"
         assert row["classification"]["reason"]
         assert row["classification_evidence"][0]["rule_id"] == "HTML_VALIDATION_LISTING_REMOVED"

@@ -303,6 +303,19 @@ def test_direct_owner_claim_conflicts_with_yapo_agent_tag_and_stays_uncertain():
     assert result["requires_review"] is True
 
 
+def test_confirmed_broker_identity_conflicts_with_owner_advertiser_type_and_stays_uncertain():
+    result = classify_yapo_listing({
+        **_confirmed("Vivaqui Propiedades"),
+        "listing_advertiser_type": "Propietario",
+        "title": "Vendo mi casa en Maipú",
+        "description": "Soy propietario y vendo mi propia casa.",
+    })
+    assert result["state"] == "INCIERTO"
+    assert result["source"] == "contradictory_context"
+    assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
+    assert result["requires_review"] is True
+
+
 def test_real_yapo_owner_signoff_with_profile_professional_is_owner_probable():
     result = classify_yapo_listing({
         **_confirmed("Alejandro"),
@@ -315,7 +328,7 @@ def test_real_yapo_owner_signoff_with_profile_professional_is_owner_probable():
     assert any(item["rule_id"] == "OWNER_SIGNOFF_ATTESTS_OWNERSHIP" for item in result["owner_evidence"])
 
 
-def test_real_yapo_corredor_prefix_survives_conflicting_owner_badge_as_probable():
+def test_real_yapo_corredor_prefix_with_conflicting_owner_badge_stays_uncertain():
     result = classify_yapo_listing({
         **_confirmed("Corredor - Jorge Carreño"),
         "listing_id": "25980296",
@@ -323,7 +336,7 @@ def test_real_yapo_corredor_prefix_survives_conflicting_owner_badge_as_probable(
         "listing_advertiser_type": "Propietario",
         "description": "Agente inmobiliario vende la casa. Propiedades Carreño.",
     })
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "INCIERTO"
     assert any(item["rule_id"] == "LISTING_ADVERTISER_OWNER_TYPE" for item in result["owner_evidence"])
     assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
     assert result["requires_review"] is True
@@ -339,7 +352,7 @@ def test_real_yapo_corredora_signature_linked_to_publisher_is_probable():
     assert "BROKER_DESCRIPTION_EXPLICIT_ROLE_SIGNATURE" in result["classification_rule_ids"]
 
 
-def test_real_yapo_unknown_company_and_commission_are_probable_with_owner_conflict():
+def test_real_yapo_unknown_company_and_commission_with_owner_tag_stays_uncertain():
     result = classify_yapo_listing({
         **_confirmed("Muriel Angela Garcia Albornoz"),
         "listing_id": "25899595",
@@ -350,7 +363,7 @@ def test_real_yapo_unknown_company_and_commission_are_probable_with_owner_confli
             "Interesados contactar: TRIUNFO PROPIEDADES"
         ),
     })
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "INCIERTO"
     assert any(item["rule_id"] == "BROKER_DESCRIPTION_COMPANY_FEE_SIGNATURE" for item in result["broker_evidence"])
     assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
     assert result["requires_review"] is True
@@ -419,6 +432,7 @@ def test_contact_channel_text_is_not_misread_as_a_different_named_contact():
     for description in (
         "Casa en venta. Contactar via whatsapp.",
         "Casa en venta. Contacto al fono.",
+        "Casa en venta. Contactarse para agendar visita.",
     ):
         result = classify_yapo_listing({
             **_confirmed("Yasna Valdivia"),

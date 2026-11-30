@@ -158,6 +158,11 @@ class AppConfig:
         default_factory=lambda: os.getenv("UF_FECHA", "2026-07-14")
     )
     uf_source: str = field(default_factory=lambda: os.getenv("UF_SOURCE", ""))
+    uf_retrieved_at: str = ""
+    uf_refresh_attempt_date: str = ""
+    uf_refresh_status: str = ""
+    uf_refresh_error: str = ""
+    uf_auto_refresh_on_live: bool = True
     request_timeout_seconds: int = field(default_factory=lambda: _env_int("REQUEST_TIMEOUT_SECONDS", 25))
     user_agent: str = field(
         default_factory=lambda: os.getenv(

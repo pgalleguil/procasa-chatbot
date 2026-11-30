@@ -90,6 +90,12 @@ def _md5_url(url: str) -> str:
     return hashlib.md5(url.encode("utf-8")).hexdigest()
 
 
+def _listing_id_from_url(url: str) -> str:
+    from urllib.parse import urlparse
+    match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+    return match.group(1) if match else ""
+
+
 def _html_path_for_url(url: str) -> Path:
     return HTML_DUMPS_DIR / f"{_md5_url(url)}.html"
 
@@ -471,6 +477,141 @@ def _parse_playwright_proxy(proxy_url: str) -> dict[str, str]:
     if parsed.password:
         pw_proxy["password"] = parsed.password
     return pw_proxy
+
+
+class YapoShowPhoneRevealer:
+    """Read a phone only after the public listing's own show-phone button is clicked.
+
+    This read-only helper never opens the contact form, submits a message, or
+    follows a ``tel:`` link. Callers must provide the configured proxy URL.
+    """
+
+    def __init__(self, proxy_url: str, *, timeout_ms: int = 18_000) -> None:
+        if sync_playwright is None:
+            raise RuntimeError("PLAYWRIGHT_UNAVAILABLE")
+        if not proxy_url:
+            raise RuntimeError("FLASHPROXY_REQUIRED")
+        self.timeout_ms = timeout_ms
+        self._playwright = sync_playwright().start()
+        self._browser = self._playwright.chromium.launch(
+            headless=True,
+            proxy=_parse_playwright_proxy(proxy_url),
+        )
+        self._context = self._browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            locale="es-CL",
+        )
+        self._context.add_init_script(
+            "window.addEventListener('click', event => {"
+            "const link = event.target && event.target.closest ? event.target.closest('a') : null;"
+            "if (!link || !String(link.getAttribute('href') || '').toLowerCase().startsWith('tel:')) return;"
+            "if (link) { event.preventDefault(); event.stopImmediatePropagation(); }"
+            "}, true);"
+            "window.addEventListener('submit', event => {"
+            "event.preventDefault(); event.stopImmediatePropagation();"
+            "}, true);"
+        )
+
+    def close(self) -> None:
+        try:
+            self._context.close()
+        finally:
+            try:
+                self._browser.close()
+            finally:
+                self._playwright.stop()
+
+    def __enter__(self) -> "YapoShowPhoneRevealer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def reveal(self, url: str) -> dict[str, Any]:
+        from urllib.parse import urlparse
+
+        requested = urlparse(url)
+        requested_id = _listing_id_from_url(url)
+        if (requested.hostname or "").casefold() not in {"www.yapo.cl", "yapo.cl"} or not requested_id:
+            return {"success": False, "button_found": False, "phone": "", "source": "", "error": "invalid_yapo_listing_url"}
+
+        page = self._context.new_page()
+        captured: dict[str, Any] = {"phone": "", "success": False}
+
+        def on_response(response: Any) -> None:
+            try:
+                parsed = urlparse(str(response.url))
+                host = (parsed.hostname or "").casefold()
+                if not (host == "yapo.cl" or host.endswith(".yapo.cl")) or "contact" not in parsed.path.casefold():
+                    return
+                body = response.text()
+                if len(body) > 100_000:
+                    return
+                phone = _extract_phone_from_response_body(body)
+                normalized = _normalize_chilean_phone(phone or "")
+                if normalized:
+                    captured.update({"phone": phone, "normalized": normalized, "success": True, "source": "portal_show_phone_response"})
+            except Exception:
+                return
+
+        page.on("response", on_response)
+        button_found = False
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+            page_url = str(page.url or "")
+            page_id = _listing_id_from_url(page_url)
+            status_code = int(response.status) if response is not None else 0
+            if response is None or status_code >= 400 or page_id != requested_id:
+                return {
+                    "success": False, "button_found": False, "phone": "", "source": "",
+                    "error": "listing_page_unavailable",
+                    "blocked": status_code in {401, 403, 407, 429, 451},
+                }
+            try:
+                try:
+                    from .downloader import validate_html
+                except ImportError:
+                    from scrapers.scraper_yapo.downloader import validate_html
+                if validate_html(page.content()).get("status") == "BLOCKED":
+                    return {"success": False, "button_found": False, "phone": "", "source": "", "error": "portal_blocked", "blocked": True}
+            except Exception:
+                pass
+            button = page.locator(".show-phone, button[aria-label*='Llamar' i]").first
+            button_found = button.count() > 0 and button.is_visible()
+            if not button_found or not button.is_enabled():
+                return {"success": False, "button_found": button_found, "phone": "", "source": "", "error": "show_phone_button_unavailable"}
+            button.click(timeout=4_000)
+            page.wait_for_timeout(1_200)
+            if not captured.get("success"):
+                for selector in (".ActionLeadButtons", ".show-phone"):
+                    try:
+                        text = page.locator(selector).first.inner_text(timeout=800)
+                    except Exception:
+                        continue
+                    phone = _extract_phone_from_response_body(text)
+                    normalized = _normalize_chilean_phone(phone or "")
+                    if normalized:
+                        captured.update({"phone": phone, "normalized": normalized, "success": True, "source": "portal_revealed_dom"})
+                        break
+            return {
+                "success": bool(captured.get("success")),
+                "button_found": button_found,
+                "phone": str(captured.get("phone") or ""),
+                "normalized": str(captured.get("normalized") or ""),
+                "source": str(captured.get("source") or ""),
+                "error": "" if captured.get("success") else "portal_did_not_reveal_usable_phone",
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "button_found": button_found,
+                "phone": "",
+                "normalized": "",
+                "source": "",
+                "error": type(exc).__name__,
+            }
+        finally:
+            page.close()
 
 
 def _load_proxy_for_playwright() -> dict | None:

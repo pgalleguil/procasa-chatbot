@@ -8017,6 +8017,7 @@ async def inactive_lead_nudge_loop():
                 ],
                 # Y no han tenido nudge HOY
                 "nudge_last_date": {"$ne": today_str},
+                "is_paused": {"$ne": True},
                 "messages.0": {"$exists": True}
             }
 

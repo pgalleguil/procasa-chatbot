@@ -254,6 +254,12 @@ def test_accepted_send_creates_automation_not_human_and_active_sla_exemption(con
     assert msg["wasender_session_id"] == "133517"
     assert msg["provider_message_id"] == "provider-hot-001"
     assert msg["timestamp"].endswith("+00:00")
+    assert leads.doc["is_paused"] is True
+    assert leads.doc["conversation_owner"] == "human"
+    assert leads.doc["human_active"] is True
+    assert leads.doc["human_agent_id"] == OWNER
+    assert leads.doc["crm_hot_auto"]["handoff_cycle_id"] == CYCLE
+    assert leads.doc["human_handoff_source"] == "crm_hot_auto_api"
     assert cycles.doc["hot_auto_sla_exemption"]["status"] == "active"
     assert cycles.doc["hot_auto_sla_exemption"]["executive_id"] == OWNER
     assert cycles.doc["hot_auto_sla_exemption"]["policy_version"] == hot.POLICY
@@ -271,6 +277,7 @@ def test_provider_failure_keeps_original_hot_sla(context):
     db, leads, cycles = context
     r = send(db, lambda *a, **k: response(ok=False))
     assert r["status"] == "rejected"
+    assert not leads.doc.get("is_paused")
     assert hot.sla_exemption(cycles.doc, leads.doc) is None
     assert len(leads.doc["messages"]) == 1
     assert calculate_cycle_sla(cycle=cycles.doc, lead=leads.doc, now=NOW)["status"] != "exempt"

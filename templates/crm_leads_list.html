@@ -1462,6 +1462,10 @@
         .priority-sla { display: inline-block; font-size: .78rem; font-weight: 600; line-height: 1.15; white-space: nowrap; }
         .crm-table td.col-priority .mobile-cell-value { display: flex; flex-wrap: wrap; align-items: center; column-gap: 4px; row-gap: 2px; }
         .sla-timing { flex: 0 0 calc(100% - 16px); margin-left: 16px; color: var(--text-secondary); font-size: .68rem; line-height: 1.1; white-space: nowrap; }
+        .crm-table td.col-priority .priority-sla,
+        .crm-table td.col-priority .sla-timing,
+        .crm-table td.col-priority .sla-started { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+        .crm-table td.col-priority .mobile-cell-value { min-width: 0; max-width: 100%; }
         .sla-breached { color: var(--bs-danger) !important; }
         .sla-started { flex: 0 0 calc(100% - 16px); margin-left: 16px; color: var(--text-secondary); font-size: .64rem; line-height: 1.1; white-space: nowrap; }
         .priority-type { display: none; }
@@ -3146,7 +3150,7 @@
                                 <div class="mobile-cell-value">
                                     {% if lead.sla_status == 'exempt' %}
                                     <i class="fa-solid fa-comment-dots text-success"></i>
-                                    <span class="priority-sla text-success">Sin SLA · WhatsApp automático</span>
+                                    <span class="priority-sla text-success" title="Exento de SLA por saludo automático confirmado desde el WhatsApp del ejecutivo">Sin SLA</span>
                                     {% elif lead.sla_status == 'critical' %}
                                     <div class="led-indicator led-red pulse-red"></div>
                                     <span class="priority-sla">{{ lead.sla_compact_label|default(lead.sla_label) }}</span>
@@ -3181,8 +3185,12 @@
                                     <div class="led-indicator led-green" style="opacity: 0.8;"></div>
                                     <span class="priority-sla">{{ lead.sla_compact_label|default(lead.sla_label) }}</span>
                                     {% endif %}
+                                    {% if lead.sla_status == 'exempt' %}
+                                    <span class="sla-timing">WhatsApp automático enviado</span>
+                                    {% else %}
                                     <span class="sla-timing">{{ lead.sla_timing|default('SLA no disponible') }}</span>
-                                    {% if lead.sla_start_differs %}
+                                    {% endif %}
+                                    {% if lead.sla_start_differs and lead.sla_status != 'exempt' %}
                                     <span class="sla-started">SLA inicia {{ lead.sla_started_date }} · {{ lead.sla_started_time }}</span>
                                     {% endif %}
                                 </div>

@@ -430,3 +430,67 @@ def test_general_cli_accepts_complete_controlled_sample_with_removed_ads(tmp_pat
     ])
     assert code == 0
     assert "LISTING_REMOVED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "fresh_status,fresh_availability,expected_stage",
+    [
+        ("OK", "ACTIVO", "processed"),
+        ("LISTING_REMOVED", "DESACTIVADO", "ad_removed"),
+        ("LISTING_REMOVED", "NO_VERIFICADO", "needs_rescrape"),
+        ("BLOCKED", "NO_VERIFICADO", "needs_rescrape"),
+    ],
+)
+def test_live_discovery_rechecks_cached_removal(
+    tmp_path, monkeypatch, fresh_status, fresh_availability, expected_stage,
+):
+    search = _search(tmp_path, batch="cached-removal-conflict")
+    listing = {
+        "url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-apartamentos/depto/12345678",
+        "listing_id": "12345678", "discovery_comuna": "Pudahuel",
+        "source_search_url": search.start_urls()[0][0], "page_number": 1,
+    }
+    _install_live_mocks(monkeypatch, tmp_path, rows=[listing])
+
+    class Store:
+        def __init__(self, _config): pass
+        def existing_listing_ids(self, _ids): return set()
+        def existing_listing_urls(self, _urls): return set()
+
+    monkeypatch.setattr(pilot, "MongoStore", Store)
+    monkeypatch.setattr(pilot, "find_valid_cached_html_path", lambda *_a, **_k: tmp_path / "old.html")
+    calls = []
+
+    def download(url, *_args, force_refresh=False, **_kwargs):
+        calls.append(force_refresh)
+        return SimpleNamespace(
+            url=url, html="fresh" if force_refresh else "old",
+            status_code=200, fetch_source="requests_proxy" if force_refresh else "cache",
+            html_path=tmp_path / "detail.html",
+            blocked=force_refresh and fresh_status == "BLOCKED",
+            proxy_provider="flashproxy" if force_refresh else "cache",
+        )
+
+    monkeypatch.setattr(pilot, "download_html", download)
+    monkeypatch.setattr(pilot, "validate_html", lambda html: {
+        "status": fresh_status if html == "fresh" else "LISTING_REMOVED",
+        "reason": "fixture",
+    })
+    monkeypatch.setattr(pilot, "assess_yapo_availability", lambda html, **_kwargs: {
+        "availability_status": fresh_availability if html == "fresh" else "NO_VERIFICADO",
+        "availability_checked_at": "2026-11-30T15:00:00+00:00" if html == "fresh" else "",
+        "availability_source": "flashproxy" if html == "fresh" else "cache",
+        "availability_evidence": ["fixture"],
+    })
+    result = pilot.run_search(search, _config(tmp_path))
+    record = json.loads(Path(result["records_json"]).read_text(encoding="utf-8"))[0]
+    assert calls == [False, True]
+    assert result["cached_removal_rechecks"] == 1
+    assert record["scrape_stage"] == expected_stage
+    if expected_stage == "ad_removed":
+        assert record["classification"]["state"] == "AD_REMOVED"
+    else:
+        assert (record.get("classification") or {}).get("state") != "AD_REMOVED"
+    if fresh_status == "LISTING_REMOVED" and fresh_availability == "NO_VERIFICADO":
+        assert record["needs_rescrape"] is True
+        assert any(error.startswith("listing_removed_unverified:") for error in result["errors_or_blocks"])

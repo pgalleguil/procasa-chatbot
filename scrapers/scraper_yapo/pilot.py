@@ -5,6 +5,7 @@ import csv
 import json
 import re
 import sys
+import time
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -19,7 +20,7 @@ try:
     from .classifier_rules import classify_yapo_batch, classify_yapo_listing
     from .config import AppConfig
     from .discovery import discover_listing_urls, normalize_yapo_url
-    from .downloader import assess_yapo_availability, download_html, html_path_for_url, validate_html
+    from .downloader import assess_yapo_availability, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from .enrich import _enrich_property_fields
     from .extractor import extract_listing_fields
     from .mongo_store import MongoStore
@@ -39,7 +40,7 @@ except ImportError:  # direct script execution
     from scrapers.scraper_yapo.classifier_rules import classify_yapo_batch, classify_yapo_listing
     from scrapers.scraper_yapo.config import AppConfig
     from scrapers.scraper_yapo.discovery import discover_listing_urls, normalize_yapo_url
-    from scrapers.scraper_yapo.downloader import assess_yapo_availability, download_html, html_path_for_url, validate_html
+    from scrapers.scraper_yapo.downloader import assess_yapo_availability, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from scrapers.scraper_yapo.enrich import _enrich_property_fields
     from scrapers.scraper_yapo.extractor import extract_listing_fields
     from scrapers.scraper_yapo.mongo_store import MongoStore
@@ -443,6 +444,224 @@ def _extraction_issues(extracted: dict[str, Any]) -> list[str]:
     return issues
 
 
+def _audit_coverage(records: list[dict[str, Any]]) -> dict[str, Any]:
+    total = len(records)
+    measures = {
+        "region": lambda row: bool(str(row.get("region") or "").strip()) and str(row.get("region") or "").strip().upper() != "N/A",
+        "property_type": lambda row: bool(row.get("tipo_propiedad") or row.get("property_type")),
+        "price_and_currency": lambda row: bool(row.get("price_value") and row.get("price_currency")),
+        "address": lambda row: bool(row.get("direccion_exacta") or any(
+            re.search(r"direccion|dirección|calle|avenida|pasaje", str(key), re.I)
+            and str(value).strip() for key, value in (row.get("attributes") or {}).items()
+        )),
+        "commune_confirmed_in_detail": lambda row: (
+            (row.get("details") or {}).get("comuna_evidence", {}).get("status") == "confirmed_detail"
+            if isinstance((row.get("details") or {}).get("comuna_evidence"), dict) else False
+        ),
+        "surface": lambda row: bool(
+            row.get("m2_totales") or row.get("m2_construidos") or row.get("superficie_total") or row.get("superficie_util")
+            or any(re.search(r"superficie|m2|m²|metros", str(key), re.I) and str(value).strip()
+                   for key, value in (row.get("attributes") or {}).items())
+        ),
+        "description": lambda row: bool(str(row.get("description") or "").strip()),
+        "photographs": lambda row: bool(row.get("images") or row.get("image_urls")),
+        "contact_identity": lambda row: bool(row.get("contact_name") or row.get("publicador_visible")),
+        "contact_available": lambda row: bool(row.get("contact_available")),
+        "contact_phone_available": lambda row: bool(row.get("contact_phone_available") or row.get("contact_phone")),
+        "contact_email_available": lambda row: bool(row.get("contact_email_available") or row.get("contact_email")),
+        "contact_form_available": lambda row: bool(row.get("contact_form_available")),
+        "contact_whatsapp_available": lambda row: bool(row.get("contact_whatsapp_available")),
+        "link": lambda row: bool(normalize_yapo_url(str(row.get("canonical_url") or row.get("url") or ""))),
+        "classification_reason": lambda row: bool(
+            (row.get("classification") or {}).get("reason")
+            or (row.get("classification") or {}).get("classification_reason")
+        ),
+        "classification_evidence": lambda row: bool(row.get("classification_evidence") or (row.get("classification") or {}).get("evidence")),
+    }
+    fields = {}
+    for name, predicate in measures.items():
+        count = sum(bool(predicate(row)) for row in records)
+        fields[name] = {
+            "present": count,
+            "missing": max(0, total - count),
+            "coverage_percent": round(100 * count / total, 2) if total else None,
+        }
+    return {"records": total, "fields": fields}
+
+
+def _quality_gate_summary(records: list[dict[str, Any]], errors: list[str]) -> dict[str, Any]:
+    """Evaluate the documented Stage 5 thresholds without inventing a score formula."""
+    total = len(records)
+    coverage = _audit_coverage(records)
+    fields = coverage["fields"]
+    reason_count = sum(bool(
+        (row.get("classification") or {}).get("reason")
+        or (row.get("classification") or {}).get("classification_reason")
+    ) for row in records)
+    evidence_count = sum(bool(
+        row.get("classification_evidence") or (row.get("classification") or {}).get("evidence")
+    ) for row in records)
+    unclassified = sum(not bool((row.get("classification") or {}).get("state")) for row in records)
+    critical_errors = sum(
+        not (str(error).startswith("listing_invalid_or_removed:") and str(error).endswith(":LISTING_REMOVED"))
+        for error in errors
+    )
+    scores = [
+        value for row in records
+        if (value := _numeric(row.get("quality_score"))) is not None
+    ]
+    score_average = sum(scores) / len(scores) if scores else None
+
+    def check(name: str, observed: Any, passed: bool | None, target: Any) -> dict[str, Any]:
+        return {
+            "observed": observed,
+            "target": target,
+            "status": "NOT_MEASURED" if passed is None else ("PASSED" if passed else "FAILED"),
+        }
+
+    checks = {
+        "classification_reason_100_percent": check(
+            "classification_reason", round(100 * reason_count / total, 2) if total else 0,
+            bool(total and reason_count == total), 100,
+        ),
+        "classification_evidence_100_percent": check(
+            "classification_evidence", round(100 * evidence_count / total, 2) if total else 0,
+            bool(total and evidence_count == total), 100,
+        ),
+        "description_at_least_90_percent": check(
+            "description", fields["description"]["coverage_percent"],
+            fields["description"]["coverage_percent"] is not None and fields["description"]["coverage_percent"] >= 90, 90,
+        ),
+        "region_at_least_95_percent": check(
+            "region", fields["region"]["coverage_percent"],
+            fields["region"]["coverage_percent"] is not None and fields["region"]["coverage_percent"] >= 95, 95,
+        ),
+        "property_type_at_least_95_percent": check(
+            "property_type", fields["property_type"]["coverage_percent"],
+            fields["property_type"]["coverage_percent"] is not None and fields["property_type"]["coverage_percent"] >= 95, 95,
+        ),
+        "quality_score_average_at_least_75": check(
+            "quality_score", round(float(score_average), 2) if score_average is not None else None,
+            round(float(score_average), 2) >= 75 if score_average is not None else None, 75,
+        ),
+        "documents_without_classification_zero": check(
+            "unclassified", unclassified, unclassified == 0, 0,
+        ),
+        "critical_errors_zero": check(
+            "critical_errors", critical_errors, critical_errors == 0, 0,
+        ),
+    }
+    return {
+        "qa_checks": checks,
+        "qa_verdict": "PASSED_QA" if all(item["status"] == "PASSED" for item in checks.values()) else "FAILED_QA",
+        "quality_score_average": round(float(score_average), 2) if score_average is not None else None,
+        "quality_score_records": len(scores),
+        "classification_reason_coverage_count": reason_count,
+        "classification_evidence_coverage_count": evidence_count,
+        "critical_errors_count": critical_errors,
+        "unclassified_documents_count": unclassified,
+        "qa_verdict_note": (
+            "quality_score no está medido en el lote; se requiere calcularlo antes de PASSED_QA."
+            if not scores else "Umbrales Stage 5 evaluados sobre los registros del lote."
+        ),
+    }
+
+
+def _classification_audit_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    states: dict[str, int] = {}
+    classified = []
+    broker_states = {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"}
+    owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}
+    for row in records:
+        classification = row.get("classification") if isinstance(row.get("classification"), dict) else {}
+        state = str(classification.get("state") or "unavailable")
+        states[state] = states.get(state, 0) + 1
+        if state not in {"unavailable", "AD_REMOVED"}:
+            classified.append((state, classification))
+    broker = [item for state, item in classified if state in broker_states]
+    owner = [item for state, item in classified if state in owner_states]
+    evidence_present = lambda item: bool(item.get("broker_evidence") or item.get("owner_evidence") or item.get("evidence"))
+    broker_supported = sum(bool(item.get("broker_evidence") or item.get("evidence")) for item in broker)
+    owner_supported = sum(bool(item.get("owner_evidence") or item.get("evidence")) for item in owner)
+    return {
+        "classification_state_counts": states,
+        "classified_records": len(classified),
+        "records_with_any_classifier_evidence": sum(evidence_present(item) for _, item in classified),
+        "broker_predictions": len(broker),
+        "broker_predictions_with_evidence": broker_supported,
+        "broker_evidence_coverage_percent": round(100 * broker_supported / len(broker), 2) if broker else None,
+        "owner_predictions": len(owner),
+        "owner_predictions_with_evidence": owner_supported,
+        "owner_evidence_coverage_percent": round(100 * owner_supported / len(owner), 2) if owner else None,
+        "manual_review_required": sum(bool(item.get("requires_review")) for _, item in classified),
+        "contradiction_rows": sum(bool(item.get("contradictions")) for _, item in classified),
+        "human_adjudicated_records": 0,
+        "human_adjudicated_precision_percent": None,
+        "precision_note": "Evidence coverage is not precision; precision requires independent human labels.",
+    }
+
+
+def _duplicate_resolved_url_count(records: list[dict[str, Any]]) -> int:
+    """Count duplicate listing URLs without treating missing canonicals as the homepage."""
+    resolved_urls = []
+    for record in records:
+        raw_url = str(
+            record.get("canonical_url") or record.get("resolved_url") or record.get("url") or ""
+        ).strip()
+        if not raw_url:
+            continue
+        normalized = normalize_yapo_url(raw_url)
+        if normalized and urlparse(normalized).path not in {"", "/"}:
+            resolved_urls.append(normalized)
+    return len(resolved_urls) - len(set(resolved_urls))
+
+
+def _add_uncertain_information_gap_evidence(classification: dict[str, Any]) -> list[Any]:
+    """Make an evidence-free INCIERTO decision auditable without inventing a seller signal."""
+    evidence = classification.get("evidence")
+    if evidence:
+        return list(evidence)
+    if str(classification.get("state") or "").upper() != "INCIERTO":
+        return []
+    missing = [str(value).strip() for value in classification.get("missing_information") or [] if str(value).strip()]
+    detail = ", ".join(missing) or "tipo_de_anunciante_y_perfil"
+    evidence = [f"Sin señal concluyente de propietario o corredor; falta información: {detail}."]
+    classification["evidence"] = evidence
+    classification["classification_rule_ids"] = sorted(set([
+        *(classification.get("classification_rule_ids") or []),
+        "CLASSIFICATION_INSUFFICIENT_SELLER_EVIDENCE",
+    ]))
+    return evidence
+
+
+def _removed_listing_classification(validation: dict[str, Any]) -> dict[str, Any]:
+    reason = str(validation.get("reason") or "listing_removed_text")
+    evidence = [{
+        "rule_id": "HTML_VALIDATION_LISTING_REMOVED",
+        "family": "listing_status",
+        "field": "html_validation_status",
+        "fragment": reason,
+        "strength": "ALTA",
+        "provenance": "html_validator",
+    }]
+    return {
+        "state": "AD_REMOVED",
+        "classification_state": "AD_REMOVED",
+        "reason": "Anuncio eliminado confirmado por html_validator.",
+        "classification_reason": "Anuncio eliminado confirmado por html_validator.",
+        "source": "html_validation",
+        "evidence_strength": "ALTA",
+        "confidence_type": "not_calibrated_probability",
+        "evidence": evidence,
+        "owner_evidence": [],
+        "broker_evidence": [],
+        "requires_review": False,
+        "assignment_ready": False,
+        "exclude_from_assignment": True,
+        "assignment_block_reasons": ["ad_removed"],
+    }
+
+
 def _apply_schema_price_fields(extracted: dict[str, Any], config: AppConfig) -> None:
     """Keep native price values and derive the other currency only from a fresh UF rate."""
     amount, currency = _price_value(extracted)
@@ -505,13 +724,18 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
     fields = (
         "schema_version", "origen", "source_portal", "source", "run_id", "batch_id",
         "listing_id", "url", "canonical_url", "source_search_url", "page_number",
-        "region", "region_original", "region_search_scope", "comuna", "comuna_original",
+        "resolved_url", "url_changed_after_fetch", "search_presence_status",
+        "region", "region_original", "region_search_scope", "region_source", "region_evidence",
+        "comuna", "comuna_original",
         "comuna_slug", "operation", "operacion", "property_type", "tipo_propiedad",
         "price_raw", "precio_raw", "price_value", "price_currency", "precio_moneda_original",
         "precio_original_num", "precio_uf", "precio_clp", "uf_value_clp", "uf_date", "uf_source",
         "filter_status", "filter_validation",
         "title", "description", "publicador_visible", "publicador", "seller_name",
-        "contact_name", "contact_phone", "contact_email", "image_urls", "enlaces_fotos",
+        "contact_name", "contact_phone", "contact_email", "contact_available",
+        "contact_phone_available", "contact_email_available", "contact_form_available",
+        "contact_whatsapp_available",
+        "image_urls", "enlaces_fotos",
         "dormitorios", "banos", "estacionamientos", "m2_construidos", "m2_totales",
         "superficie_total", "superficie_util", "direccion_exacta", "attributes", "raw_attributes",
         "details", "publisher_profile_context", "publisher_field_provenance",
@@ -522,7 +746,8 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "availability_status", "availability_checked_at", "availability_source",
         "assignment_ready", "exclude_from_assignment", "assignment_block_reasons",
         "classification_debug", "gestion", "pipeline_state",
-        "pipeline_complete", "scrape_stage", "processed_at", "updated_at", "fecha_scraping",
+        "pipeline_complete", "scrape_stage", "needs_rescrape", "html_validation_status",
+        "processed_at", "updated_at", "fecha_scraping",
         "extraction_issues",
     )
     _write_json(records_path, records)
@@ -542,9 +767,9 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
                 "classification_contradictions", "assignment_block_reasons",
                 "gestion", "image_urls", "enlaces_fotos", "attributes", "raw_attributes", "details",
                 "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates",
-                "classification_debug",
+                "classification_debug", "region_evidence",
             ):
-                row[field] = json.dumps(record.get(field), ensure_ascii=False, separators=(",", ":"))
+                row[field] = json.dumps(row.get(field), ensure_ascii=False, separators=(",", ":"))
             writer.writerow(row)
     summary["records_json"] = str(records_path)
     summary["records_csv"] = str(csv_path)
@@ -560,9 +785,29 @@ def _apply_yapo_availability_hold(record: dict[str, Any]) -> None:
     record.setdefault("availability_checked_at", "")
     record.setdefault("availability_source", "not_observed")
     record.setdefault("availability_evidence", ["no_current_availability_check"])
+    classification = dict(record.get("classification") or {})
+    if record.get("scrape_stage") == "needs_rescrape" and not classification:
+        reasons = list(record.get("assignment_block_reasons") or ["needs_rescrape"])
+        record["assignment_ready"] = False
+        record["exclude_from_assignment"] = True
+        record["assignment_block_reasons"] = reasons
+        return
+    if str(classification.get("state") or "").upper() == "AD_REMOVED":
+        reasons = sorted(set([*(classification.get("assignment_block_reasons") or []), "ad_removed"]))
+        classification.update({
+            "requires_review": False,
+            "manual_review_required": False,
+            "assignment_ready": False,
+            "exclude_from_assignment": True,
+            "assignment_block_reasons": reasons,
+        })
+        record["classification"] = classification
+        record["assignment_ready"] = False
+        record["exclude_from_assignment"] = True
+        record["assignment_block_reasons"] = reasons
+        return
     if status == "ACTIVO":
         return
-    classification = dict(record.get("classification") or {})
     reason = (
         "yapo_listing_deactivated"
         if status == "DESACTIVADO"
@@ -611,7 +856,7 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         record = records_out[index]
         if isinstance(result, dict):
             record["classification"] = result
-            record["classification_evidence"] = result.get("evidence") or []
+            record["classification_evidence"] = _add_uncertain_information_gap_evidence(result)
             record["classification_debug"] = {
                 "evidence_strength": result.get("evidence_strength"),
                 "contradictions": result.get("contradictions") or [],
@@ -637,8 +882,10 @@ def run_search(
     additional_existing_ids: set[str] | None = None,
     additional_existing_urls: set[str] | None = None,
     record_callback: Callable[[dict[str, Any], str], None] | None = None,
+    include_existing: bool = False,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
+    started_monotonic = time.perf_counter()
     if not isinstance(search, SearchConfig):
         raise TypeError("run_search requiere SearchConfig validado.")
     config = config or AppConfig()
@@ -661,6 +908,11 @@ def run_search(
         "search_filters_verified": False, "page_log": [], "errors_or_blocks": [],
         "ads_discovered": 0, "batch_duplicates": 0, "mongo_existing": 0,
         "new_ads": 0, "mongo_dedup_verified": False,
+        "records_selected_for_processing": 0,
+        "include_existing_for_audit": bool(include_existing),
+        "mongo_existing_processed_for_audit": 0,
+        "controlled_sample_target": search.max_listings,
+        "controlled_sample_processed": 0, "controlled_sample_complete": False,
         "mongo_dedup_status": "not_attempted", "filter_matches": 0,
         "staging_existing": 0, "staging_upsert_callbacks": 0,
         "excluded_out_of_filter": 0, "pending_filter_validation": 0,
@@ -676,6 +928,7 @@ def run_search(
         "filter_evidence": FILTER_EVIDENCE,
         "all_region_communes_supported": False,
         "commercial_result_available": False,
+        "elapsed_seconds": 0.0, "elapsed_minutes": 0.0,
     }
     records_out: list[dict[str, Any]] = []
 
@@ -691,6 +944,8 @@ def run_search(
 
     if not search.live:
         summary["pagination_cause"] = "offline_simulation_no_requests"
+        summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
+        summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
         summary["files"] = _save_search_outputs(summary, records_out, output_dir)
         return summary
 
@@ -698,6 +953,8 @@ def run_search(
     if not proxy_manager.has_proxies():
         summary["pagination_cause"] = "proxy_unavailable"
         summary["errors_or_blocks"].append("FlashProxy no está configurado; se bloqueó cualquier conexión directa.")
+        summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
+        summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
         summary["files"] = _save_search_outputs(summary, records_out, output_dir)
         return summary
 
@@ -816,16 +1073,20 @@ def run_search(
                 if row["listing_id"] not in existing_ids
                 and normalize_yapo_url(row["url"]) not in existing_urls
             ]
+            if include_existing:
+                new_records = list(unique)
+                summary["mongo_existing_processed_for_audit"] = summary["mongo_existing"]
         except Exception as exc:
             summary["mongo_dedup_verified"] = False
             summary["mongo_dedup_status"] = "unverified_unavailable"
             summary["errors_or_blocks"].append(f"mongo_dedup_unverified:{type(exc).__name__}")
             new_records = []
-    summary["new_ads"] = len(new_records) if summary["mongo_dedup_verified"] else None
+    summary["new_ads"] = max(0, len(unique) - summary["mongo_existing"]) if summary["mongo_dedup_verified"] else None
+    summary["records_selected_for_processing"] = len(new_records)
 
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
         for row in new_records:
-            summary["request_attempts"] += int(not html_path_for_url(row["url"], config, batch_id=batch_id).exists())
+            summary["request_attempts"] += int(find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
             try:
                 downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id)
                 if downloaded.fetch_source == "cache":
@@ -848,6 +1109,9 @@ def run_search(
                         "filter_validation": {"status": "PENDIENTE_VALIDACION", "reasons": ["detail_html_blocked"]},
                         "classification": {}, "classification_evidence": [],
                         "extraction_issues": ["listing_blocked"], "detail_error": "blocked",
+                        "html_validation_status": validation.get("status") or "BLOCKED",
+                        "scrape_stage": "needs_rescrape", "needs_rescrape": True,
+                        "pipeline_state": "NEEDS_RESCRAPE", "pipeline_complete": False,
                         **availability,
                     })
                     emit_staging_checkpoint(records_out[-1], "preliminary")
@@ -855,11 +1119,22 @@ def run_search(
                 if validation["status"] in {"INVALID", "LISTING_REMOVED"}:
                     summary["invalid_or_removed_ads"] += 1
                     summary["errors_or_blocks"].append(f"listing_invalid_or_removed:{row['listing_id']}:{validation['status']}")
+                    removed = validation["status"] == "LISTING_REMOVED"
+                    removed_classification = _removed_listing_classification(validation) if removed else {}
                     records_out.append({
                         **row, "filter_status": "PENDIENTE_VALIDACION",
                         "filter_validation": {"status": "PENDIENTE_VALIDACION", "reasons": [validation["status"]]},
-                        "classification": {}, "classification_evidence": [],
+                        "classification": removed_classification,
+                        "classification_evidence": removed_classification.get("evidence") or [],
                         "extraction_issues": [f"html_{validation['status'].lower()}"],
+                        "html_validation_status": validation["status"],
+                        "scrape_stage": "ad_removed" if removed else "needs_rescrape",
+                        "needs_rescrape": not removed,
+                        "pipeline_state": "AD_REMOVED" if removed else "NEEDS_RESCRAPE",
+                        "pipeline_complete": removed,
+                        "assignment_ready": False,
+                        "exclude_from_assignment": True,
+                        "assignment_block_reasons": ["ad_removed"] if removed else ["html_invalid_needs_rescrape"],
                         **availability,
                     })
                     emit_staging_checkpoint(records_out[-1], "preliminary")
@@ -888,10 +1163,16 @@ def run_search(
                     "state": "INCIERTO", "reason": "Clasificación determinista no disponible.",
                     "evidence": [], "source": "technical_validation",
                 }
-                evidence = classification.get("evidence") or []
+                evidence = _add_uncertain_information_gap_evidence(classification)
                 detail_evidence = extracted.get("comuna_evidence") if isinstance(extracted.get("comuna_evidence"), dict) else {}
                 detail_commune = str(extracted.get("comuna") or "") if detail_evidence.get("status") == "confirmed_detail" else ""
                 detail_region = _detail_region_value(extracted)
+                region_status, region_reason, _ = _region_validation(extracted, search)
+                record_region = detail_region
+                region_source = "detail_header" if detail_region else ""
+                if not record_region and region_status == "confirmed_by_search_scope":
+                    record_region = search.region
+                    region_source = "verified_search_scope"
                 description = str(extracted.get("description") or extracted.get("descripcion") or "")
                 images = list(extracted.get("images") or extracted.get("image_urls") or [])
                 schema_property_type = state_from_path or str(extracted.get("tipo_propiedad") or "")
@@ -907,6 +1188,8 @@ def run_search(
                 pipeline_state = "CLASSIFIED" if schema_pipeline_complete else (
                     "UNCERTAIN_PENDING_REVIEW" if classification_state == "INCIERTO" else "EXTRACTOR_DEGRADED"
                 )
+                resolved_url = normalize_yapo_url(str(getattr(downloaded, "resolved_url", "") or row["url"])) or row["url"]
+                resolved_url = normalize_yapo_url(str(extracted.get("canonical_url") or resolved_url)) or resolved_url
                 result = {
                     **row,
                     "schema_version": "yapo_propiedades_v1",
@@ -915,10 +1198,21 @@ def run_search(
                     "source": "owner_hunt",
                     "run_id": batch_id,
                     "batch_id": batch_id,
-                    "canonical_url": row["url"],
-                    "region": detail_region,
-                    "region_original": detail_region,
+                    "canonical_url": resolved_url,
+                    "resolved_url": resolved_url,
+                    "url_changed_after_fetch": resolved_url != normalize_yapo_url(row["url"]),
+                    "search_presence_status": "PRESENTE_EN_BUSQUEDA_LIVE",
+                    "html_validation_status": validation["status"],
+                    "needs_rescrape": False,
+                    "region": record_region,
+                    "region_original": record_region,
                     "region_search_scope": search.region,
+                    "region_source": region_source,
+                    "region_evidence": {
+                        "status": region_status,
+                        "evidence": region_reason,
+                        "value": record_region,
+                    },
                     "comuna": detail_commune,
                     "comuna_original": detail_commune,
                     "comuna_slug": _normalize_location_piece(detail_commune) if detail_commune else "",
@@ -974,6 +1268,15 @@ def run_search(
                     "contact_name": extracted.get("contact_name") or "",
                     "contact_phone": extracted.get("contact_phone") or "",
                     "contact_email": extracted.get("contact_email") or "",
+                    "contact_available": bool(
+                        extracted.get("contact_available") or extracted.get("contact_name")
+                        or extracted.get("contact_phone") or extracted.get("contact_email")
+                        or extracted.get("contact_form_available") or extracted.get("contact_whatsapp_available")
+                    ),
+                    "contact_phone_available": bool(extracted.get("contact_phone_available") or extracted.get("contact_phone")),
+                    "contact_email_available": bool(extracted.get("contact_email_available") or extracted.get("contact_email")),
+                    "contact_form_available": bool(extracted.get("contact_form_available")),
+                    "contact_whatsapp_available": bool(extracted.get("contact_whatsapp_available")),
                     "images": images,
                     "image_urls": images,
                     "enlaces_fotos": images,
@@ -1041,6 +1344,8 @@ def run_search(
                     "filter_validation": {"status": "PENDIENTE_VALIDACION", "reasons": ["detail_extraction_error"]},
                     "classification": {}, "classification_evidence": [],
                     "extraction_issues": [f"detail_error:{type(exc).__name__}"],
+                    "scrape_stage": "needs_rescrape", "needs_rescrape": True,
+                    "pipeline_state": "NEEDS_RESCRAPE", "pipeline_complete": False,
                     "detail_error": f"{type(exc).__name__}: {exc}",
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
@@ -1051,6 +1356,8 @@ def run_search(
                     "filter_validation": {"status": "PENDIENTE_VALIDACION", "reasons": ["detail_extraction_error"]},
                     "classification": {}, "classification_evidence": [],
                     "extraction_issues": [f"detail_error:{type(exc).__name__}"],
+                    "scrape_stage": "needs_rescrape", "needs_rescrape": True,
+                    "pipeline_state": "NEEDS_RESCRAPE", "pipeline_complete": False,
                     "detail_error": f"{type(exc).__name__}: {exc}",
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
@@ -1108,11 +1415,37 @@ def run_search(
     summary["detail_processing_complete"] = len(records_out) == len(new_records) and not any(
         "detail_error:" in error or "listing_blocked:" in error for error in summary["errors_or_blocks"]
     )
+    summary["controlled_sample_processed"] = len(records_out)
+    summary["controlled_sample_complete"] = bool(
+        include_existing and search.max_listings is not None
+        and len(records_out) == search.max_listings
+        and summary["search_filters_verified"] and summary["mongo_dedup_verified"]
+        and summary["detail_processing_complete"]
+    )
+    summary["search_presence_count"] = len(unique)
+    summary["resolved_url_change_count"] = sum(bool(item.get("url_changed_after_fetch")) for item in records_out)
+    summary["data_quality_coverage"] = _audit_coverage(records_out)
+    summary["classification_audit_metrics"] = _classification_audit_metrics(records_out)
+    summary.update(_quality_gate_summary(records_out, summary["errors_or_blocks"]))
+    summary["ad_removed_no_rescrape_count"] = sum(
+        item.get("scrape_stage") == "ad_removed" and not item.get("needs_rescrape")
+        for item in records_out
+    )
+    summary["needs_rescrape_count"] = sum(
+        item.get("scrape_stage") == "needs_rescrape" or item.get("needs_rescrape") is True
+        for item in records_out
+    )
+    summary["duplicate_listing_id_after_resolution_count"] = len(records_out) - len({
+        str(item.get("listing_id") or "") for item in records_out if item.get("listing_id")
+    })
+    summary["duplicate_canonical_url_after_resolution_count"] = _duplicate_resolved_url_count(records_out)
     summary["commercial_result_available"] = bool(
         summary["pagination_complete"] and summary["listing_selection_complete"]
         and summary["search_filters_verified"]
         and summary["mongo_dedup_verified"] and summary["detail_processing_complete"]
     )
+    summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
+    summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
     summary["files"] = _save_search_outputs(summary, records_out, output_dir)
     return summary
 

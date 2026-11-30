@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 try:
@@ -81,6 +82,7 @@ class DownloadResult:
     availability_checked_at: str = ""
     availability_source: str = ""
     availability_evidence: list[str] = field(default_factory=list)
+    resolved_url: str = ""
 
 
 def md5_url(url: str) -> str:
@@ -92,6 +94,34 @@ def html_path_for_url(url: str, config: AppConfig, batch_id: str | None = None) 
     if batch_id:
         return config.html_dumps_dir / batch_id / f"{fid}.html"
     return config.html_dumps_dir / f"{fid}.html"
+
+
+def find_valid_cached_html_path(
+    url: str,
+    config: AppConfig,
+    batch_id: str | None = None,
+) -> Path | None:
+    """Reuse a validated detail dump from an earlier batch without refetching it."""
+    current_path = html_path_for_url(url, config, batch_id=batch_id)
+    candidates = [current_path]
+    parsed = urlparse(url)
+    is_detail = bool(re.search(r"/\d{6,}/?$", parsed.path)) and "searchresult" not in parsed.path.lower()
+    if is_detail:
+        digest = f"{md5_url(url)}.html"
+        candidates.extend((config.html_dumps_dir / digest, *config.html_dumps_dir.glob(f"*/{digest}")))
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen or not candidate.is_file():
+            continue
+        seen.add(candidate)
+        try:
+            validation = validate_html(candidate.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if validation["status"] in {"OK", "LISTING_REMOVED"}:
+            return candidate
+    return None
 
 
 def _load_removed_patterns() -> list[str]:
@@ -312,19 +342,21 @@ def download_html(
 ) -> DownloadResult:
     html_path = html_path_for_url(url, config, batch_id=batch_id)
     html_path.parent.mkdir(parents=True, exist_ok=True)
-    if html_path.exists() and not force_refresh:
-        html = html_path.read_text(encoding="utf-8", errors="replace")
+    cached_path = None if force_refresh else find_valid_cached_html_path(url, config, batch_id=batch_id)
+    if cached_path is not None:
+        html = cached_path.read_text(encoding="utf-8", errors="replace")
         validation = validate_html(html)
         return DownloadResult(
             url=url,
             html=html,
             status_code=200,
             fetch_source="cache",
-            html_path=html_path,
+            html_path=cached_path,
             validation_status=validation["status"],
             validation_reason=validation["reason"],
             blocked=validation["status"] == "BLOCKED",
             proxy_provider="cache",
+            resolved_url=url,
             **assess_yapo_availability(html, fetch_source="cache", validation_status=validation["status"]),
         )
 
@@ -397,6 +429,7 @@ def download_html(
             validation_reason=validation["reason"],
             blocked=validation["status"] == "BLOCKED",
             proxy_provider=str(getattr(proxy_manager, "provider", "generic") or "generic"),
+            resolved_url=str(getattr(response, "url", "") or url),
             **assess_yapo_availability(
                 html,
                 fetch_source="requests_proxy",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -159,12 +160,12 @@ def test_h_clp_listing_converts_to_uf_only_with_fresh_documented_rate(tmp_path):
         "price": "$ 140.000.000 CLP", "price_value": "140000000", "price_currency": "CLP",
     }
     fresh = pilot.validate_listing_filters(
-        search, listing, extracted, uf_value_clp=40000, uf_date="2026-11-03",
+        search, listing, extracted, uf_value_clp=40000, uf_date="2026-11-03", today=date(2026, 11, 3),
     )
     assert fresh["status"] == "PASA"
     assert fresh["checks"]["price"]["conversion"] == "CLP_to_UF_using_uf_40000_on_2026-11-03"
     stale = pilot.validate_listing_filters(
-        search, listing, extracted, uf_value_clp=40000, uf_date="2026-07-14",
+        search, listing, extracted, uf_value_clp=40000, uf_date="2026-07-14", today=date(2026, 11, 3),
     )
     assert stale["status"] == "PENDIENTE_VALIDACION"
 
@@ -410,3 +411,22 @@ def test_general_cli_returns_failure_for_incomplete_live_result(tmp_path, monkey
     ])
     assert code == 2
     assert json.loads(capsys.readouterr().out)["commercial_result_available"] is False
+
+
+def test_general_cli_accepts_complete_controlled_sample_with_removed_ads(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "scrapers.scraper_yapo.ejecutar_busqueda.run_search",
+        lambda *_args, **_kwargs: {
+            "errors_or_blocks": ["listing_invalid_or_removed:12345678:LISTING_REMOVED"],
+            "commercial_result_available": False,
+            "controlled_sample_complete": True,
+        },
+    )
+    code = main([
+        "--region", "Región Metropolitana", "--comuna", "Maipú",
+        "--operacion", "venta", "--tipo", "casa",
+        "--precio-min", "3000", "--precio-max", "6000", "--moneda", "UF",
+        "--max-listings", "1", "--include-existing", "--output-dir", str(tmp_path), "--live",
+    ])
+    assert code == 0
+    assert "LISTING_REMOVED" in capsys.readouterr().out

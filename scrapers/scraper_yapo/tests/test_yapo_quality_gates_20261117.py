@@ -8,6 +8,7 @@ import pytest
 
 from scrapers.scraper_yapo.classifier_rules import classify_yapo_listing
 from scrapers.scraper_yapo.extractor import extract_listing_fields
+from scrapers.scraper_yapo.enrich import _enrich_property_fields
 from scrapers.scraper_yapo.pilot import _save_search_outputs
 
 
@@ -57,6 +58,81 @@ def test_unrelated_recommendation_profile_cannot_fill_missing_publisher_profile(
     assert fields["seller_profile_id"] == ""
     assert fields["seller_profile_url"] == ""
     assert fields["seller_type"] == ""
+
+
+def test_recommendation_badge_cannot_fill_current_publisher_account_type():
+    html = (
+        '<html><body><main>'
+        '<h1>Casa en Maipú</h1>'
+        '<div class="publisher-card"><h3>Publicado por</h3><div>'
+        '<h4>Paula Particular</h4>'
+        '<a href="/user/profile/id/12345678">Ver perfil</a>'
+        '</div></div>'
+        '<section class="related"><article><a href="/user/profile/id/12345678">'
+        'Ver perfil</a><span class="badge">Profesional</span></article></section>'
+        '</main></body></html>'
+    )
+    fields = extract_listing_fields(
+        html,
+        source_url="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/87654321",
+    )
+    assert fields["seller_profile_id"] == "12345678"
+    assert fields["seller_type"] == ""
+    assert fields["contact_badges_text"] == ""
+
+
+def test_contact_channels_are_reported_only_from_current_publisher_card():
+    html = (
+        '<html><body><main><h1>Casa en Maipú</h1>'
+        '<div class="publisher-card"><h3>Publicado por</h3><div>'
+        '<h4>Paula Particular</h4><a href="tel:+56911112222">Llamar</a>'
+        '<button>Enviar mensaje</button></div></div>'
+        '<section class="related"><a href="mailto:fake@example.com">Contactar</a></section>'
+        '</main></body></html>'
+    )
+    fields = extract_listing_fields(
+        html,
+        source_url="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/87654321",
+    )
+    assert fields["contact_available"] is True
+    assert fields["contact_phone_available"] is True
+    assert fields["contact_email_available"] is False
+    assert fields["contact_form_available"] is True
+
+
+def test_current_detail_schema_extracts_area_jsonld_address_and_contact_actions():
+    html = '''
+    <html><head><script type="application/ld+json">
+    {"@type":"Product","offers":{"price":"4000","priceCurrency":"CLF",
+      "availableAtOrFrom":{"@type":"Place","address":{"@type":"PostalAddress",
+        "streetAddress":"Avenida de prueba 123","addressLocality":"Maipú"}}}}
+    </script></head><body><main>
+      <h1>Casa en Maipú</h1>
+      <div class="ActionLeadButtons">
+        <button>WhatsApp</button><button>Llamar</button><button>Contactar</button>
+      </div>
+      <div class="flex items-stretch gap-3">
+        <p class="text-xs text-muted-foreground">Área total</p>
+        <p class="text-sm font-medium">250 m²</p>
+      </div>
+      <div class="flex items-stretch gap-3">
+        <p class="text-xs text-muted-foreground">Área construida</p>
+        <p class="text-sm font-medium">120 m²</p>
+      </div>
+    </main></body></html>
+    '''
+    fields = extract_listing_fields(
+        html,
+        source_url="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/87654321",
+    )
+    enriched = _enrich_property_fields(fields, "https://www.yapo.cl/ad/87654321", 40000, "2026-11-30")
+    assert enriched["direccion_exacta"] == "Avenida de prueba 123"
+    assert enriched["m2_totales"] == 250
+    assert enriched["m2_construidos"] == 120
+    assert fields["contact_available"] is True
+    assert fields["contact_phone_available"] is True
+    assert fields["contact_form_available"] is True
+    assert fields["contact_whatsapp_available"] is True
 
 
 def test_unrecognized_publisher_card_structure_does_not_borrow_recommended_identity():

@@ -81,8 +81,8 @@ def _enrich_property_fields(parsed: dict[str, Any], url: str, uf_valor_clp: floa
     parsed["dormitorios"] = parse_int(get_attr("dormitorio", "habitación", "habitacion"))
     parsed["banos"] = parse_int(get_attr("baño", "bano"))
     parsed["estacionamientos"] = parse_int(get_attr("estacionamiento"))
-    parsed["m2_construidos"] = parse_float(get_attr("superficie construida", "m2 construido", "m² construido", "útil"))
-    parsed["m2_totales"] = parse_float(get_attr("superficie total", "m2 total", "m² total", "terreno"))
+    parsed["m2_construidos"] = parse_float(get_attr("superficie construida", "m2 construido", "m² construido", "útil", "área construida", "área útil"))
+    parsed["m2_totales"] = parse_float(get_attr("superficie total", "m2 total", "m² total", "terreno", "área total"))
     parsed["gastos_comunes"] = parse_int(get_attr("gasto común", "gastos comunes"))
     parsed["direccion_exacta"] = get_attr("dirección", "direccion exact")
 

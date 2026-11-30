@@ -265,6 +265,13 @@ def _jsonld_product_details(soup: Any) -> dict[str, Any]:
     return {}
 
 
+def _jsonld_listing_street_address(product: dict[str, Any]) -> str:
+    offers = product.get("offers") if isinstance(product.get("offers"), dict) else {}
+    place = offers.get("availableAtOrFrom") if isinstance(offers.get("availableAtOrFrom"), dict) else {}
+    address = place.get("address") if isinstance(place.get("address"), dict) else {}
+    return re.sub(r"\s+", " ", str(address.get("streetAddress") or "")).strip()
+
+
 def _current_yapo_publisher_card(soup: Any) -> Any | None:
     """Select only the advertiser card, not the entire main or suggested ads.
 
@@ -303,22 +310,23 @@ def _current_yapo_publisher(soup: Any) -> tuple[str, str]:
     return name, logo
 
 
-def _publisher_profile_account_type(soup: Any, profile_id: str) -> tuple[str, str]:
-    """Read a profile badge only when its nearby profile link matches the seller ID."""
+def _publisher_profile_account_type(scopes: list[Any], profile_id: str) -> tuple[str, str]:
+    """Read a profile badge only from the current publisher card and seller ID."""
     if not profile_id:
         return "", ""
     target = f"/user/profile/id/{profile_id}"
-    for node in soup.find_all(["p", "span"]):
-        value = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
-        if _commune_key(value) not in {"profesional", "empresa", "agente", "corredor"}:
-            continue
-        parent = node
-        for _ in range(6):
-            parent = getattr(parent, "parent", None)
-            if parent is None:
-                break
-            if any(str(link.get("href") or "").rstrip("/").endswith(target) for link in parent.select("a[href*='/user/profile/id/']")):
-                return value, "publisher_profile_account_badge"
+    for scope in scopes:
+        for node in scope.find_all(["p", "span"]):
+            value = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if _commune_key(value) not in {"profesional", "empresa", "agente", "corredor"}:
+                continue
+            parent = node
+            for _ in range(6):
+                parent = getattr(parent, "parent", None)
+                if parent is None:
+                    break
+                if any(str(link.get("href") or "").rstrip("/").endswith(target) for link in parent.select("a[href*='/user/profile/id/']")):
+                    return value, "publisher_profile_account_badge"
     return "", ""
 
 
@@ -802,6 +810,25 @@ def extract_listing_fields(
     if not contact_logo_alt and current_publisher_logo:
         contact_logo_alt, logo_source = current_publisher_logo, "yapo_publisher_card_logo_alt"
     contact_badges_text = _contact_badges_text(publisher_scopes)
+    action_scope = soup.select_one("main .ActionLeadButtons")
+    action_nodes = action_scope.find_all(["a", "button"]) if action_scope is not None else []
+    action_text = " ".join(node.get_text(" ", strip=True) for node in action_nodes)
+    contact_phone_available = any(
+        scope.select_one("a[href^='tel:'], [data-qa='phone'], [data-qa='contact-phone'], .phone, .telephone, .telefono")
+        for scope in publisher_scopes
+    ) or bool(action_scope and re.search(r"\b(?:llamar|tel[eé]fono)\b", action_text, re.I))
+    contact_email_available = any(
+        scope.select_one("a[href^='mailto:'], [data-qa='email'], [data-qa='contact-email'], .email")
+        for scope in publisher_scopes
+    )
+    contact_email_available = bool(contact_email_available or (action_scope and action_scope.select_one("a[href^='mailto:']")))
+    contact_form_available = bool(action_scope and re.search(r"\b(?:contactar|enviar mensaje|hacer una pregunta)\b", action_text, re.I)) or any(
+        scope.select_one("form[action*='contact'], form[action*='mensaje'], [data-qa='contact-button']")
+        or any(re.search(r"\b(?:contactar|enviar mensaje|hacer una pregunta)\b", node.get_text(" ", strip=True), re.I)
+               for node in scope.find_all(["a", "button"]))
+        for scope in publisher_scopes
+    )
+    contact_whatsapp_available = bool(action_scope and re.search(r"\bwhatsapp\b", action_text, re.I))
 
     seller_type, seller_type_selector = _scoped_first_text(
         publisher_scopes,
@@ -835,7 +862,7 @@ def extract_listing_fields(
         seller_profile_id=seller_profile_id,
         parser=parser,
     )
-    profile_account_type, profile_type_source = _publisher_profile_account_type(soup, seller_profile_id)
+    profile_account_type, profile_type_source = _publisher_profile_account_type(publisher_scopes, seller_profile_id)
     if not seller_type and profile_account_type:
         seller_type = profile_account_type
         seller_type_selector = profile_type_source
@@ -894,6 +921,31 @@ def extract_listing_fields(
                 if key and value:
                     attributes.setdefault(key, value)
 
+        # Current Yapo detail pages render area values as label/value flex rows.
+        current_area_labels = {
+            "area-total": "superficie total",
+            "area-construida": "superficie construida",
+            "area-util": "superficie construida",
+            "superficie-total": "superficie total",
+            "superficie-construida": "superficie construida",
+            "superficie-util": "superficie construida",
+            "area-del-terreno": "superficie total",
+        }
+        for row in soup.select("main div.flex.items-stretch.gap-3"):
+            label_node = row.select_one("p.text-xs.text-muted-foreground")
+            value_node = row.select_one("p.text-sm.font-medium")
+            if not label_node or not value_node:
+                continue
+            label = _commune_key(label_node.get_text(" ", strip=True))
+            key = current_area_labels.get(label)
+            value = re.sub(r"\s+", " ", value_node.get_text(" ", strip=True)).strip()
+            if key and re.search(r"\d", value):
+                attributes.setdefault(key, value)
+
+        street_address = _jsonld_listing_street_address(product_jsonld)
+        if street_address and not any("direccion" in key or "dirección" in key for key in attributes):
+            attributes["dirección"] = street_address
+
         listing_advertiser_type, listing_advertiser_type_source = _listing_advertiser_type(soup)
         if listing_advertiser_type:
             attributes.setdefault("tipo de anunciante", listing_advertiser_type)
@@ -932,6 +984,11 @@ def extract_listing_fields(
         "description_sources": description_sources,
         "publicador_visible": publicador_visible,
         "contact_name": contact_name,
+        "contact_available": bool(contact_name or contact_phone_available or contact_email_available or contact_form_available),
+        "contact_phone_available": bool(contact_phone_available),
+        "contact_email_available": bool(contact_email_available),
+        "contact_form_available": bool(contact_form_available),
+        "contact_whatsapp_available": contact_whatsapp_available,
         "contact_logo_alt": contact_logo_alt,
         "seller_type": seller_type,
         "listing_advertiser_type": listing_advertiser_type,

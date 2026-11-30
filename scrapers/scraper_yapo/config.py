@@ -122,7 +122,9 @@ def _flashproxy_endpoint_from_env() -> str:
 class AppConfig:
     root_dir: Path = ROOT_DIR
     data_dir: Path = DATA_DIR
-    html_dumps_dir: Path = HTML_DUMPS_DIR
+    html_dumps_dir: Path = field(
+        default_factory=lambda: Path(os.getenv("YAPO_HTML_DUMPS_DIR", str(HTML_DUMPS_DIR)))
+    )
     llm_cache_dir: Path = LLM_CACHE_DIR
     reports_dir: Path = REPORTS_DIR
     yapo_search_url_template: str = field(

@@ -305,15 +305,48 @@ def enrich_batch_publisher_profiles(
     ordered = sorted(groups, key=lambda profile_id: (-len(groups[profile_id]), profile_id))
     cache: dict[str, dict[str, Any]] = {}
     looked_up = 0
+    attempted = 0
+    failed = 0
+    skipped_after_block = 0
+    stop_after_block = False
     for profile_id in ordered[:maximum]:
+        if stop_after_block:
+            cache[profile_id] = {
+                "seller_profile_id": profile_id,
+                "status": "NO_VERIFICADO",
+                "reason": "profile_requests_stopped_after_block",
+                "observed_listing_count": 0,
+                "profile_enumeration_complete": False,
+                "availability_status": "NO_VERIFICADO",
+            }
+            skipped_after_block += 1
+            continue
         first = records[groups[profile_id][0]]
         profile_url = str(first.get("seller_profile_url") or f"/user/profile/id/{profile_id}")
-        cache[profile_id] = fetch_publisher_profile_history(
-            profile_id,
-            profile_url,
-            config,
-            batch_id=batch_id,
-        )
+        attempted += 1
+        try:
+            cache[profile_id] = fetch_publisher_profile_history(
+                profile_id,
+                profile_url,
+                config,
+                batch_id=batch_id,
+            )
+        except Exception as exc:
+            error_text = str(exc).upper()
+            blocked = any(marker in error_text for marker in (
+                "YAPO_BLOCKED", "HTTP 403", "HTTP 407", "HTTP 429", "HTTP 451",
+            ))
+            reason = "profile_proxy_blocked" if blocked else f"profile_request_failed:{type(exc).__name__}"
+            cache[profile_id] = {
+                "seller_profile_id": profile_id,
+                "status": "NO_VERIFICADO",
+                "reason": reason,
+                "observed_listing_count": 0,
+                "profile_enumeration_complete": False,
+                "availability_status": "NO_VERIFICADO",
+            }
+            failed += 1
+            stop_after_block = blocked
         looked_up += int(cache[profile_id].get("status") == "OBSERVED")
     for profile_id, indexes in groups.items():
         local_ids = list(dict.fromkeys(str(records[index].get("listing_id") or "") for index in indexes if records[index].get("listing_id")))
@@ -337,7 +370,9 @@ def enrich_batch_publisher_profiles(
                 record["details"]["publisher_profile_context"] = dict(record["publisher_profile_context"])
     return {
         "distinct_seller_profile_ids": len(groups),
-        "profile_requests_attempted": len(cache),
+        "profile_requests_attempted": attempted,
+        "profile_requests_failed": failed,
+        "profile_requests_skipped_after_block": skipped_after_block,
         "profile_pages_observed": looked_up,
         "profile_limit": maximum,
         "profiles_with_complete_enumeration": sum(

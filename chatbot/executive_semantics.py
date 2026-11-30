@@ -75,17 +75,17 @@ def intent(text, previous_agent=""):
                 return "ASK_VISIT"
             if re.search(r'\b(?:llame|llamar|llamada)\b', agent):
                 return "ASK_CONTACT"
-    if any(re.search(r'\b(?:tienen (?:otra|otras|algo parecido)|busco (?:otra|otras)|otras? (?:opciones|alternativas)|ahora busco en|mejor en otra comuna)\b', p) and not p.startswith('no ') for p in parts):
+    if any(re.search(r'\b(?:tienen (?:otra|otras|algo parecido)|tienes (?:en tu cartera )?mas (?:locales|casas|departamentos|sitios|terrenos)|(?:tiene|tienen|tienes) (?:mas|otros|otras) (?:locales|casas|departamentos|sitios|terrenos)|busco (?:otra|otras)|otras? (?:opciones|alternativas)|ahora busco en|mejor en otra comuna)\b', p) and not p.startswith('no ') for p in parts):
         return "ASK_ALTERNATIVES"
     if re.search(r'\b(?:esa|esta|ese|este|la|el) (?:casa|propiedad|opcion|departamento) no me interesa|\bno me interesa (?:esa|esta|ese|este|la|el) (?:casa|propiedad|opcion|departamento)\b', msg):
         return "PROPERTY_DECLINED"
     if any(re.match(r'(?:me interesa|estoy interesad[oa]|sigo interesad[oa])\b', p) for p in parts):
         return "INTERESTED"
-    if any(re.match(r'(?:ahora )?(?:busco|necesito (?:una? )?(?:casa|departamento)|quiero comprar|quiero arrendar)\b', p) for p in parts):
+    if any(re.search(r'\b(?:estoy en busqueda de|me encuentro en busqueda de|estoy buscando|ando buscando|busco|necesito (?:una? )?(?:casa|departamento|local|terreno)|quiero comprar|quiero arrendar)\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
         return "SEARCH_UPDATED"
     if re.search(r'\b(?:ahora puedo llegar a|mi presupuesto|presupuesto maximo)\b', msg):
         return "SEARCH_UPDATED"
-    if any(re.match(r'(?:cuanto cuesta|cual es el precio|gastos comunes|donde queda|tiene estacionamiento|me das detalles|quiero informacion|cuantos dormitorios|esta disponible)\b', p) for p in parts):
+    if any(re.search(r'\b(?:cuanto cuesta|en cuanto (?:esta|sale|queda)|cual es el precio|gastos comunes|donde queda|tiene estacionamiento|me das detalles|quiero informacion|(?:puedes|puede|podrias|podria) (?:mandarme|enviarme|darme) mas info(?:rmacion)?|(?:mandame|enviame|dame) mas info(?:rmacion)?|cuantos dormitorios|esta disponible|es posible arrendarlo sin amoblar)\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
         return "ASK_INFO"
     # Reuse the established office/campaign vocabulary, with stricter
     # executive evidence guards. Do not import its campaign closure policy.
@@ -112,7 +112,7 @@ def extract(text, previous=None, message_id=None):
         return state
     msg = plain(text)
     needs = state.setdefault('needs', {})
-    requirement_context = bool(re.search(r'\b(?:busco|necesito|quiero|presupuesto|puedo llegar a|mejor en)\b', msg))
+    requirement_context = bool(re.search(r'\b(?:busco|buscando|en busqueda de|necesito|quiero|presupuesto|puedo llegar a|mejor en)\b', msg))
     for part in clauses(text):
         if part.startswith(('no ', 'antes ', 'buscaba ', 'ya compre ', 'ya arrende ')):
             continue
@@ -155,6 +155,10 @@ def extract(text, previous=None, message_id=None):
         if reference:
             values['property_reference'] = reference[1]
         for noun, key in [('dormitorios?|piezas?|habitaciones?', 'bedrooms'), ('banos?', 'bathrooms'), ('estacionamientos?', 'parking')]:
+            span = re.search(r'\b(\d{1,2})\s*(?:-|a)\s*(\d{1,2})\s*(?:' + noun + r')\b', part)
+            if span and 0 <= int(span[1]) <= int(span[2]) <= 12:
+                values['min_' + key], values['max_' + key] = int(span[1]), int(span[2])
+                continue
             feature = re.search(r'\b(\d{1,2})\s*(?:' + noun + r')\b', part)
             if feature and 0 <= int(feature[1]) <= 12:
                 values['min_' + key if re.search(r'\b(?:al menos|minimo)\s*' + feature[1], part) else key] = int(feature[1])

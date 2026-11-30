@@ -372,6 +372,42 @@ def _first_stage_recovery_evidence_time(doc, job, now):
     return original_due if day == local.date() and original_due < now else None
 
 
+def _original_anchor_evidence(db, doc, job, phone, now, *, first_accepted=None):
+    """Recheck real inquiry evidence as it stood at the verified human anchor.
+
+    Initial stages may use this only in their original business-calendar slot.
+    Later stages require a durably accepted first stage and its original
+    anchor. Current revocation, replies, expiry and continuity are independently
+    enforced by _decision/evaluate_silence; this is not a new authorization.
+    """
+    anchor = next((m for m in doc.get("messages") or []
+                   if isinstance(m, dict) and m.get("message_id") == job.get("anchor")
+                   and m.get("actor_type") == "human_agent" and m.get("role") == "agent"
+                   and m.get("source") == "crm_manual_api"
+                   and str(m.get("actor_id")) == job.get("owner")
+                   and str(m.get("assigned_executive_id")) == job.get("owner")
+                   and str(m.get("assignment_cycle_id")) == job.get("cycle")
+                   and str(m.get("wasender_session_id")) == job.get("session")
+                   and m.get("provider_message_id")), None)
+    sent = _time((anchor or {}).get("timestamp"))
+    if not sent or not sent < now or now - sent > timedelta(days=7):
+        return False
+    if first_accepted is None:
+        if job.get("attempt", 1) != 1:
+            return False
+        due = next_followup_slot(add_business_minutes(sent, WAIT_MINUTES))
+        local = as_chile(now)
+        if (as_chile(due).date() != local.date() or now < due
+                or not is_business_day(local.date()) or not 18 <= local.hour < 20):
+            return False
+    elif not sent < first_accepted <= now:
+        return False
+    from .crm_hot_linked_auto import _verified_recent_office_job
+    return bool(_verified_portal_first_contact(db, doc, job, sent)
+                or _verified_recent_office_job(db, lead=doc, phone=phone, now=sent)
+                or _verified_unlinked_office_inquiry(db, doc, job, phone, sent))
+
+
 def _contact_evidence(db, doc, job, phone, now):
     """Automatically reuse real inquiry evidence; no per-lead pilot approval.
 
@@ -385,6 +421,8 @@ def _contact_evidence(db, doc, job, phone, now):
         return True
     if (_verified_portal_first_contact(db, doc, job, now)
             or _verified_unlinked_office_inquiry(db, doc, job, phone, now)):
+        return True
+    if _original_anchor_evidence(db, doc, job, phone, now):
         return True
     recovery_at = _first_stage_recovery_evidence_time(doc, job, now)
     if recovery_at is not None and (
@@ -593,7 +631,9 @@ def _decision(db, job, *, now):
     # this original inquiry, not a new consent or an unrelated campaign.
     # Current opt-out, scope and age still must pass the policy below.
     if not authorized and prior and now - prior[0]["accepted_at"] <= timedelta(days=7):
-        authorized = _verified_portal_first_contact(db, doc, job, prior[0]["accepted_at"])
+        authorized = (_verified_portal_first_contact(db, doc, job, prior[0]["accepted_at"])
+                      or _original_anchor_evidence(db, doc, job, phone, now,
+                                                   first_accepted=prior[0]["accepted_at"]))
     connected = continuity_since(db, session_id=job["session"], owner_id=job["owner"])
     if has_pending_commitment(doc):
         return doc, {"state": "HOLD", "reason": "crm_followup_pending"}

@@ -1187,3 +1187,27 @@ def test_unlinked_office_inquiry_requires_exact_provider_response_chain():
     assert coll.find.call_args.args[0]["text"] == "Consulta local"
     doc["messages"][1]["provider_message_id"] = "other"
     assert not _verified_unlinked_office_inquiry(db, doc, job, "+56936645617", dt("2026-11-30T18:00:00"))
+
+
+def test_original_anchor_evidence_preserves_friday_contact_at_monday_due(monkeypatch):
+    from chatbot import executive_silence_worker as worker, crm_hot_linked_auto
+    from unittest.mock import MagicMock
+    doc = fixture("2026-11-27T18:42:00")
+    doc.update(_id="lead", source_type="manual",
+               prospecto={"codigo": "5965", "canal_origen": "Enlace Inmobiliario"})
+    job = {"cycle": "cycle", "owner": "owner", "session": "session", "anchor": "m1", "attempt": 1}
+    db = MagicMock()
+    evidence = MagicMock(return_value=True)
+    monkeypatch.setattr(worker, "_verified_portal_first_contact", evidence)
+    monkeypatch.setattr(crm_hot_linked_auto, "_verified_recent_office_job", lambda *a, **k: False)
+    monkeypatch.setattr(worker, "_verified_unlinked_office_inquiry", lambda *a, **k: False)
+    assert worker._original_anchor_evidence(db, doc, job, "+56912345678", dt("2026-11-30T18:00:00"))
+    assert evidence.call_args.args[-1] == dt("2026-11-27T18:42:00")
+    assert not worker._original_anchor_evidence(db, doc, job, "+56912345678", dt("2026-11-30T17:59:00"))
+    assert not worker._original_anchor_evidence(db, doc, job, "+56912345678", dt("2026-12-01T18:00:00"))
+    assert not worker._original_anchor_evidence(db, doc, dict(job, session="other"), "+56912345678", dt("2026-11-30T18:00:00"))
+    assert not worker._original_anchor_evidence(db, doc, dict(job, attempt=2), "+56912345678", dt("2026-12-01T12:30:00"))
+    assert worker._original_anchor_evidence(db, doc, dict(job, attempt=2), "+56912345678",
+                dt("2026-12-01T12:30:00"), first_accepted=dt("2026-11-30T18:01:00"))
+    evidence.return_value = False
+    assert not worker._original_anchor_evidence(db, doc, job, "+56912345678", dt("2026-11-30T18:00:00"))

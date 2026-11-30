@@ -101,6 +101,10 @@ def parse_publisher_profile_page(
         card = _card_for_anchor(anchor, root)
         card_text = " ".join(unescape(card.get_text(" ", strip=True)).split())
         title = " ".join(anchor.get_text(" ", strip=True).split()) or str(anchor.get("title") or "")
+        if not title:
+            heading = card.find(["h2", "h3", "h4"])
+            if heading:
+                title = " ".join(heading.get_text(" ", strip=True).split())
         location = ""
         for node in card.find_all(True):
             attrs = " ".join((
@@ -123,7 +127,14 @@ def parse_publisher_profile_page(
             "availability_status": "NO_VERIFICADO",
             "commercial_text_cues": sorted({cue.casefold() for cue in _COMMERCIAL_CUE_RE.findall(card_text)}),
         }
-        listing_by_id.setdefault(listing_id, item)
+        previous = listing_by_id.get(listing_id)
+        if previous is None:
+            listing_by_id[listing_id] = item
+        else:
+            for field in ("title", "comuna"):
+                if not previous.get(field) and item.get(field):
+                    previous[field] = item[field]
+            previous["commercial_text_cues"] = sorted(set(previous["commercial_text_cues"]) | set(item["commercial_text_cues"]))
 
     next_anchor = None
     has_pagination_controls = False
@@ -152,7 +163,8 @@ def parse_publisher_profile_page(
         " ".join(root.get_text(" ", strip=True).split()),
         re.I,
     ))
-    pagination_end_signal = bool(not next_url and (has_pagination_controls or explicit_empty))
+    # An unrecognized next link is not evidence of a complete enumeration.
+    pagination_end_signal = bool(not next_anchor and (has_pagination_controls or explicit_empty))
     return {
         "seller_profile_id": str(seller_profile_id),
         "seller_profile_url": canonical_profile_url,
@@ -224,6 +236,9 @@ def fetch_publisher_profile_history(
     source = "flashproxy"
     observed_at = ""
     for page_number in range(1, page_limit + 1):
+        if current_url in pages:
+            end_signal = False
+            break
         result: DownloadResult = download_html(
             current_url,
             config,
@@ -231,7 +246,18 @@ def fetch_publisher_profile_history(
             batch_id=f"profile_{profile_id}_{batch_id}",
         )
         source = result.fetch_source
-        if result.validation_status in {"INVALID", "BLOCKED"}:
+        resolved_url = str(getattr(result, "resolved_url", "") or "")
+        if resolved_url:
+            try:
+                _profile_url(profile_id, resolved_url)
+            except ValueError:
+                return {
+                    "seller_profile_id": profile_id, "seller_profile_url": page_url,
+                    "status": "NO_VERIFICADO", "reason": "profile_redirect_identity_mismatch",
+                    "observed_listing_count": 0, "observed_listing_ids": [],
+                    "profile_enumeration_complete": False,
+                }
+        if result.validation_status in {"INVALID", "BLOCKED", "LISTING_REMOVED"}:
             return {
                 "seller_profile_id": profile_id,
                 "seller_profile_url": page_url,
@@ -357,6 +383,8 @@ def enrich_batch_publisher_profiles(
             }
             failed += 1
             stop_after_block = blocked
+        if cache[profile_id].get("reason") == "profile_page_blocked":
+            stop_after_block = True
         looked_up += int(cache[profile_id].get("status") == "OBSERVED")
     for profile_id, indexes in groups.items():
         local_ids = list(dict.fromkeys(str(records[index].get("listing_id") or "") for index in indexes if records[index].get("listing_id")))
@@ -375,6 +403,12 @@ def enrich_batch_publisher_profiles(
             }
             if remote is not None:
                 local_context.update(remote)
+            # Never mix an old profile's evidence with a new identity or failed lookup.
+            if remote is not None or str(existing.get("seller_profile_id") or "") != profile_id:
+                existing = {}
+            elif existing.get("status") == "OBSERVED":
+                local_context["previous_profile_snapshot"] = existing
+                existing = {}
             record["publisher_profile_context"] = {**existing, **local_context}
             if isinstance(record.get("details"), dict):
                 record["details"]["publisher_profile_context"] = dict(record["publisher_profile_context"])

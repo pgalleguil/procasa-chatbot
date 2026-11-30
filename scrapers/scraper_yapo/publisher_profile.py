@@ -17,7 +17,7 @@ except ImportError:  # direct script execution
     from downloader import DownloadResult, download_html
     from proxy_manager import ProxyManager
 
-_DETAIL_LINK_RE = re.compile(r"/bienes-raices-(?:venta|alquiler)-[^/?#]+/[^/?#]+/(\d{6,})(?:[/?#]|$)", re.I)
+_DETAIL_LINK_RE = re.compile(r"/bienes-raices-(?:venta|alquiler)-[^/?#]+/(?:[^/?#]+/)?(\d{6,})(?:[/?#]|$)", re.I)
 _RELATED_RE = re.compile(r"related|recomend|similar|sugerid|carousel|sponsored", re.I)
 _CARD_RE = re.compile(r"ad|tile|listing|card|publication|publicacion", re.I)
 _PROFILE_PATH_RE = re.compile(r"^/user/profile/id/(\d{5,})/?$")

@@ -1135,3 +1135,55 @@ def test_requeue_draft_failure_has_no_provider_reservation_and_schedules_evening
     assert update["$set"]["state"] == "pending"
     assert update["$set"]["draft_recovery_v6"] is True
     assert update["$set"]["due_at"] == dt("2026-11-30T18:00:00")
+
+
+def test_canonical_proppit_explicit_property_information_and_weekend():
+    from chatbot.executive_silence_worker import _verified_proppit_inquiry
+    lead = proppit_fixture()
+    lead["messages"][0]["timestamp"] = "2026-11-28T19:16:04-03:00"
+    assert _verified_proppit_inquiry(lead, dt("2026-11-30T10:52:58"))
+    assert not _verified_proppit_inquiry(lead, dt("2026-12-01T10:52:58"))
+    lead["messages"][0]["timestamp"] = "2026-11-30T10:34:14-03:00"
+    lead["messages"][0]["content"] = "[Proppit Premium] [Mensaje del cliente] Me gustaría recibir más información acerca de esta propiedad"
+    assert _verified_proppit_inquiry(lead, dt("2026-11-30T10:51:32"))
+    lead["messages"][0]["content"] = "[Proppit Premium] [Mensaje del cliente] No me gustaría recibir más información acerca de esta propiedad"
+    assert not _verified_proppit_inquiry(lead, dt("2026-11-30T10:51:32"))
+
+
+def test_canonical_imported_portal_contact_requires_actual_event():
+    from chatbot.executive_silence_worker import _verified_imported_portal_inquiry
+    lead = {"phone": "+56949197428", "contact_phone_normalized": "+56949197428",
+            "source_events": [{"source_system": "prop360", "source_event_id": "14268",
+              "portal_source": "Portal Inmobiliario", "contact_date": "2026-11-29T19:03:35.557",
+              "ingested_at": "2026-11-30T10:01:06-03:00",
+              "message_preview": "Contacto vía Portal Inmobiliario (form)"}]}
+    stamp = dt("2026-11-30T10:27:17")
+    assert _verified_imported_portal_inquiry(lead, stamp, "portal inmobiliario")
+    for bad in ("source_event_id", "ingested_at", "message_preview"):
+        changed = deepcopy(lead)
+        changed["source_events"][0].pop(bad)
+        assert not _verified_imported_portal_inquiry(changed, stamp, "portal inmobiliario")
+    lead["contact_phone_normalized"] = "+56912345678"
+    assert not _verified_imported_portal_inquiry(lead, stamp, "portal inmobiliario")
+
+
+def test_unlinked_office_inquiry_requires_exact_provider_response_chain():
+    from chatbot.executive_silence_worker import _verified_unlinked_office_inquiry
+    from unittest.mock import MagicMock
+    db = MagicMock()
+    coll = db["chatbot_inbound_jobs"]
+    coll.find.return_value.limit.return_value = [{"_id": "in", "batch_id": "batch"}]
+    coll.find_one.return_value = {"outbound_provider_message_id": "verified"}
+    doc = {"conversation_id": "c", "messages": [
+        {"conversation_id": "c", "actor_type": "customer", "role": "user",
+         "timestamp": "2026-11-30T00:16:29+00:00", "content": "Consulta local"},
+        {"conversation_id": "c", "actor_type": "bot", "role": "assistant",
+         "timestamp": "2026-11-30T00:16:49+00:00", "provider_message_id": "verified"},
+        {"conversation_id": "c", "message_id": "anchor",
+         "timestamp": "2026-11-30T12:30:41+00:00"}]}
+    job = {"anchor": "anchor"}
+    assert _verified_unlinked_office_inquiry(db, doc, job, "+56936645617", dt("2026-11-30T18:00:00"))
+    assert coll.find_one.call_args.args[0]["job_ids"] == "in"
+    assert coll.find.call_args.args[0]["text"] == "Consulta local"
+    doc["messages"][1]["provider_message_id"] = "other"
+    assert not _verified_unlinked_office_inquiry(db, doc, job, "+56936645617", dt("2026-11-30T18:00:00"))

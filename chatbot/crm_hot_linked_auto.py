@@ -565,6 +565,17 @@ def send_hot_auto(db, *, lead_id, post=None, now=None) -> dict:
         "lifecycle.current_assignment_cycle_id": cycle_id,
         "lifecycle.assigned_to_user_id": owner,
     }
+    handoff_fields = {
+        "is_paused": True,
+        "conversation_owner": "human",
+        "human_active": True,
+        "human_agent_id": owner,
+        "human_handoff_reason": "hot_auto_greeting_accepted",
+        "human_handoff_source": "crm_hot_auto_api",
+        "human_handoff_at": accepted_at,
+        "lifecycle.human_handoff_at": accepted_at,
+        "crm_hot_auto.handoff_cycle_id": cycle_id,
+    }
     result = db["leads"].update_one({
         **base_filter,
         "$nor": [{"messages": {"$elemMatch": {
@@ -573,6 +584,7 @@ def send_hot_auto(db, *, lead_id, post=None, now=None) -> dict:
     }, {
         "$push": {"messages": msg},
         "$set": {
+            **handoff_fields,
             "first_contact_phone_access.verified": True,
             "crm_hot_auto.latest_cycle_id": cycle_id,
             "crm_hot_auto.last_provider_message_id": pid,
@@ -594,6 +606,10 @@ def send_hot_auto(db, *, lead_id, post=None, now=None) -> dict:
             "messages.$.role": "assistant",
             "messages.$.source": "crm_hot_auto_api",
             "messages.$.automatic": True,
+            **handoff_fields,
+            "crm_hot_auto.latest_cycle_id": cycle_id,
+            "crm_hot_auto.last_provider_message_id": pid,
+            "crm_hot_auto.last_accepted_at": accepted_at,
             "first_contact_phone_access.verified": True,
         }})
         canonical = corrected.modified_count == 1

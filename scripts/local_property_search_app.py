@@ -30,7 +30,8 @@ REASONS = {"PRICE_UNKNOWN":"Precio ausente", "PRICE_UNVERIFIED":"Precio no valid
            "AVAILABILITY_UNKNOWN":"Disponibilidad desconocida", "LAST_PRICE_VERIFIED_AT_STALE":"Precio sin verificación reciente",
            "LAST_AVAILABILITY_VERIFIED_AT_STALE":"Disponibilidad sin verificación reciente",
            "AVAILABILITY_SOURCE_STALE":"Disponibilidad Prop360 con fecha antigua",
-           "AVAILABILITY_SOURCE_DATE_UNKNOWN":"Prop360 no informa fecha de actualización"}
+           "AVAILABILITY_SOURCE_DATE_UNKNOWN":"Prop360 no informa fecha de actualización",
+           "UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO":"La ficha no confirma cercanía al metro"}
 FEATURE_LABELS = {
     "piscina":"Piscina", "patio":"Patio", "has_patio":"Patio", "terraza":"Terraza",
     "has_terrace":"Terraza", "has_balcony":"Balcón", "balcon":"Balcón", "bodega":"Bodega",

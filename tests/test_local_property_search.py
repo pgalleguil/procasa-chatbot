@@ -75,6 +75,79 @@ def test_structured_features_and_negations_are_hard_requirements():
     assert result["excluded"] == {"FORBIDDEN_FEATURE_PISCINA": 1}
 
 
+@pytest.mark.parametrize(("description", "expected"), [
+    ("Departamento a pasos del metro", "compatible"),
+    ("Cercano a la estación de metro", "compatible"),
+    ("Metro a pocos pasos", "compatible"),
+    ("Tiene estación de metro en el sector", "review"),
+    ("Cerca de supermercados; estación Metro Los Leones", "review"),
+    ("Lejos del metro", "excluded"),
+    ("No está cerca del metro", "excluded"),
+    ("Sin metro cerca", "excluded"),
+])
+def test_metro_proximity_requires_explicit_positive_evidence(description, expected):
+    profile = {**PROFILE, "required_features": ["cercanía al metro"]}
+    result = LocalPropertyIndex([row("candidate", description=description)]).search(profile, now=NOW)
+    assert len(result["compatible"]) == (expected == "compatible")
+    assert len(result["review"]) == (expected == "review")
+    assert sum(result["excluded"].values()) == (expected == "excluded")
+    if expected == "review":
+        assert "UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO" in result["review"][0]["review_reasons"]
+
+
+@pytest.mark.parametrize(("features", "expected"), [
+    ({"near_metro": True}, "compatible"),
+    ({"near_metro": "yes"}, "compatible"),
+    ({"near_metro": 0}, "excluded"),
+    ({"cercania_al_metro": False}, "excluded"),
+    ({"metro": True}, "review"),
+    (["near_metro"], "compatible"),
+])
+def test_metro_proximity_uses_only_explicit_structured_keys(features, expected):
+    profile = {**PROFILE, "required_features": ["cercanía al metro"]}
+    result = LocalPropertyIndex([row("candidate", features=features)]).search(profile, now=NOW)
+    assert len(result["compatible"]) == (expected == "compatible")
+    assert len(result["review"]) == (expected == "review")
+    assert sum(result["excluded"].values()) == (expected == "excluded")
+
+
+def test_generic_metro_feature_does_not_accept_a_bare_station_mention():
+    profile = {**PROFILE, "required_features": ["metro"]}
+    result = LocalPropertyIndex([row("candidate", description="Metro Los Leones en el sector")]).search(profile, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
+    assert "UNKNOWN_REQUIRED_FEATURE_METRO" in result["review"][0]["review_reasons"]
+
+
+def test_hybrid_semantic_ranking_cannot_turn_unknown_metro_proximity_into_a_match():
+    class Vector:
+        def __matmul__(self, other):
+            return 0.99
+
+    class Embedder:
+        def encode(self, texts):
+            return [Vector() for _ in texts]
+
+    class Reranker:
+        def score(self, query, texts):
+            assert all("fuera de presupuesto" not in text for text in texts)
+            return [1000 if "metro no mencionado" in text else -1000 for text in texts]
+
+    profile = {**PROFILE, "query": "departamento venta Ñuñoa cerca del metro", "required_features": ["cercanía al metro"]}
+    rows = [row("claimed", description="A pasos del metro"),
+            row("unknown", title="Metro no mencionado", description="Departamento luminoso"),
+            row("far", description="Lejos del metro"),
+            row("expensive", description="A pasos del metro", price_clp=200_000_000)]
+    result = LocalPropertyIndex(rows, Embedder(), reranker=Reranker()).search(profile, now=NOW)
+    assert result["mode"] == "hybrid" and result["reranked"] is True
+    assert [item["listing_key"] for item in result["compatible"]] == ["claimed"]
+    assert [item["listing_key"] for item in result["review"]] == ["unknown"]
+    assert result["excluded"] == {
+        "REQUIRED_FEATURE_CERCANIA_AL_METRO": 1,
+        "OVER_BUDGET": 1,
+    }
+
+
 def test_text_indexing_and_results_redact_direct_contact_details():
     from chatbot.local_property_search import property_text
     row_with_contact = row("contact", title="Casa +56 9 1234 5678", description="Visitas: ventas@example.cl")

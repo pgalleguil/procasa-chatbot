@@ -2,7 +2,7 @@
   "use strict";
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { facets: null, result: null, searchId: null, demandRequestId: null, draftQuery: "", awaitingConfirmation: false, previewParsed: null, filterTab: "all", view: "list", selected: new Set(), sourceOrder: [], selectedSourceGroups: new Set(), yapoEnabled: false, pollTimer: null, toastTimer: null };
+  const state = { facets: null, result: null, searchId: null, demandRequestId: null, draftQuery: "", awaitingConfirmation: false, previewParsed: null, filterTab: "compatible", view: "list", selected: new Set(), sourceOrder: [], selectedSourceGroups: new Set(), yapoEnabled: false, pollTimer: null, toastTimer: null };
   const api = async (path, options = {}) => {
     const response = await fetch(path, { cache: "no-store", ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
     const isJson = (response.headers.get("content-type") || "").includes("application/json");
@@ -298,7 +298,8 @@
     const title = el("h3", "property-title", card.title || card.property_type || "Propiedad sin título");
     const isProcasa = String(card.source_type || "").toLowerCase() === "procasa";
     const badgeTone = card.commercially_verified ? "compatible" : card.ad_status === "BLOCKED" && !isProcasa ? "blocked" : "review";
-    const badge = el("span", `status-badge ${badgeTone}`, verificationLabel(card));
+    const badgeText = card.grupo === "review" && card.ajuste === "Datos obligatorios pendientes" ? "Requisitos por confirmar" : verificationLabel(card);
+    const badge = el("span", `status-badge ${badgeTone}`, badgeText);
     const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "select-property"; checkbox.checked = state.selected.has(card.listing_key); checkbox.setAttribute("aria-label", `Seleccionar ${title.textContent}`);
     checkbox.addEventListener("change", () => { checkbox.checked ? state.selected.add(card.listing_key) : state.selected.delete(card.listing_key); updateSelection(); });
     topline.append(title, badge, checkbox); content.append(topline);

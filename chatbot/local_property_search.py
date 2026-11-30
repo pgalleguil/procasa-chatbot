@@ -301,10 +301,99 @@ def _structured_feature(row, term):
 
 
 def _feature_evidence(row, term):
+    normalized_term = fold(term).replace("_", " ")
+    if normalized_term in {"metro", "estacion de metro", "estacion del metro",
+                           "cercania al metro", "cerca del metro", "near metro",
+                           "metro proximity", "cerca de metro", "cerca de la estacion de metro"}:
+        return _near_metro_evidence(row)
     known = _structured_feature(row, term)
     if known is not None:
         return known
     return _feature_text_evidence(property_text(row), term)
+
+
+def _near_metro_evidence(row):
+    """Require explicit proximity evidence; a bare mention of Metro is unknown.
+
+    Text evidence represents what the listing claims. It does not verify distance
+    from coordinates or establish that the named transit service is operating.
+    """
+    structured_keys = {
+        "near metro", "near_metro", "metro proximity", "metro_proximity",
+        "cerca del metro", "cerca_de_metro", "cerca_del_metro",
+        "cercania al metro", "cercania_al_metro",
+    }
+    normalized_keys = {fold(x).replace("_", " ") for x in structured_keys}
+    structured_values = []
+    yes_values = {"1", "true", "si", "yes", "cerca", "cercano", "cercana", "proximo", "proxima"}
+    no_values = {"0", "false", "no", "lejos", "alejado", "alejada", "distante"}
+    for source in (row.get("attributes") or {}, public_value(row.get("features") or {})):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if fold(key).replace("_", " ") not in normalized_keys:
+                continue
+            if isinstance(value, bool):
+                structured_values.append(value)
+            elif isinstance(value, (int, float)) and math.isfinite(value) and value in (0, 1):
+                structured_values.append(bool(value))
+            elif isinstance(value, str) and value.strip():
+                normalized_value = fold(value)
+                if normalized_value in yes_values:
+                    structured_values.append(True)
+                elif normalized_value in no_values:
+                    structured_values.append(False)
+                else:
+                    structured_values.append(_near_metro_text_evidence(value))
+    parts = [row.get("title"), row.get("description"), row.get("search_text")]
+    for source in (row.get("attributes") or {}, row.get("features") or {}):
+        if isinstance(source, (list, tuple, set)):
+            for item in source:
+                if fold(item).replace("_", " ") in normalized_keys:
+                    structured_values.append(True)
+                else:
+                    parts.append(item)
+        elif isinstance(source, str):
+            parts.append(source)
+    known_values = {value for value in structured_values if value is not None}
+    structured = next(iter(known_values)) if len(known_values) == 1 else None
+    if len(known_values) > 1:
+        return None
+    text_evidence = _near_metro_text_evidence(" ".join(public_text(x) for x in parts if x))
+    if structured is not None and text_evidence is not None and structured != text_evidence:
+        return None
+    return text_evidence if text_evidence is not None else structured
+
+
+def _near_metro_text_evidence(text):
+    """Recognize clear listing claims without inferring proximity from semantics."""
+    normalized = fold(text)
+    station = r"(?:estacion(?:es)?(?:\s+(?:de|del))?\s+)?metro"
+    near = r"(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocas\s+cuadras|a\s+corta\s+distancia)"
+    positive_patterns = (
+        rf"\b{near}\s+(?:(?:de|del|al|a)\s+)?(?:la\s+)?{station}\b",
+        rf"\ba\s+pocos\s+pasos\s+de\s+(?:la\s+)?{station}\b",
+        rf"\b{station}\s+(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pocos\s+pasos)\b",
+    )
+    negative_patterns = (
+        rf"\b(?:lejos|alejad[oa]s?|distante)\s+(?:(?:de|del|al|a)\s+)?(?:la\s+)?{station}\b",
+        rf"\b(?:sin|no\s+hay)\s+(?:una\s+|la\s+)?{station}\s+(?:cerca|cercan[oa])\b",
+        rf"\bno\b[^.!?]{{0,60}}\b(?:cerca|cercan[oa]s?|proxim[oa]s?)\b[^.!?]{{0,40}}\b{station}\b",
+        rf"\bsin\s+(?:una\s+|la\s+)?{station}\s+cerca\b",
+    )
+    positive = False
+    negative = False
+    for pattern in positive_patterns:
+        for match in re.finditer(pattern, normalized):
+            prefix = normalized[max(0, match.start() - 70):match.start()]
+            if re.search(r"\b(?:no|sin|nunca)\b(?:\s+[\w]+){0,6}\s*$", prefix):
+                negative = True
+            else:
+                positive = True
+    negative = negative or any(re.search(pattern, normalized) for pattern in negative_patterns)
+    if positive == negative:
+        return None
+    return positive
 
 
 def _feature_reason(prefix, term):

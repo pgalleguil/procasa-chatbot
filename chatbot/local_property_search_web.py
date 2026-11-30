@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOURCE_PRIORITY_ORDER, fold,
-    normalized_price_clp, number, price_in_profile_range, property_source_group, public_text, validate_profile)
+    _feature_evidence, normalized_price_clp, number, price_in_profile_range, property_source_group, public_text, validate_profile)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
@@ -41,6 +41,13 @@ KNOWN_FEATURES = {
     "gimnasio", "amoblado", "aire acondicionado", "condominio", "mascotas",
     "jardin", "parrilla", "ascensor", "seguridad", "lavanderia",
 }
+NEAR_METRO_FEATURE = "cercanía al metro"
+_METRO_REFERENCE = r"(?:estacion(?:es)?(?:\s+(?:de|del))?\s+)?metro"
+_NEAR_METRO_PATTERNS = (
+    rf"\b(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocas\s+cuadras|a\s+corta\s+distancia)\s+(?:(?:de|del|al|a)\s+)?(?:la\s+)?{_METRO_REFERENCE}\b",
+    rf"\ba\s+pocos\s+pasos\s+de\s+(?:la\s+)?{_METRO_REFERENCE}\b",
+    rf"\b{_METRO_REFERENCE}\s+(?:cerca|a\s+pocos\s+pasos)\b",
+)
 PRIVATE_QUERY_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\d)(?:\+?56[\s().-]*)?(?:9[\s().-]*\d{4}[\s().-]?\d{4}|2[\s().-]*\d{4}[\s().-]?\d{4})(?!\d)")
 
 
@@ -264,6 +271,13 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
             preferred.append(feature)
         else:
             required.append(feature)
+    metro_matches = [re.search(pattern, text) for pattern in _NEAR_METRO_PATTERNS]
+    metro_match = next((match for match in metro_matches if match), None)
+    if metro_match:
+        if soft_language and soft_language.start() <= metro_match.start():
+            preferred.append(NEAR_METRO_FEATURE)
+        else:
+            required.append(NEAR_METRO_FEATURE)
     if required:
         result["required_features"] = required
     if excluded:
@@ -274,7 +288,7 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         r"(?:hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)",
         text)
     if price_match:
-        raw = price_match.group(1).strip()
+        raw = price_match.group(1).strip().rstrip(".,").strip()
         explicit_currency = raw.startswith("$")
         raw_number = raw.lstrip("$").strip()
         is_uf = raw.endswith("uf")
@@ -288,7 +302,7 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
             result["max_price_clp"] = int(round(amount))
     min_match = re.search(r"(?:desde|minimo|minima|sobre)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)", text)
     if min_match:
-        raw = min_match.group(1).strip()
+        raw = min_match.group(1).strip().rstrip(".,").strip()
         explicit_currency = raw.startswith("$")
         raw_number = raw.lstrip("$").strip()
         is_uf = raw.endswith("uf")
@@ -462,6 +476,9 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
             actual = number((original.get("attributes") or {}).get(key))
             if actual is not None and actual >= minimum:
                 matched.append(f"{key}: {actual} (mín. {minimum})")
+        for feature in profile.get("required_features", []):
+            if fold(feature) == fold(NEAR_METRO_FEATURE) and _feature_evidence(original, feature) is True:
+                matched.append("La ficha declara cercanía al metro; distancia no validada por coordenadas")
         card["coincidencias"] = matched
     output = {
         "compatible": [card for card in cards if card["grupo"] == "compatible"],

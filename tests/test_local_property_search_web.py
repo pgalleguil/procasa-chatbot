@@ -1,12 +1,14 @@
 from argparse import Namespace
 import json
 import time
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from chatbot.local_property_search_web import build_profile, catalog_facets, create_app, parse_natural_query
-from scripts.local_property_search_app import result_rows
+from chatbot.local_property_search import LocalPropertyIndex
+from scripts.local_property_search_app import classify_result, result_rows
 from scripts.prepare_local_property_search_catalog import prepare_catalog
 from scripts.validate_local_property_search_catalog import validate_catalog
 
@@ -82,6 +84,87 @@ def test_natural_language_parser_handles_uf_commune_type_attributes_and_negation
     assert parsed.get("max_price_clp") is None
 
 
+@pytest.mark.parametrize("query", [
+    "departamento venta Ñuñoa cerca del metro",
+    "depto en venta en Nunoa a pasos de estación del metro",
+    "departamento para comprar en Ñuñoa próximo al metro",
+])
+def test_natural_language_metro_proximity_becomes_a_mandatory_filter(query):
+    parsed = parse_natural_query(query, catalog_facets({
+        "a": {"commune": "Ñuñoa", "property_type": "DEPARTAMENTO", "source_portal": "PROCASA"},
+    }))
+    assert parsed["operation"] == "venta"
+    assert parsed["comunas"] == ["Ñuñoa"]
+    assert parsed["property_types"] == ["DEPARTAMENTO"]
+    assert parsed["required_features"] == ["cercanía al metro"]
+    assert "cercanía al metro" not in parsed.get("preferred_features", [])
+
+
+def test_soft_metro_proximity_language_is_a_preference_not_a_hard_requirement():
+    parsed = parse_natural_query("departamento venta Ñuñoa, idealmente cerca del metro", catalog_facets({
+        "a": {"commune": "Ñuñoa", "property_type": "DEPARTAMENTO", "source_portal": "PROCASA"},
+    }))
+    assert parsed.get("required_features", []) == []
+    assert parsed["preferred_features"] == ["cercanía al metro"]
+
+
+def test_unconfirmed_metro_requirement_is_labeled_as_pending_not_a_match():
+    result = classify_result({"review_reasons": ["UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO"]}, False)
+    assert result["ajuste"] == "Datos obligatorios pendientes"
+    assert result["motivos"] == ["La ficha no confirma cercanía al metro"]
+
+
+def test_end_to_end_parser_hard_filters_and_semantic_ranking_are_separate():
+    class Vector:
+        def __matmul__(self, other):
+            return 0.95
+
+    class Embedder:
+        def encode(self, texts):
+            return [Vector() for _ in texts]
+
+    class Reranker:
+        def score(self, query, texts):
+            return [10_000 if "luminoso" in text else 0 for text in texts]
+
+    common = {"source_type": "PROCASA", "source_portal": "PROCASA", "operation": "VENTA",
+        "property_type": "DEPARTAMENTO", "commune": "Ñuñoa", "price_clp": 140_000_000,
+        "price_valid": True, "published": True, "operational_state": "ACTIVE",
+        "internal_available": True, "internal_availability_state": "AVAILABLE_PER_PROP360",
+        "source_update_fresh": True, "source_updated_at": "2026-11-27T00:00:00+00:00",
+        "attributes": {"bedrooms": 2, "bathrooms": 2}}
+    fixtures = {
+        "close-luminous": {**common, "description": "A pasos del metro; luminoso y despejado"},
+        "close": {**common, "description": "Cerca del metro"},
+        "unknown-luminous": {**common, "description": "Luminoso y despejado, barrio residencial"},
+        "wrong-operation": {**common, "operation": "ARRIENDO", "description": "A pasos del metro, luminoso"},
+        "wrong-commune": {**common, "commune": "Macul", "description": "A pasos del metro, luminoso"},
+        "wrong-type": {**common, "property_type": "CASA", "description": "A pasos del metro, luminoso"},
+        "over-budget": {**common, "price_clp": 160_000_000, "description": "A pasos del metro, luminoso"},
+        "too-small": {**common, "attributes": {"bedrooms": 1, "bathrooms": 2}, "description": "A pasos del metro, luminoso"},
+        "too-few-bathrooms": {**common, "attributes": {"bedrooms": 2, "bathrooms": 1}, "description": "A pasos del metro, luminoso"},
+    }
+    rows = [{"listing_key": key, **value} for key, value in fixtures.items()]
+    query = "departamento en venta en Ñuñoa cerca del metro, 2 dormitorios y 2 baños, hasta $150.000.000, luminoso"
+    profile, parsed = build_profile(query, {}, catalog_facets({r["listing_key"]: r for r in rows}))
+    assert profile["operation"] == "venta"
+    assert profile["comunas"] == ["Ñuñoa"]
+    assert profile["property_types"] == ["DEPARTAMENTO"]
+    assert profile["max_price_clp"] == 150_000_000
+    assert profile["minimum_attributes"] == {"bedrooms": 2, "bathrooms": 2}
+    assert profile["required_features"] == ["cercanía al metro"]
+
+    result = LocalPropertyIndex(rows, Embedder(), reranker=Reranker()).search(
+        profile, now=datetime(2026, 11, 27, tzinfo=timezone.utc))
+    assert result["mode"] == "hybrid" and result["reranked"] is True
+    assert {item["listing_key"] for item in result["compatible"]} == {"close-luminous", "close"}
+    assert [item["listing_key"] for item in result["compatible"]][0] == "close-luminous"
+    assert [item["listing_key"] for item in result["review"]] == ["unknown-luminous"]
+    assert result["excluded"] == {"OPERATION": 1, "COMMUNE": 1, "TYPE": 1, "OVER_BUDGET": 1,
+                                   "MINIMUM_BEDROOMS": 1, "MINIMUM_BATHROOMS": 1}
+    assert "UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO" in result["review"][0]["review_reasons"]
+
+
 def test_profile_structured_filters_override_text_and_reject_non_catalog_facets():
     profile, parsed = build_profile("arriendo en Maipú", {"operation": "venta", "communes": ["Las Condes"],
         "property_types": ["DEPARTAMENTO"], "source_portals": ["Yapo"]}, facets())
@@ -127,15 +210,26 @@ def test_prepare_catalog_maps_documented_property_media_and_location_fields_with
     assert summary["photo_rows"] == 1 and summary["sector_rows"] == 1
 
 
-def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path):
+def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path, monkeypatch):
+    from chatbot.local_property_verifier import LocalAnnouncementVerifier
+    monkeypatch.setattr(LocalAnnouncementVerifier, "verify", lambda self, row: {
+        "status": "CURRENT", "checked_at": "2026-11-27T00:00:00+00:00", "identity_verified": True,
+        "price_status": "PRICE_MATCH", "price_value": 5800, "price_currency": "UF",
+        "final_url": row["canonical_url"], "photos": ["https://images.example.cl/1.jpg"],
+        "source_portal": "Yapo", "detail": "fixture: anuncio coincidente",
+    })
     app = create_app(FakeEngine(), tmp_path / "history.sqlite", testing=True)
+    app.state.runtime._gpu_status = lambda: None
     with TestClient(app) as client:
+        load_jobs = [job["job_id"] for job in app.state.runtime.jobs.values() if job["kind"] == "load"]
+        assert len(load_jobs) == 1
         for _ in range(50):
             status = client.get("/api/status").json()
-            if status["ready"]:
+            load_job = client.get(f"/api/jobs/{load_jobs[0]}").json()
+            if status["ready"] and load_job["status"] == "done":
                 break
             time.sleep(.01)
-        assert status["ready"] is True
+        assert status["ready"] is True and load_job["status"] == "done", load_job
         assert status["offline_mode"] is True
         assert status["mongo"] == "sin conexión"
         assert status["models_loaded"] is True
@@ -143,7 +237,9 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert status["index_build_count"] == 1
         assert client.get("/").status_code == 200
         assert "<html" in client.get("/").text
-        assert client.get("/assets/app.js").status_code == 200
+        app_js = client.get("/assets/app.js")
+        assert app_js.status_code == 200
+        assert 'filterTab: "compatible"' in app_js.text
         facets_response = client.get("/api/facets")
         assert facets_response.json()["photo_rows"] == 1
         assert facets_response.json()["verified_geo_rows"] == 1
@@ -162,8 +258,8 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert result["reranked"] is True
         assert result["results"][0]["photos"] == ["https://images.example.cl/1.jpg"]
         assert result["results"][0]["geo"]["verified"] is True
-        assert result["results"][0]["grupo"] == "review"
-        assert "Por verificar" in result["results"][0]["estado"]
+        assert result["results"][0]["grupo"] == "compatible"
+        assert result["results"][0]["estado"] == "Publicación verificada"
         history = client.get("/api/history").json()
         assert len(history) == 1
         exported = client.post("/api/export", json={"search_id": result["search_id"],

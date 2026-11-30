@@ -381,7 +381,9 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     management["agent_reply_observed"] = bool(active and active.get("agent_reply_observed"))
     # A later greeting/no-signal does NOT erase an outstanding commercial
     # request. Keep current-message intent separately for traceability.
-    management["last_message_case_type"] = management["case_type"]
+    from .executive_conversation_intelligence import EXECUTIVE_CASES
+    management["last_message_case_type"] = EXECUTIVE_CASES.get(
+        summary.get("last_turn_intent"), (management["case_type"], None))[0]
     if active and summary["intent"] == "NO_SIGNAL":
         management["case_type"] = active["case_type"]
         management["next_step_hint"] = active["next_step_hint"]

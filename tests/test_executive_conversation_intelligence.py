@@ -369,3 +369,56 @@ def test_funnel_never_interprets_agent_claim_as_customer_intent():
     result = commercial_funnel_snapshot([turn("human_agent", "El cliente ya compró una casa", "hello")], [], [], {})
     assert result["commercial_situation"] == "CONTACTADO_SIN_RESPUESTA"
     assert not result["evidence"]
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Donde se encuentra el galpón?", "ASK_INFO"),
+    ("Aceptan subsidio", "ASK_INFO"),
+    ("Que otros requisitos son", "ASK_INFO"),
+    ("Yo viajo el miércoles a Viña, para coordinar verlo", "ASK_VISIT"),
+    ("Me encantaría visitarlo de estar disponible", "ASK_VISIT"),
+])
+def test_more_real_commercial_intents(message, expected):
+    assert rule_intent(message) == expected
+
+
+def test_funnel_hot_reply_before_first_human_message_is_a_reply():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    auto = dict(turn("human_agent", "Hola, soy su asesora", "hot"),
+                actor_type="automation", automatic=True, source="crm_hot_auto_api",
+                provider_echo_message_id="echo")
+    client = turn("customer", "Aceptan subsidio", "reply")
+    human = turn("human_agent", "Sí, se acepta", "answer")
+    human["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = commercial_funnel_snapshot([auto, client, human], [], [], {})
+    assert result["contact_state"] == "RESPONDIO_EJECUTIVO"
+    assert result["commercial_situation"] == "INFORMACION_SOLICITADA"
+    assert result["reporting_only"] is True
+
+
+def test_funnel_portal_rental_demand_mismatch_and_naive_bson_capture():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    portal = {"actor_type": "customer", "role": "user", "source_event_id": "event",
+              "timestamp": "2026-11-16T15:00:00+00:00",
+              "content": "[Proppit] Tipo de operación: Alquiler - Departamento - Presupuesto: $450.000 [Mensaje del cliente] Quiero información"}
+    human = turn("human_agent", "Te comparto el departamento en venta", "agent")
+    result = commercial_funnel_snapshot([human], [], [portal], {}, capture_start=datetime(2026, 11, 16, 14))
+    assert result["capture_scope"] == "VERIFIED_EPOCH"
+    assert result["commercial_situation"] == "OPERACION_NO_COMPATIBLE"
+    assert result["portal_operation_mismatch"] is True
+    assert result["responsible_review"] == "REVISAR_EJECUTIVO"
+
+
+def test_funnel_visit_coordination_and_arrival_are_not_sale():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    ask = turn("customer", "Podemos agendar visita?", "ask")
+    confirmed = turn("human_agent", "Confirmado a las 17.30", "confirmed")
+    confirmed["timestamp"] = "2026-11-16T16:22:00+00:00"
+    at1 = turn("human_agent", "Ya llegué", "at1")
+    at1["timestamp"] = "2026-11-16T17:29:00+00:00"
+    at2 = turn("customer", "Llegué", "at2")
+    at2["timestamp"] = "2026-11-16T17:31:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, confirmed, at1, at2], [], [], {})
+    assert result["visit_milestone"] == "LLEGADA_OBSERVADA"
+    assert "at2" in result["visit_evidence_refs"]
+    assert result["reporting_only"] is True

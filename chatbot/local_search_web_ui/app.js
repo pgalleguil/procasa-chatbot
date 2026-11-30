@@ -148,6 +148,7 @@
   };
   const setSearchBusy = busy => {
     $("#search-button").disabled = busy || !state.facets;
+    $("#query").disabled = busy;
     $("#refresh-catalog").disabled = busy;
     $("#reload-catalog-bottom").disabled = busy;
     $("#sync-procasa-catalog").disabled = busy;
@@ -176,6 +177,28 @@
     if (!$("#excluded-features").value) $("#excluded-features").value = (parsed.excluded_features || []).join(", ");
     if (!$("#preferred-features").value) $("#preferred-features").value = (parsed.preferred_features || []).join(", ");
   };
+  const resetCriteriaForNewQuery = () => {
+    $("#operation").value = "";
+    $("#region-filter").value = "";
+    $$('input[name="commune"],input[name="property-type"]').forEach(input => { input.checked = false; });
+    $("#price-currency").value = "CLP";
+    $("#price-min").value = ""; $("#price-max").value = "";
+    $$('[data-attr-min],[data-attr-max]').forEach(input => { input.value = ""; });
+    $("#required-features").value = "";
+    $("#excluded-features").value = "";
+    $("#preferred-features").value = "";
+    state.awaitingConfirmation = false; state.demandRequestId = null; state.draftQuery = "";
+    state.previewParsed = null; state.result = null; state.searchId = null; state.selected.clear();
+    $("#demand-review").classList.add("hidden");
+    $("#search-button-label").textContent = "Revisar criterios";
+    $("#archive-search").disabled = true;
+    $("#query-summary").replaceChildren(); $("#query-summary").classList.add("hidden");
+    $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden");
+    $("#result-footnote").classList.add("hidden"); $("#empty-state").classList.remove("hidden");
+    $("#results-title").textContent = "Tus resultados aparecerán aquí";
+    $("#results-subtitle").textContent = "Describe la búsqueda y aplica los filtros necesarios.";
+    setProgress("Nueva solicitud", "Se limpiaron los filtros de la búsqueda anterior; revisa los criterios interpretados.", 100, "Lista para revisar", true);
+  };
   const pollJob = async (jobId, title, onDone) => {
     clearTimeout(state.pollTimer);
     const poll = async () => {
@@ -192,6 +215,7 @@
   };
   const runSearch = async () => {
     const query = $("#query").value.trim();
+    if (state.draftQuery && query !== state.draftQuery) resetCriteriaForNewQuery();
     const narrowedSources = allChecked("source").length < (state.facets?.sources.length || 0) || state.selectedSourceGroups.size < (state.sourceOrder.length || 0);
     const hasCriteria = allChecked("commune").length || allChecked("property-type").length || narrowedSources || $("#operation").value || $("#region-filter").value || $("#price-min").value || $("#price-max").value || $("#required-features").value || $("#preferred-features").value || $("#excluded-features").value || $$(("[data-attr-min],[data-attr-max]")).some(input => input.value);
     if (!query && !hasCriteria) { showToast("Escribe una búsqueda o selecciona al menos un filtro.", true); return; }
@@ -519,6 +543,10 @@
   };
 
   $("#search-button").addEventListener("click", runSearch);
+  $("#query").addEventListener("input", () => {
+    const query = $("#query").value.trim();
+    if (state.draftQuery && query !== state.draftQuery) resetCriteriaForNewQuery();
+  });
   $("#query").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); runSearch(); } });
   $("#refresh-catalog").addEventListener("click", refreshCatalog); $("#reload-catalog-bottom").addEventListener("click", refreshCatalog);
   $("#sync-procasa-catalog").addEventListener("click", syncProcasaCatalog);

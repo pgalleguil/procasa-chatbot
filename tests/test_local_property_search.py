@@ -168,15 +168,33 @@ def test_listing_copy_alone_cannot_confirm_a_sea_view_requirement(description, e
         assert "UNKNOWN_REQUIRED_FEATURE_VISTA_AL_MAR_PLAYA" in result["review"][0]["review_reasons"]
 
 
-def test_image_caption_can_supply_incremental_visual_evidence_for_a_sea_view():
+def test_legacy_image_caption_and_global_verified_flag_cannot_confirm_a_sea_view():
     profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
     candidate = row("captioned", description="Departamento luminoso",
                     image_captions=["Desde la terraza se ve el mar y la playa"],
                     image_captions_verified=True)
     result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
-    assert result["compatible_count"] == 1
-    assert result["compatible"][0]["listing_key"] == "captioned"
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
     assert "mar y la playa" in property_text(candidate)
+
+
+def test_per_photo_automatic_caption_is_a_review_hint_not_confirmation():
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
+    candidate = row("captioned", property_code="17392", description="Departamento luminoso",
+                    image_captions=[{"text": "Desde la terraza se ve el mar y la playa",
+                                     "image_id": "photo-1", "image_sha256": "a" * 64,
+                                     "current_sha256": "a" * 64, "current": True,
+                                     "property_code": "17392", "property_identity": "procasa:17392",
+                                     "review_status": "AUTOMATIC"}],
+                    image_evidence=[{"feature_key": "vista_mar", "value": True,
+                                     "image_id": "photo-1", "image_sha256": "a" * 64,
+                                     "current_sha256": "a" * 64, "current": True,
+                                     "property_code": "17392", "property_identity": "procasa:17392",
+                                     "review_status": "AUTOMATIC"}])
+    result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+    assert result["compatible_count"] == 0
+    assert result["review_count"] == 1
 
 
 def test_unverified_image_caption_is_suggestive_but_not_a_confirmed_sea_view():
@@ -190,11 +208,76 @@ def test_unverified_image_caption_is_suggestive_but_not_a_confirmed_sea_view():
 
 def test_caption_and_listing_contradiction_keeps_sea_view_in_review():
     profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
-    candidate = row("conflict", description="Sin vista al mar",
-                    image_captions=["Vista panorámica hacia la playa"])
+    candidate = row("conflict", property_code="17392", description="Sin vista al mar",
+                    image_captions=[{"text": "Vista panorámica hacia la playa", "image_id": "photo-1",
+                                     "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+                                     "current": True, "property_code": "17392",
+                                     "property_identity": "procasa:17392", "review_status": "AUTOMATIC"}],
+                    image_evidence=[{"feature_key": "vista_mar", "value": True,
+                                     "image_id": "photo-1", "image_sha256": "a" * 64,
+                                     "current_sha256": "a" * 64, "current": True,
+                                     "property_code": "17392", "property_identity": "procasa:17392",
+                                     "review_status": "AUTOMATIC"}])
     result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
     assert result["compatible_count"] == 0
     assert result["review_count"] == 1
+
+
+def test_only_exact_current_photo_evidence_reviewed_for_this_operation_can_confirm_a_view():
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"]}
+    photo_evidence = {"feature_key": "vista_mar", "value": True,
+                      "evidence_id": "manual-review-1", "image_id": "photo-1",
+                      "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+                      "current": True, "property_code": "17392",
+                      "property_identity": "procasa:17392", "listing_key": "sale-key",
+                      "review_status": "CONFIRMED"}
+    confirmed = row("sale-key", property_code="17392", description="Departamento luminoso",
+                    image_evidence=[photo_evidence], visual_features_verified=False)
+    result = LocalPropertyIndex([confirmed]).search(profile, now=NOW)
+    assert result["compatible_count"] == 1
+
+    stale = {**photo_evidence, "current_sha256": "b" * 64}
+    wrong_operation = {**photo_evidence, "listing_key": "procasa:17392:arriendo"}
+    for item in (stale, wrong_operation):
+        candidate = {**confirmed, "listing_key": "sale-key", "image_evidence": [item]}
+        pending = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+        assert pending["compatible_count"] == 0
+        assert pending["review_count"] == 1
+
+
+def test_architecture_variants_keep_mandatory_filters_in_front_of_visual_ranking():
+    class Embedder:
+        def encode(self, texts):
+            import numpy as np
+            return np.array([[1.0, 0.0] for _ in texts])
+
+    class VisualRetriever:
+        def rank(self, query, eligible_rows):
+            assert "over-budget" not in {item["listing_key"] for item in eligible_rows}
+            return {"visual-match": {"score": 0.99, "image_ids": ["photo-1"]},
+                    "over-budget": {"score": 1.0, "image_ids": ["wrong-photo"]}}
+
+    profile = {**PROFILE, "required_features": ["vista al mar/playa"], "query": "vista al mar"}
+    rows = [row("visual-match", description="Departamento luminoso",
+                image_captions=[{"text": "Vista panorámica al mar", "image_id": "photo-1",
+                                 "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+                                 "current": True, "property_code": "17392",
+                                 "property_identity": "procasa:17392", "review_status": "AUTOMATIC"}],
+                property_code="17392", listing_identity="procasa:17392:VENTA"),
+            row("over-budget", price_clp=101_000_000, description="Departamento luminoso")]
+    variants = {
+        "A": LocalPropertyIndex(rows, Embedder(), visual_text=False),
+        "B": LocalPropertyIndex(rows, Embedder(), visual_text=True),
+        "C": LocalPropertyIndex(rows, Embedder(), visual_retriever=VisualRetriever(), visual_text=False),
+        "D": LocalPropertyIndex(rows, Embedder(), visual_retriever=VisualRetriever(), visual_text=True),
+    }
+    for label, index in variants.items():
+        result = index.search(profile, now=NOW)
+        keys = {item["listing_key"] for group in ("compatible", "review") for item in result[group]}
+        assert "over-budget" not in keys, label
+        assert result["excluded"]["OVER_BUDGET"] == 1
+        assert result["review_count"] == 1
+        assert result["mode"] == ("multimodal" if label in {"C", "D"} else "hybrid")
 
 
 @pytest.mark.parametrize(("term", "description", "expected"), [
@@ -446,6 +529,43 @@ def test_new_image_caption_is_added_to_embedding_text_incrementally(tmp_path):
                          [property_text(first_with_caption), property_text(second)], encoder)
     assert len(encoder.calls) == 3
     assert "Vista panorámica hacia la playa" in encoder.calls[-1]
+
+
+def test_rejected_or_stale_photo_captions_do_not_enter_search_text():
+    current = {"text": "Cocina americana visible", "image_id": "photo-1",
+               "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+               "current": True, "property_code": "17392", "property_identity": "procasa:17392"}
+    rejected = {"feature_key": "cocina_abierta", "value": True, "image_id": "photo-1",
+                "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+                "current": True, "review_status": "REJECTED"}
+    candidate = row("caption", property_code="17392", image_captions=[current],
+                    image_evidence=[rejected])
+    assert "cocina americana" not in property_text(candidate)
+    stale = {**current, "current_sha256": "b" * 64}
+    assert "cocina americana" not in property_text({**candidate, "image_captions": [stale], "image_evidence": []})
+
+
+@pytest.mark.parametrize(("feature", "feature_key"), [
+    ("cocina americana", "cocina_abierta"),
+    ("cocina independiente", "cocina_independiente"),
+    ("patio", "patio_visible"),
+    ("balcón", "balcon_visible"),
+    ("ventanales amplios", "ventanales_amplios"),
+    ("vista a áreas verdes", "vista_areas_verdes"),
+    ("espacio de trabajo", "espacio_trabajo_visible"),
+])
+def test_confirmed_photo_feature_aliases_are_normalized_without_global_flags(feature, feature_key):
+    profile = {**PROFILE, "required_features": [feature]}
+    candidate = row("photo-match", property_code="17392",
+                    image_evidence=[{"feature_key": feature_key, "value": True,
+                                     "evidence_id": "human-1", "image_id": "photo-1",
+                                     "image_sha256": "a" * 64, "current_sha256": "a" * 64,
+                                     "current": True, "property_code": "17392",
+                                     "property_identity": "procasa:17392",
+                                     "listing_key": "photo-match", "review_status": "CONFIRMED"}],
+                    visual_features_verified=False)
+    result = LocalPropertyIndex([candidate]).search(profile, now=NOW)
+    assert result["compatible_count"] == 1
 
 def test_cache_namespace_needs_immutable_revision():
     from chatbot.local_embedding_cache import model_namespace

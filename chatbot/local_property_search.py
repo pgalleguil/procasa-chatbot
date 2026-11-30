@@ -10,6 +10,7 @@ import math
 import re
 import unicodedata
 from datetime import datetime, timezone
+from chatbot.local_property_multimodal import FEATURE_ALIASES
 
 ATTRIBUTES = ("bedrooms", "bathrooms", "parking", "usable_surface_m2", "total_surface_m2", "storage")
 SOURCE_PRIORITY_ORDER = (
@@ -249,11 +250,45 @@ def property_text(row):
         features = " ".join(f"{k} {v}" for k, v in features.items())
     elif isinstance(features, (list, tuple, set)):
         features = " ".join(str(v) for v in features)
-    image_captions = public_value(row.get("image_captions") or [])
+    image_captions = public_value(row.get("visual_summary") or row.get("image_captions") or [])
     if isinstance(image_captions, dict):
-        image_captions = " ".join(f"{key} {value}" for key, value in image_captions.items())
-    elif isinstance(image_captions, (list, tuple, set)):
-        image_captions = " ".join(str(value) for value in image_captions)
+        image_captions = list(image_captions.values())
+    if isinstance(image_captions, (list, tuple, set)):
+        clean_captions, seen_captions = [], set()
+        current_code = str(row.get("property_code") or "")
+        raw_image_evidence = row.get("image_evidence")
+        raw_image_evidence = raw_image_evidence if isinstance(raw_image_evidence, (list, tuple)) else []
+        rejected_image_ids = {str(item.get("image_id")) for item in raw_image_evidence
+                              if isinstance(item, dict) and item.get("image_id")
+                              and item.get("current") is True
+                              and item.get("image_sha256") == item.get("current_sha256")
+                              and (item.get("review_status") in {"REJECTED", "INDETERMINATE"}
+                                   or item.get("review_status") == "CONFIRMED"
+                                   and item.get("value") is False)}
+        for value in image_captions:
+            if isinstance(value, dict):
+                caption = value
+                if caption.get("image_id"):
+                    if (caption.get("current") is not True
+                            or not caption.get("image_sha256")
+                            or caption.get("image_sha256") != caption.get("current_sha256")
+                            or str(caption.get("property_code") or "") != current_code
+                            or caption.get("property_identity") != f"procasa:{current_code}"
+                            or str(caption.get("image_id")) in rejected_image_ids):
+                        continue
+                value = caption.get("text") or caption.get("description") or caption.get("caption")
+            if not isinstance(value, str):
+                continue
+            normalized = " ".join(value.split())
+            identity = fold(normalized)
+            if normalized and identity not in seen_captions:
+                seen_captions.add(identity)
+                clean_captions.append(normalized)
+            if len(clean_captions) >= 12:
+                break
+        image_captions = " ".join(clean_captions)
+    elif isinstance(image_captions, str):
+        image_captions = " ".join(image_captions.split())[:3000]
     return " ".join(public_text(v) for v in (
         row.get("property_type"), row.get("commune"), row.get("title"),
         row.get("description"), row.get("search_text"),
@@ -490,18 +525,110 @@ def _view_text_evidence(text):
 def _listing_view_evidence(row):
     listing = dict(row)
     listing.pop("image_captions", None)
+    listing.pop("visual_summary", None)
+    listing.pop("image_evidence", None)
     listing.pop("visual_features", None)
     return _view_text_evidence(property_text(listing))
 
 
-def _image_caption_view_evidence(row):
+def _exact_confirmed_image_features(row, aliases):
+    """Only current, property-bound and individually reviewed photo evidence."""
+    code = str(row.get("property_code") or "").strip()
+    listing_key = str(row.get("listing_key") or "").strip()
+    property_identity = f"procasa:{code}" if code else ""
+    expected = {fold(key).replace("_", " ") for key in aliases}
+    values, evidence_ids = [], []
+    evidence = row.get("image_evidence") or []
+    if not isinstance(evidence, (list, tuple)):
+        return values, evidence_ids
+    for item in evidence:
+        if not isinstance(item, dict) or fold(item.get("feature_key")).replace("_", " ") not in expected:
+            continue
+        if (not code or str(item.get("property_code") or "") != code
+                or str(item.get("property_identity") or "") != property_identity
+                or item.get("current") is not True
+                or not item.get("image_id")
+                or not re.fullmatch(r"[a-fA-F0-9]{64}", str(item.get("image_sha256") or ""))
+                or item.get("image_sha256") != item.get("current_sha256")
+                or (item.get("listing_key") and item.get("listing_key") not in {listing_key, property_identity})
+                or item.get("review_status") != "CONFIRMED"):
+            continue
+        if isinstance(item.get("value"), bool):
+            values.append(item["value"])
+            evidence_ids.append(str(item.get("evidence_id") or ""))
+    return values, evidence_ids
+
+
+def _current_image_caption_texts(row, feature_keys=(), *, require_provenance=False):
     captions = row.get("image_captions") or []
     if isinstance(captions, str):
         captions = [captions]
     elif isinstance(captions, dict):
-        captions = [" ".join(f"{key} {value}" for key, value in captions.items())]
-    values = [evidence for caption in captions if isinstance(caption, str)
-              if (evidence := _view_text_evidence(caption)) is not None]
+        captions = [captions]
+    if not isinstance(captions, (list, tuple, set)):
+        return []
+    code = str(row.get("property_code") or "")
+    rejected = {}
+    evidence = row.get("image_evidence") or []
+    if isinstance(evidence, (list, tuple)):
+        for item in evidence:
+            if not isinstance(item, dict) or item.get("feature_key") not in feature_keys:
+                continue
+            if (item.get("current") is True and item.get("image_sha256")
+                    and item.get("image_sha256") == item.get("current_sha256")
+                    and (item.get("review_status") in {"REJECTED", "INDETERMINATE"}
+                         or item.get("review_status") == "CONFIRMED" and item.get("value") is False)):
+                rejected.setdefault(item.get("image_id"), set()).add(item.get("feature_key"))
+    output = []
+    for caption in captions:
+        if isinstance(caption, str):
+            if require_provenance:
+                continue
+            text = caption  # Legacy caption: retrieval hint only, never proof.
+        elif isinstance(caption, dict):
+            if (caption.get("current") is not True or not caption.get("image_id")
+                    or not caption.get("image_sha256")
+                    or caption.get("image_sha256") != caption.get("current_sha256")
+                    or str(caption.get("property_code") or "") != code
+                    or caption.get("property_identity") != f"procasa:{code}"
+                    or rejected.get(caption.get("image_id"), set()) & set(feature_keys)):
+                continue
+            text = caption.get("text") or caption.get("description") or caption.get("caption")
+        else:
+            continue
+        if isinstance(text, str) and text.strip() and text not in output:
+            output.append(text)
+    return output
+
+
+def _automatic_image_feature_support(row, term):
+    """Automatic visual support is for retrieval/review, never confirmation."""
+    normalized = fold(term).replace("_", " ")
+    feature_keys = set(FEATURE_ALIASES.get(normalized, set()))
+    if normalized in {fold(value).replace("_", " ") for value in _VIEW_ALIASES}:
+        feature_keys.update(FEATURE_ALIASES.get("vista al mar/playa", set()))
+        if _image_caption_view_evidence(row) is True:
+            return True
+    evidence = row.get("image_evidence") or []
+    if isinstance(evidence, (list, tuple)):
+        for item in evidence:
+            if (isinstance(item, dict) and item.get("review_status") == "AUTOMATIC"
+                    and item.get("feature_key") in feature_keys and item.get("value") is True
+                    and item.get("current") is True
+                    and item.get("image_sha256") == item.get("current_sha256")
+                    and item.get("property_code") == str(row.get("property_code") or "")
+                    and item.get("property_identity") == f"procasa:{row.get('property_code')}"):
+                return True
+    captions = _current_image_caption_texts(row, feature_keys, require_provenance=True)
+    text = " ".join(captions)
+    return _feature_text_evidence(text, term) is True
+
+
+def _image_caption_view_evidence(row):
+    keys = FEATURE_ALIASES.get("vista al mar/playa", {"vista_mar", "vista_playa"})
+    captions = _current_image_caption_texts(row, keys, require_provenance=True)
+    values = [evidence for caption in captions
+              if (evidence := _view_text_evidence(caption)) is True]
     known = set(values)
     return next(iter(known)) if len(known) == 1 else None
 
@@ -515,48 +642,14 @@ def _view_feature_evidence(row):
     """
     aliases = {fold(value).replace("_", " ") for value in _VIEW_ALIASES}
     values = []
-    true_values = {"true", "yes", "si", "incluida", "incluido", "tiene", "visible"}
-    false_values = {"false", "no", "sin", "no tiene", "no incluye", "no visible"}
-    visual_verified = (row.get("image_captions_verified") is True
-                       or row.get("visual_features_verified") is True)
     caption_evidence = _image_caption_view_evidence(row)
     listing_evidence = _listing_view_evidence(row)
-    if not visual_verified and caption_evidence is not None:
-        # A machine caption that conflicts with listing copy is unresolved, not
-        # enough to either confirm or reject the requested view.
-        if listing_evidence is not None and listing_evidence != caption_evidence:
-            return None
-    for source in ((row.get("visual_features") or {},) if visual_verified else ()):
-        if isinstance(source, dict):
-            for key, value in source.items():
-                if fold(key).replace("_", " ") not in aliases:
-                    continue
-                if isinstance(value, bool):
-                    values.append(value)
-                elif isinstance(value, (int, float)) and not isinstance(value, bool) and value in (0, 1):
-                    values.append(bool(value))
-                elif isinstance(value, str):
-                    normalized = fold(value)
-                    if normalized in true_values:
-                        values.append(True)
-                    elif normalized in false_values:
-                        values.append(False)
-                    else:
-                        evidence = _view_text_evidence(value)
-                        if evidence is not None:
-                            values.append(evidence)
-        elif isinstance(source, (list, tuple, set)):
-            for item in source:
-                normalized = fold(item).replace("_", " ")
-                if normalized in aliases:
-                    values.append(True)
-                else:
-                    evidence = _view_text_evidence(item)
-                    if evidence is not None:
-                        values.append(evidence)
-    if visual_verified:
-        if caption_evidence is not None:
-            values.append(caption_evidence)
+    confirmed, _ids = _exact_confirmed_image_features(
+        row, FEATURE_ALIASES.get("vista al mar/playa", {"vista_mar", "vista_playa"}))
+    values.extend(value for value in confirmed if value is True)
+    if caption_evidence is not None and listing_evidence is not None and caption_evidence != listing_evidence:
+        # A machine caption and ad copy disagree; neither can approve the other.
+        return None
     # An explicit denial in listing data is useful negative evidence. A positive
     # listing claim alone remains unknown until imagery supplies corroboration.
     if listing_evidence is False:
@@ -647,7 +740,23 @@ def _feature_evidence(row, term):
     known = _structured_feature(row, term)
     if known is not None:
         return known
-    return _feature_text_evidence(property_text(row), term)
+    normalized_term = fold(term).replace("_", " ")
+    feature_aliases = FEATURE_ALIASES.get(normalized_term)
+    listing = dict(row)
+    listing.pop("image_captions", None)
+    listing.pop("visual_summary", None)
+    listing.pop("image_evidence", None)
+    listing.pop("visual_features", None)
+    listing_evidence = _feature_text_evidence(property_text(listing), term)
+    if feature_aliases:
+        confirmed, _ids = _exact_confirmed_image_features(row, feature_aliases)
+        confirmed_true = [value for value in confirmed if value is True]
+        if listing_evidence is False and confirmed_true:
+            return None
+        if listing_evidence is not None:
+            return listing_evidence
+        return True if confirmed_true else None
+    return listing_evidence
 
 
 def _near_metro_evidence(row):
@@ -904,18 +1013,22 @@ def validate_profile(profile):
 
 class LocalPropertyIndex:
     def __init__(self, rows, embedder=None, *, cache=None, reranker=None, rerank_pool=50,
-                 embedding_progress=None):
+                 embedding_progress=None, visual_retriever=None, visual_text=True):
         self.rows = list(rows)
         keys = [r.get("listing_key") for r in self.rows]
         if any(not isinstance(k, str) or not k for k in keys) or len(set(keys)) != len(keys):
             raise ValueError("unique listing_key required")
-        self.texts = [property_text(r) for r in self.rows]
+        self.visual_text = bool(visual_text)
+        self.texts = [property_text(r if self.visual_text else
+                                    {**r, "image_captions": [], "visual_summary": ""})
+                      for r in self.rows]
         self.counts = [Counter(tokens(t)) for t in self.texts]
         self.lengths = [sum(c.values()) for c in self.counts]
         self.avglen = max(1, sum(self.lengths) / max(1, len(self.rows)))
         self.df = Counter(word for counts in self.counts for word in counts)
         self.embedder = embedder
         self.reranker = reranker
+        self.visual_retriever = visual_retriever
         if not isinstance(rerank_pool, int) or not 1 <= rerank_pool <= 500:
             raise ValueError("rerank_pool must be 1..500")
         self.rerank_pool = rerank_pool
@@ -957,6 +1070,32 @@ class LocalPropertyIndex:
                 if not math.isfinite(dense):
                     raise ValueError("nonfinite embedding similarity")
             eligible.append((i, state, reasons, lexical, dense))
+        visual_hits = {}
+        if self.visual_retriever and terms and eligible:
+            raw_visual_hits = self.visual_retriever.rank(
+                profile_text(profile), [self.rows[item[0]] for item in eligible]) or {}
+            if not isinstance(raw_visual_hits, dict):
+                raise ValueError("visual retriever returned an invalid result mapping")
+            eligible_keys_for_visual = {self.rows[item[0]]["listing_key"] for item in eligible}
+            for key, hit in raw_visual_hits.items():
+                if key not in eligible_keys_for_visual:
+                    continue
+                if not isinstance(hit, dict):
+                    raise ValueError("visual retriever returned an invalid property result")
+                try:
+                    score = float(hit.get("score"))
+                except (TypeError, ValueError):
+                    raise ValueError("visual retriever returned an invalid similarity")
+                image_ids = hit.get("image_ids") or []
+                if (not math.isfinite(score) or not -1.00001 <= score <= 1.00001
+                        or not isinstance(image_ids, (list, tuple)) or len(image_ids) > 5
+                        or any(not isinstance(image_id, str) or not image_id for image_id in image_ids)):
+                    raise ValueError("visual retriever returned invalid image evidence")
+                visual_hits[key] = {"score": score, "image_ids": list(dict.fromkeys(image_ids))}
+        eligible_keys = {self.rows[item[0]]["listing_key"] for item in eligible}
+        visual_order = sorted((key for key in visual_hits if key in eligible_keys),
+                              key=lambda key: (-float(visual_hits[key].get("score", -math.inf)), key))
+        visual_rank = {key: rank for rank, key in enumerate(visual_order, 1)}
         # Reciprocal rank fusion: no incompatible listing can win on similarity.
         lex_order = sorted((x for x in eligible if x[3] > 0), key=lambda x: (-x[3], self.rows[x[0]]["listing_key"]))
         lex_rank = {x[0]: rank for rank, x in enumerate(lex_order, 1)}
@@ -965,12 +1104,18 @@ class LocalPropertyIndex:
         groups = {"compatible": [], "review": []}
         for i, state, reasons, lexical, dense in eligible:
             row = self.rows[i]
-            score = (1 / (60 + lex_rank[i]) if i in lex_rank else 0) + (1 / (60 + dense_rank[i]) if i in dense_rank else 0)
+            key = row["listing_key"]
+            score = ((1 / (60 + lex_rank[i]) if i in lex_rank else 0)
+                     + (1 / (60 + dense_rank[i]) if i in dense_rank else 0)
+                     + (1 / (60 + visual_rank[key]) if key in visual_rank else 0))
             feature_evidence_count = sum(_feature_evidence(row, term) is True
                                          for term in profile.get("required_features", []))
             feature_evidence_count += sum(_feature_evidence(row, term) is False
                                           for term in profile.get("excluded_features", []))
-            groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
+            hit = visual_hits.get(key) or {}
+            groups[state].append({"listing_key": key, "source_type": row.get("source_type"),
+                "property_code": row.get("property_code"),
+                "listing_identity": row.get("listing_identity"),
                 "source_group": property_source_group(row),
                 "feature_evidence_count": feature_evidence_count,
                 "internal_availability_state": row.get("internal_availability_state", row.get("availability_state")),
@@ -996,7 +1141,9 @@ class LocalPropertyIndex:
                 "features": public_value(row.get("features") or {}),
                 "source_portal": public_text(row.get("source_portal")),
                 "source_updated_at": row.get("source_updated_at"),
-                "score": score, "bm25": lexical, "cosine": dense, "review_reasons": reasons})
+                "score": score, "bm25": lexical, "cosine": dense,
+                "visual_score": hit.get("score"), "visual_images": list(hit.get("image_ids") or []),
+                "visual_rank": visual_rank.get(key), "review_reasons": reasons})
         for group in groups.values():
             source_order = {key: index for index, key in enumerate(
                 profile.get("source_order", SOURCE_PRIORITY_ORDER))}
@@ -1015,12 +1162,24 @@ class LocalPropertyIndex:
                     raise ValueError("invalid reranker scores")
                 for item, score in zip(head, scores):
                     item["reranker_score"] = float(score)
-                head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
-                                         -x["feature_evidence_count"],
-                                         -x["reranker_score"], -x["score"], x["listing_key"]))
+                if visual_rank:
+                    reranked = sorted(head, key=lambda x: (-x["reranker_score"], x["listing_key"]))
+                    rerank_positions = {item["listing_key"]: rank for rank, item in enumerate(reranked, 1)}
+                    for item in head:
+                        # Rank fusion avoids adding raw scores from incompatible
+                        # embedding, visual and Cross-Encoder scales.
+                        item["score"] += 1 / (60 + rerank_positions[item["listing_key"]])
+                    head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                             -x["feature_evidence_count"], -x["score"], x["listing_key"]))
+                else:
+                    head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                             -x["feature_evidence_count"],
+                                             -x["reranker_score"], -x["score"], x["listing_key"]))
                 group[:len(head)] = head
-        return {"mode": "hybrid" if query_vector is not None else "lexical",
+        return {"mode": ("multimodal" if visual_rank else
+                          "hybrid" if query_vector is not None else "lexical"),
                 "reranked": self.reranker is not None and bool(terms),
+                "visual_retrieval": bool(visual_rank),
                 "scanned": len(self.rows), "excluded": dict(rejected),
                 "compatible_count": len(groups["compatible"]), "review_count": len(groups["review"]),
                 "compatible": groups["compatible"][:limit], "review": groups["review"][:limit]}

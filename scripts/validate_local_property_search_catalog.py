@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from owner_portal.property_media import _valid_image_url
+
 SAFE_FIELDS = {
     "listing_key", "property_code", "source_type", "source_portal", "operation",
     "property_type", "commune", "region", "sector", "neighborhood", "neighbourhood",
@@ -74,10 +76,10 @@ def validate_catalog(path: Path):
                                       or not math.isfinite(value) or value < 0):
                 raise ValueError(f"ficha {index + 1}: {field} inválido")
         photos = row.get("photos", [])
-        invalid_photo = not isinstance(photos, list) or len(photos) > 6
+        invalid_photo = not isinstance(photos, list) or len(photos) > 500
         if not invalid_photo:
             for photo in photos:
-                if not isinstance(photo, str) or not photo.startswith("https://") or EMAIL.search(photo) or PHONE.search(photo):
+                if not isinstance(photo, str) or not _valid_image_url(photo) or EMAIL.search(photo) or PHONE.search(photo):
                     invalid_photo = True
                     break
                 try:

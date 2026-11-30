@@ -379,6 +379,91 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert server.should_exit is True
 
 
+def _wait_for_startup(client, runtime):
+    load_jobs = [job["job_id"] for job in runtime.jobs.values() if job["kind"] == "load"]
+    assert len(load_jobs) == 1
+    for _ in range(100):
+        status = client.get("/api/status").json()
+        job = client.get(f"/api/jobs/{load_jobs[0]}").json()
+        if status["ready"] and job["status"] == "done":
+            return status, job
+        time.sleep(.01)
+    raise AssertionError({"status": status, "job": job})
+
+
+def test_application_start_syncs_prop360_readonly_before_loading_catalog(tmp_path, monkeypatch):
+    from chatbot import local_procasa_catalog
+    events = []
+    report = {"state": "COMPLETED", "read_count": 2, "new_properties": 1,
+              "updated_properties": 1, "conflicts": 0}
+    def readonly_sync(path, **kwargs):
+        events.append(("sync", str(path), kwargs.get("uf_conversion")))
+        return report
+    monkeypatch.setattr(local_procasa_catalog, "sync_from_mongo", readonly_sync)
+    monkeypatch.setenv("MONGODB_READONLY_URI", "mongodb://readonly-test-placeholder")
+    monkeypatch.setenv("MONGO_URI", "mongodb://admin-must-not-be-used")
+    engine = FakeEngine()
+    engine.args.catalog = tmp_path / "catalog_operativo.db"
+    engine.args.procasa_sync_on_start = True
+    original_reload = engine.reload
+    def ordered_reload(progress=None):
+        events.append(("load",))
+        return original_reload(progress)
+    engine.reload = ordered_reload
+    app = create_app(engine, tmp_path / "history.sqlite", testing=True)
+    app.state.runtime._gpu_status = lambda: None
+    with TestClient(app) as client:
+        status, job = _wait_for_startup(client, app.state.runtime)
+        assert [item[0] for item in events] == ["sync", "load"]
+        assert status["ready"] is True
+        assert status["catalog_sync_state"] == "SYNCED"
+        assert status["catalog_sync_warning"] is None
+        assert status["catalog_sync_report"] == report
+        assert status["procasa_sync_on_start"] is True
+        assert job["status"] == "done"
+
+
+def test_startup_without_readonly_uri_loads_local_catalog_and_shows_warning(tmp_path, monkeypatch):
+    from chatbot import local_procasa_catalog
+    monkeypatch.delenv("MONGODB_READONLY_URI", raising=False)
+    monkeypatch.setenv("MONGO_URI", "mongodb://admin-must-not-be-used")
+    def forbidden_sync(*args, **kwargs):
+        raise AssertionError("No debe llamar a Mongo con MONGO_URI ni sin credencial de solo lectura")
+    monkeypatch.setattr(local_procasa_catalog, "sync_from_mongo", forbidden_sync)
+    engine = FakeEngine()
+    engine.args.catalog = tmp_path / "catalog_operativo.db"
+    engine.args.procasa_sync_on_start = True
+    app = create_app(engine, tmp_path / "history.sqlite", testing=True)
+    app.state.runtime._gpu_status = lambda: None
+    with TestClient(app) as client:
+        status, job = _wait_for_startup(client, app.state.runtime)
+        assert status["ready"] is True
+        assert status["catalog_sync_state"] == "NOT_CONFIGURED"
+        assert "MONGODB_READONLY_URI" in status["catalog_sync_warning"]
+        assert "MONGO_URI" in status["catalog_sync_warning"]
+        assert status["models_loaded"] is True
+        assert job["status"] == "done"
+
+
+def test_startup_sync_failure_is_visible_and_uses_existing_sqlite_snapshot(tmp_path, monkeypatch):
+    from chatbot import local_procasa_catalog
+    monkeypatch.setenv("MONGODB_READONLY_URI", "mongodb://readonly-test-placeholder")
+    monkeypatch.setattr(local_procasa_catalog, "sync_from_mongo",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("timeout de lectura")))
+    engine = FakeEngine()
+    engine.args.catalog = tmp_path / "catalog_operativo.db"
+    engine.args.procasa_sync_on_start = True
+    app = create_app(engine, tmp_path / "history.sqlite", testing=True)
+    app.state.runtime._gpu_status = lambda: None
+    with TestClient(app) as client:
+        status, job = _wait_for_startup(client, app.state.runtime)
+        assert status["ready"] is True
+        assert status["catalog_sync_state"] == "FAILED"
+        assert "timeout de lectura" in status["catalog_sync_warning"]
+        assert status["rows"] == len(ROWS)
+        assert job["status"] == "done"
+
+
 def test_procasa_sync_requires_sqlite_path_and_never_falls_back_to_mongo_uri(tmp_path, monkeypatch):
     catalog = tmp_path / "legacy.json"
     catalog.write_text("[]", encoding="utf-8")

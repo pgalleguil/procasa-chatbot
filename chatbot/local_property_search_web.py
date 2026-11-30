@@ -596,6 +596,7 @@ class SearchRuntime:
         self.uf_conversion = getattr(engine.args, "uf_conversion", None)
         self.archive_path = getattr(engine.args, "archive_path", None)
         self.minimum_alternatives = max(1, min(20, int(getattr(engine.args, "minimum_alternatives", 5))))
+        self.procasa_sync_on_start = bool(getattr(engine.args, "procasa_sync_on_start", False))
         self._yapo_cancel: dict[str, threading.Event] = {}
         self.demand.recover_interrupted_jobs()
         self.lock = threading.RLock()
@@ -603,6 +604,8 @@ class SearchRuntime:
             "phase": "starting", "percent": 0, "message": "Preparando el buscador local…",
             "ready": False, "rows": 0, "device": getattr(engine.args, "device", "cuda"),
             "gpu": "Pendiente de comprobación", "error": None,
+            "catalog_sync_state": "PENDING", "catalog_sync_warning": None,
+            "catalog_sync_attempted_at": None, "catalog_sync_report": None,
         }
         self.jobs: dict[str, dict[str, Any]] = {}
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local-property-search")
@@ -678,8 +681,62 @@ class SearchRuntime:
 
     def start(self):
         if self.status["phase"] in {"starting", "error"}:
-            return self._queue_job("load", self._load_catalog)
+            return self._queue_job("load", self._startup_load)
         return None
+
+    def _startup_load(self):
+        """Refresh Prop360 on launch with the verified read-only role, then load SQLite."""
+        attempted_at = datetime.now(timezone.utc).isoformat()
+        sync_state, sync_warning, sync_report = "DISABLED", None, None
+        if self.procasa_sync_on_start:
+            catalog_path = Path(getattr(self.engine.args, "catalog", ""))
+            if catalog_path.suffix.casefold() not in {".db", ".sqlite", ".sqlite3"}:
+                sync_state = "SKIPPED_UNSUPPORTED_CATALOG"
+                sync_warning = "La sincronización al iniciar requiere el catálogo SQLite operativo."
+            elif not os.environ.get("MONGODB_READONLY_URI"):
+                sync_state = "NOT_CONFIGURED"
+                sync_warning = ("MONGODB_READONLY_URI no está configurada; no se consultó MongoDB ni se usó MONGO_URI. "
+                                "Se cargará la última copia local SQLite.")
+            else:
+                with self.lock:
+                    self.status.update({"phase": "syncing_catalog", "percent": 0, "ready": False,
+                                        "message": "Actualizando la cartera desde Prop360 con acceso de solo lectura…",
+                                        "catalog_sync_attempted_at": attempted_at})
+                try:
+                    from chatbot.local_procasa_catalog import sync_from_mongo
+                    sync_report = sync_from_mongo(catalog_path, uf_conversion=self.uf_conversion)
+                    sync_state = "SYNCED"
+                except Exception as exc:
+                    sync_state = "FAILED"
+                    safe_error = re.sub(r"(mongodb(?:\+srv)?://)[^/\s@]+@", r"\1***@", str(exc), flags=re.I)
+                    sync_warning = ("No se pudo sincronizar Prop360 en modo de solo lectura: "
+                                    + public_text(safe_error)[:500]
+                                    + ". Se cargará la última copia local SQLite.")
+                    with self.lock:
+                        self.status.update({"phase": "loading", "percent": 1, "ready": False,
+                                            "message": sync_warning})
+            with self.lock:
+                self.status.update({"catalog_sync_state": sync_state,
+                                    "catalog_sync_warning": sync_warning,
+                                    "catalog_sync_attempted_at": attempted_at,
+                                    "catalog_sync_report": sync_report})
+        else:
+            sync_state = "DISABLED"
+            sync_warning = ("La sincronización automática al iniciar está desactivada en la configuración; "
+                            "se usa la copia local SQLite.")
+            with self.lock:
+                self.status.update({"catalog_sync_state": sync_state,
+                                    "catalog_sync_warning": sync_warning,
+                                    "catalog_sync_attempted_at": attempted_at})
+
+        loaded = self._load_catalog()
+        with self.lock:
+            if sync_state == "SYNCED":
+                self.status["message"] = "Cartera Prop360 sincronizada · buscador local listo"
+            elif sync_warning:
+                self.status["message"] = "Buscador listo con la última copia local; actualización de cartera pendiente."
+        return {"catalog_sync_state": sync_state, "catalog_sync_warning": sync_warning,
+                "catalog_sync_report": sync_report, "catalog": loaded}
 
     def _queue_job(self, kind: str, function, *args):
         job_id = uuid.uuid4().hex
@@ -1137,6 +1194,7 @@ class SearchRuntime:
 def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = False) -> FastAPI:
     verification_path = getattr(engine.args, "verification", None)
     runtime = SearchRuntime(engine, history_path, verification_path)
+    runtime.procasa_sync_on_start = bool(getattr(engine.args, "procasa_sync_on_start", not testing))
     @asynccontextmanager
     async def lifespan(_app):
         runtime.start()
@@ -1203,6 +1261,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
                     "demand_store": runtime.demand.stats(),
                     "minimum_alternatives": runtime.minimum_alternatives,
                     "yapo_enabled": runtime.yapo_enabled,
+                    "procasa_sync_on_start": runtime.procasa_sync_on_start,
                     "procasa_readonly_sync_configured": bool(os.environ.get("MONGODB_READONLY_URI")),
                     "catalog": {"path": str(Path(engine_args.catalog).resolve()) if engine_args and getattr(engine_args, "catalog", None) else None,
                                 "source": catalog_report.get("source"),
@@ -1405,7 +1464,20 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
 
         def sync_and_reload():
             from chatbot.local_procasa_catalog import sync_from_mongo
-            report = sync_from_mongo(catalog_path, uf_conversion=runtime.uf_conversion)
+            try:
+                report = sync_from_mongo(catalog_path, uf_conversion=runtime.uf_conversion)
+            except Exception as exc:
+                safe_error = re.sub(r"(mongodb(?:\+srv)?://)[^/\s@]+@", r"\1***@", str(exc), flags=re.I)
+                with runtime.lock:
+                    runtime.status.update({"catalog_sync_state": "FAILED",
+                                           "catalog_sync_warning": "Falló la actualización manual de Prop360: "
+                                           + public_text(safe_error)[:500],
+                                           "catalog_sync_attempted_at": datetime.now(timezone.utc).isoformat()})
+                raise
+            with runtime.lock:
+                runtime.status.update({"catalog_sync_state": "SYNCED", "catalog_sync_warning": None,
+                                       "catalog_sync_attempted_at": datetime.now(timezone.utc).isoformat(),
+                                       "catalog_sync_report": report})
             loaded = runtime._load_catalog()
             return {"sync": report, "reload": loaded}
 

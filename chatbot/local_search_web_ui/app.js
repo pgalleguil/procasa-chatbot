@@ -51,6 +51,14 @@
     const ageText = catalog.age_hours === null || catalog.age_hours === undefined ? "" : ` · ${catalog.age_hours} h de antigüedad`;
     $("#catalog-info").textContent = `${state.facets.rows.toLocaleString("es-CL")} fichas · ${catalog.source || "origen local no informado"} · ${syncDate}${ageText}`;
     $("#catalog-info").title = catalog.path || "";
+    const warning = $("#catalog-warning");
+    if (status.catalog_sync_warning) {
+      warning.textContent = `La cartera no se actualizó desde Prop360 al iniciar. ${status.catalog_sync_warning} Se están mostrando ${syncDate}${ageText}.`;
+      warning.classList.remove("hidden");
+    } else {
+      warning.textContent = "";
+      warning.classList.add("hidden");
+    }
     const uf = status.uf_conversion;
     $("#uf-info").textContent = uf ? `UF SII: $${Math.round(uf.rate).toLocaleString("es-CL")} · ${uf.date}` : "UF SII: no disponible hoy";
     await loadVerificationSummary();

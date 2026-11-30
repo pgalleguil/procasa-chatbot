@@ -29,6 +29,7 @@ def app_args(catalog: Path, cache: Path, history: Path, device: str, verificatio
         catalog=catalog, cache=cache, history=history, verification=verification,
         demand_path=demand, archive_path=RESULTS / "property_catalog_archive_v2.sqlite",
         operational_search=True, minimum_alternatives=int(demand_config.get("minimum_alternatives", 5)),
+        procasa_sync_on_start=bool(demand_config.get("procasa_sync_on_start", True)),
         coverage_ttl_hours=int(demand_config.get("coverage_ttl_hours", 24)),
         reverify_hours=int(demand_config.get("reverify_hours", 24)),
         yapo_enabled=bool(demand_config.get("yapo_enabled", False)),
@@ -116,7 +117,8 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    demand_config = {"minimum_alternatives": 5, "coverage_ttl_hours": 24, "reverify_hours": 24,
+    demand_config = {"minimum_alternatives": 5, "procasa_sync_on_start": True,
+        "coverage_ttl_hours": 24, "reverify_hours": 24,
         "procasa_source_max_age_days": 180,
         "yapo_enabled": False, "yapo_max_results": 30, "yapo_max_pages": 2,
         "yapo_max_seconds": 600, "yapo_max_attempts": 2}

@@ -299,6 +299,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     uncertain = False
     new_customer = False
     latest_evidence = prior.get("intent_evidence_provider_ids", [])
+    last_turn_intent = prior.get("last_turn_intent", intent)
     request = deepcopy(prior.get("latest_important_request"))
     watermark = prior.get("last_customer_at")
     status_before_latest = search_status
@@ -353,6 +354,9 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
         neutral = current == "NO_SIGNAL" and bool(re.fullmatch(
             r"(?:hola|buenos dias|buenas tardes|buenas noches|gracias|muchas gracias|genial|perfecto|ok|okay|listo|de acuerdo|saludos|entendido|dale)(?:[ ,.!]+(?:gracias|muchas gracias|saludos|perfecto|genial))*[ .!]*",
             _plain(m["content"])))
+        last_turn_intent = current
+        # An old intent without a verified evidence pointer cannot survive a new turn.
+        neutral = neutral and bool(latest_evidence)
         if not neutral:
             intent = current
         if current in IMPORTANT_CUSTOMER_REQUESTS:
@@ -407,6 +411,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
                     verification = "failed"
         if accepted:
             intent = candidate
+            last_turn_intent = candidate
             decision = "verified_model" if requires_check else "grounded_model"
             latest_evidence = [last_customer["provider_message_id"]]
             model_disagrees = False
@@ -479,7 +484,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
         intent, request, contact["important_request_pending"], needs_review
     )
     return {
-        "version": VERSION, "intent": intent, "search_status": search_status,
+        "version": VERSION, "intent": intent, "last_turn_intent": last_turn_intent, "search_status": search_status,
         "search": state.get("needs", {}).get("DEMAND", {}),
         "needs": state.get("needs", {}), "field_evidence": state.get("field_evidence", {}),
         "contact_permission": "OPTED_OUT" if opted_out else "UNKNOWN",

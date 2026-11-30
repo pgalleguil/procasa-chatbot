@@ -742,6 +742,55 @@ def _publisher_more_ads_evidence(extracted: dict[str, Any]) -> list[dict[str, An
     }]
 
 
+def _diverse_profile_property_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+    """Corroborate probable brokerage from diverse ads on the exact seller profile.
+
+    Observed ad IDs are not necessarily distinct properties or active listings.
+    Require multiple distinct titles and locations, not just a raw ad count;
+    this remains a heuristic requiring review, never confirmed brokerage.
+    """
+    profile = extracted.get("publisher_profile_context") or {}
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
+    current_id = str(extracted.get("listing_id") or "").strip()
+    if not isinstance(profile, dict) or not profile_id or not current_id:
+        return []
+    if (str(profile.get("seller_profile_id") or "") != profile_id
+            or profile.get("status") != "OBSERVED"
+            or profile.get("enumeration_scope") != "exact_seller_profile_page"):
+        return []
+    by_id = {}
+    for item in profile.get("observed_listings") or []:
+        if not isinstance(item, dict):
+            continue
+        ad_id = str(item.get("listing_id") or "").strip()
+        title = normalize_text(str(item.get("title") or "")).strip()
+        location = normalize_text(str(item.get("comuna") or "")).strip()
+        if ad_id.isdigit() and title and location:
+            by_id.setdefault(ad_id, (title, location))
+    if current_id not in by_id:
+        return []
+    if (len(by_id) < 3 or len({title for title, _ in by_id.values()}) < 3
+            or len({location for _, location in by_id.values()}) < 2):
+        return []
+    return [{
+        "evidence_id": f"PROFILE_DIVERSE_PROPERTY_ADS:{profile_id}",
+        "rule_id": "PROFILE_DIVERSE_PROPERTY_ADS",
+        "family": "publisher_linked_listing_activity",
+        "field": "publisher_profile_context",
+        "fragment": (
+            f"Perfil Yapo {profile_id}: {len(by_id)} avisos observados con "
+            f"{len({title for title, _ in by_id.values()})} títulos distintos y "
+            f"{len({location for _, location in by_id.values()})} ubicaciones distintas; "
+            "no acredita propiedades únicas ni disponibilidad actual."
+        ),
+        "strength": "MEDIA",
+        "position_start": None, "position_end": None,
+        "provenance": "exact_seller_profile_page",
+        "publisher_profile_id": profile_id,
+        "listing_ids": sorted(by_id),
+    }]
+
+
 def _charged_brokerage_fee_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
     """Find positive brokerage-fee language without treating fee-free ads as fees."""
     patterns = (
@@ -1390,6 +1439,10 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     for item in contextual["publisher_more_ads_evidence"]:
         broker_evidence.append(item)
         broker_rule_ids.append(item["rule_id"])
+    diverse_profile_evidence = _diverse_profile_property_evidence(extracted)
+    for item in diverse_profile_evidence:
+        broker_evidence.append(item)
+        broker_rule_ids.append(item["rule_id"])
     for item in contextual["broker_role_signature_evidence"]:
         broker_evidence.append({
             "evidence_id": f"BROKER_DESCRIPTION_ROLE_SIGNATURE:{len(broker_evidence)}",
@@ -1442,7 +1495,7 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         "|strength:probable" in item for item in contextual["unknown_business_identity_evidence"]
     ) or listing_agent_type or bool(contextual["broker_role_signature_evidence"]) or bool(
         contextual["company_fee_signature_evidence"]
-    ) or bool(contextual["broker_business_signature_evidence"])
+    ) or bool(contextual["broker_business_signature_evidence"]) or bool(diverse_profile_evidence)
     confirmed_company_identity = bool(
         company["company_like_suspected"]
         and any(
@@ -1523,6 +1576,9 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         source = broker_identity.get("source") if broker_identity else (
             "unknown_business_context" if contextual["unknown_business_identity_evidence"] else "contextual_rules"
         )
+        if diverse_profile_evidence and not broker_identity:
+            reason = "El perfil exacto reúne varios avisos con títulos y ubicaciones diferentes; indicio de corretaje, sujeto a revisión."
+            source = "diverse_profile_activity"
     elif strong_owner and not (
         strong_broker_identity or probable_broker or commercial_conflict
         or confirmed_company_identity or owner_attribution_conflict
@@ -1559,8 +1615,11 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     requires_review = bool(
         contradictions or contextual["family_or_representative_signals"]
         or missing_information or state == "INCIERTO"
+        or (state == "CORREDOR_PROBABLE" and bool(diverse_profile_evidence))
     )
     review_reasons = []
+    if state == "CORREDOR_PROBABLE" and diverse_profile_evidence:
+        review_reasons.append("Confirmar actividad de corretaje del perfil y descartar anuncios duplicados o cartera propia.")
     if contradictions:
         review_reasons.extend(item["reason"] for item in contradictions)
     if contextual["family_or_representative_signals"]:

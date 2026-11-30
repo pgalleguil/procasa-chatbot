@@ -303,3 +303,69 @@ def test_automatic_followup_never_counts_as_human_management():
     assert result["contact"]["window_agent_messages"] == 0
     assert result["contact"]["last_actor"] == "automation"
     assert result["contact"]["formal_crm_management"] is False
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("En cuanto está la parcela", "ASK_INFO"),
+    ("Estoy en búsqueda de un departamento de 1-2 dormitorios", "SEARCH_UPDATED"),
+    ("Consulta tienes en tu cartera más locales, sitios, casas con posibilidad de arriendo comercial", "ASK_ALTERNATIVES"),
+    ("Si puedes mándame más info", "ASK_INFO"),
+])
+def test_real_colloquial_commercial_signals(message, expected):
+    assert rule_intent(message) == expected
+
+
+def test_acknowledgement_does_not_erase_previous_commercial_request():
+    ask = turn("customer", "En cuanto está la parcela", "ask")
+    ack = turn("customer", "Muchas gracias", "ack")
+    ack["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = classify_hybrid([turn("human_agent", "Hola", "hello"), ask, ack], llm_enabled=False)
+    assert result["intent"] == "ASK_INFO"
+    assert result["intent_evidence_provider_ids"] == ["ask"]
+    assert result["last_customer_message_id"] == "ack"
+
+
+def test_funnel_office_information_not_executive_response():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    office = [{"actor_type": "customer", "role": "user", "message_id": "office",
+               "timestamp": "2026-11-16T15:00:00+00:00",
+               "content": "Tengo un estudio de diseño donde trabajamos con corte láser y carpintería."}]
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "agent")], office, [], {})
+    assert result["contact_state"] == "CONTACTADO_SIN_RESPUESTA"
+    assert result["commercial_situation"] == "REQUISITOS_TECNICOS"
+    assert result["responsible_review"] == "REVISAR_EJECUTIVO"
+    assert result["evidence"][0]["source"] == "OFFICE"
+    assert result["reporting_only"] is True
+
+
+def test_funnel_ack_and_promise_are_not_delivery():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    customer = turn("customer", "Me encuentro en búsqueda de un local comercial", "need")
+    promise = turn("human_agent", "Voy buscar alternativas y se las envío", "promise")
+    promise["timestamp"] = "2026-11-16T16:22:00+00:00"
+    ack = turn("customer", "Genial muchas gracias", "ack")
+    ack["timestamp"] = "2026-11-16T16:23:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer, promise, ack], [], [], {})
+    assert result["commercial_situation"] == "GESTION_PROMETIDA_POR_VERIFICAR"
+    assert result["contact_state"] == "RESPONDIO_EJECUTIVO"
+    assert result["promise_evidence"] == "promise"
+
+
+def test_funnel_restrictions_and_capture_epoch():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    customer = turn("customer", "Solo estaba mirando. No estaré en condiciones de ahorrar por el próximo año", "defer")
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer], [], [], {})
+    assert result["commercial_situation"] == "BUSQUEDA_POSTERGADA"
+    assert result["responsible_review"] == "NO_INSISTIR"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer], [], [], {},
+                                        capture_start="2026-11-17T00:00:00+00:00")
+    assert result["contact_state"] == "SIN_CONTACTO_VERIFICADO"
+    assert result["capture_scope"] == "VERIFIED_EPOCH"
+    assert not result["evidence"]
+
+
+def test_funnel_never_interprets_agent_claim_as_customer_intent():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    result = commercial_funnel_snapshot([turn("human_agent", "El cliente ya compró una casa", "hello")], [], [], {})
+    assert result["commercial_situation"] == "CONTACTADO_SIN_RESPUESTA"
+    assert not result["evidence"]

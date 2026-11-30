@@ -299,6 +299,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     uncertain = False
     new_customer = False
     latest_evidence = prior.get("intent_evidence_provider_ids", [])
+    last_turn_intent = prior.get("last_turn_intent", intent)
     request = deepcopy(prior.get("latest_important_request"))
     watermark = prior.get("last_customer_at")
     status_before_latest = search_status
@@ -348,8 +349,16 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
             search_status = "COMPLETED"
         elif current not in ("NO_SIGNAL", "OPT_OUT", "PROPERTY_DECLINED"):
             search_status = "ACTIVE"
-        # Greetings never clear a completed search or unsubscribe preference.
-        intent = current
+        # A neutral acknowledgement is not a new commercial decision. Preserve
+        # the last evidenced intent and its provenance, separately from recency.
+        neutral = current == "NO_SIGNAL" and bool(re.fullmatch(
+            r"(?:hola|buenos dias|buenas tardes|buenas noches|gracias|muchas gracias|genial|perfecto|ok|okay|listo|de acuerdo|saludos|entendido|dale)(?:[ ,.!]+(?:gracias|muchas gracias|saludos|perfecto|genial))*[ .!]*",
+            _plain(m["content"])))
+        last_turn_intent = current
+        # An old intent without a verified evidence pointer cannot survive a new turn.
+        neutral = neutral and bool(latest_evidence)
+        if not neutral:
+            intent = current
         if current in IMPORTANT_CUSTOMER_REQUESTS:
             request = {"intent": current, "provider_message_id": m["provider_message_id"],
                        "timestamp": m["timestamp"], "executive_message_after_request": False,
@@ -358,7 +367,8 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
                 r"(?:ya )?no quiero (?:visitar|la visita|que me llamen)|cancela(?:r|en)? la visita",
                 _plain(m["content"]).strip(". "))):
             request["customer_withdrew"] = True
-        latest_evidence = [m["provider_message_id"]] if current != "NO_SIGNAL" else []
+        if not neutral:
+            latest_evidence = [m["provider_message_id"]] if current != "NO_SIGNAL" else []
         uncertain |= ambiguous(m["content"]) or current == "NO_SIGNAL" or bool(re.search(r"\bno\b", _plain(m["content"])))
     source, proposal = "rules", {}
     if llm_enabled and new_customer:
@@ -401,6 +411,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
                     verification = "failed"
         if accepted:
             intent = candidate
+            last_turn_intent = candidate
             decision = "verified_model" if requires_check else "grounded_model"
             latest_evidence = [last_customer["provider_message_id"]]
             model_disagrees = False
@@ -473,7 +484,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
         intent, request, contact["important_request_pending"], needs_review
     )
     return {
-        "version": VERSION, "intent": intent, "search_status": search_status,
+        "version": VERSION, "intent": intent, "last_turn_intent": last_turn_intent, "search_status": search_status,
         "search": state.get("needs", {}).get("DEMAND", {}),
         "needs": state.get("needs", {}), "field_evidence": state.get("field_evidence", {}),
         "contact_permission": "OPTED_OUT" if opted_out else "UNKNOWN",
@@ -493,4 +504,136 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
         "intent_evidence_provider_ids": latest_evidence,
         "evidence_provider_ids": [m["provider_message_id"] for m in turns[-4:]],
         "analyzed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+REPORTING_VERSION = "commercial_funnel_v1"
+
+
+def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
+                               *, capture_start=None):
+    """Evidence-backed descriptive view; never grants contact authorization.
+
+    Office and portal signals describe demand, not executive replies or completed
+    management. Preserve source provenance and do not expose transcripts or PII.
+    Unknowns and explicit restrictions remain separate from unresponded contacts.
+    """
+    from .executive_semantics import plain, intent as signal_intent, ambiguous
+    def dt(value):
+        try:
+            result = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return result.astimezone(timezone.utc) if result.tzinfo else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    cutoff = dt(capture_start)
+    scoped = [m for m in _ordered(executive_turns) if cutoff is None or dt(m["timestamp"]) >= cutoff]
+    agents = [m for m in scoped if m["actor_type"] == "human_agent"]
+    customers = [m for m in scoped if m["actor_type"] == "customer"]
+    responded = bool(agents and any(dt(c["timestamp"]) > dt(agents[0]["timestamp"]) for c in customers))
+    contact_state = ("RESPONDIO_EJECUTIVO" if responded else
+                     "CONTACTADO_SIN_RESPUESTA" if agents else
+                     "MENSAJE_ENTRANTE_SIN_GESTION" if customers else "SIN_CONTACTO_VERIFICADO")
+    observations = []
+    def record(m, source, kind):
+        stamp = dt(m.get("timestamp"))
+        ref = m.get("provider_message_id") if source == "EXECUTIVE" else (m.get("message_id") or m.get("source_event_id"))
+        if stamp and ref and kind != "NO_SIGNAL":
+            observations.append((stamp, source, kind, str(ref)))
+    for source, turns in (("OFFICE", office_turns), ("PORTAL", portal_turns), ("EXECUTIVE", customers)):
+        for m in turns or []:
+            if m.get("actor_type") != "customer" or m.get("role") not in ("user", None):
+                continue
+            raw = str(m.get("content") or "")
+            text = plain(raw)
+            if source == "PORTAL":
+                parts = raw.split("[Mensaje del cliente]", 1)
+                if len(parts) == 2:
+                    raw = parts[1]
+                    text = plain(raw)
+                elif re.search(r"\b(?:tipo de operacion|presupuesto|info relevante)\s*:", text):
+                    record(m, source, "CRITERIOS_PORTAL")
+                    continue
+                else:
+                    continue
+            kind = signal_intent(raw)
+            if not ambiguous(raw):
+                if re.search(r"\b(?:solo (?:estaba|estoy|ando) (?:mirando|cotizando)|no estare en condiciones de ahorrar|mas adelante quizas hablemos)\b", text):
+                    kind = "SEARCH_DEFERRED"
+                elif re.fullmatch(r"(?:hola[,. ]+)?(?:no gracias|no, gracias|por el momento no)[.! ]*", text):
+                    kind = "CONTACT_DECLINED"
+                elif re.search(r"\b(?:no aplico|no califico|no cumplo)\b", text) and re.search(r"\b(?:dicom|renta|aval|requisito)\b", text):
+                    kind = "RESTRICCION_POSTULACION"
+                elif re.search(r"\b(?:realizan|hacen|aceptan)\s+canje\b|\bsoy corredor[ae]?\b", text):
+                    kind = "BROKER_REVIEW"
+                elif re.search(r"\b(?:muy caro|demasiado caro|fuera de (?:mi |nuestro )?presupuesto)\b", text):
+                    kind = "OBJECION_PRECIO"
+                elif re.search(r"\b(?:corte laser|carpinteria|planta de riles|restaurante de sushi)\b", text):
+                    if kind not in {"ASK_ALTERNATIVES", "SEARCH_UPDATED"}:
+                        kind = "REQUISITOS_TECNICOS"
+                elif re.search(r"\b(?:espero su respuesta|espero tu respuesta|no me (?:han respondido|respondieron|contestaron))\b", text):
+                    kind = "ASK_INFO"
+            record(m, source, kind)
+    observations.sort(key=lambda x: (x[0], x[1], x[3]))
+    latest = observations[-1] if observations else None
+    current_intent = summary.get("intent")
+    restricted = {"OPT_OUT", "SEARCH_COMPLETED", "SEARCH_DEFERRED", "CONTACT_DECLINED",
+                  "RESTRICCION_POSTULACION", "BROKER_REVIEW"}
+    if summary.get("contact_permission") == "OPTED_OUT":
+        kind = "OPT_OUT"
+    elif current_intent in restricted:
+        kind = current_intent
+    else:
+        kind = latest[2] if latest else (current_intent if current_intent != "NO_SIGNAL" else None)
+    # A promise is not proof of delivery. Only flag a promise as pending
+    # review, not as definitive failure; there can be offline management.
+    pending_promise = None
+    if kind not in restricted:
+        for m in agents:
+            if re.search(r"\b(?:voy a buscar|voy buscar|buscare|le envio lo solicitado|le enviare|se las envio|se las enviare|voy a consultar|le confirmare)\b", plain(m.get("content"))):
+                pending_promise = m
+        if pending_promise:
+            after = [m for m in agents if dt(m["timestamp"]) > dt(pending_promise["timestamp"])]
+            if any(re.search(r"https://(?:www\.)?procasa\.cl/\d+", str(m.get("content", "")), re.I) for m in after):
+                pending_promise = None
+    categories = {
+        "ASK_ALTERNATIVES": "ALTERNATIVAS_SOLICITADAS",
+        "SEARCH_UPDATED": "REQUISITOS_ACTUALIZADOS",
+        "ASK_INFO": "INFORMACION_SOLICITADA",
+        "ASK_VISIT": "VISITA_SOLICITADA",
+        "ASK_CONTACT": "CONTACTO_SOLICITADO",
+        "INTERESTED": "INTERES_EXPRESADO",
+        "PROPERTY_DECLINED": "PROPIEDAD_DESCARTADA",
+        "SEARCH_DEFERRED": "BUSQUEDA_POSTERGADA",
+        "SEARCH_COMPLETED": "BUSQUEDA_FINALIZADA",
+        "CONTACT_DECLINED": "CONTACTO_RECHAZADO",
+        "OPT_OUT": "BAJA_COMUNICACIONES",
+        "BROKER_REVIEW": "REVISAR_CORREDOR_CANJE",
+        "RESTRICCION_POSTULACION": "RESTRICCION_POSTULACION",
+        "OBJECION_PRECIO": "OBJECION_PRECIO",
+        "REQUISITOS_TECNICOS": "REQUISITOS_TECNICOS",
+        "CRITERIOS_PORTAL": "CRITERIOS_PORTAL_REGISTRADOS",
+    }
+    if pending_promise:
+        situation = "GESTION_PROMETIDA_POR_VERIFICAR"
+    elif kind:
+        situation = categories.get(kind, (summary.get("executive_management") or {}).get("case_type") or "REVISAR_INTENCION")
+    elif customers:
+        situation = "RESPUESTA_SIN_INTENCION_DETERMINADA"
+    else:
+        situation = contact_state
+    responsible = ("REVISAR_EJECUTIVO" if pending_promise or kind in {"ASK_ALTERNATIVES","ASK_INFO","ASK_VISIT","ASK_CONTACT","SEARCH_UPDATED","REQUISITOS_TECNICOS","OBJECION_PRECIO"}
+                   else "NO_INSISTIR" if kind in restricted
+                   else "CLIENTE" if contact_state == "CONTACTADO_SIN_RESPUESTA"
+                   else "REVISAR")
+    return {
+        "version": REPORTING_VERSION, "contact_state": contact_state,
+        "commercial_situation": situation, "responsible_review": responsible,
+        "capture_start": cutoff.isoformat() if cutoff else None,
+        "capture_scope": "VERIFIED_EPOCH" if cutoff else "CAPTURED_TURNS_ONLY",
+        "evidence": [{"source": source, "signal": kind, "message_ref": ref, "timestamp": stamp.isoformat()}
+                     for stamp, source, kind, ref in observations[-12:]],
+        "promise_evidence": pending_promise.get("provider_message_id") if pending_promise else None,
+        "needs_review": True if pending_promise or responsible == "REVISAR_EJECUTIVO" else False,
+        "reporting_only": True,
     }

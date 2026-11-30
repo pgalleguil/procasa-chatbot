@@ -49,8 +49,8 @@
       </div>
       <div class="query-footer">
         <span>El texto se procesa en este equipo. No se conecta al chatbot ni al CRM.</span>
-        <label class="result-limit-label" for="result-limit">Alternativas solicitadas
-          <select id="result-limit"><option value="5">5</option><option value="10" selected>10</option><option value="20">20</option></select>
+        <label class="result-limit-label" for="result-limit">Fichas a revisar
+          <select id="result-limit"><option value="5">5</option><option value="10">10</option><option value="20">20</option><option value="50" selected>50</option></select>
         </label>
         <span class="offline-label"><i></i> Motor local · anuncios públicos en solo lectura</span>
       </div>
@@ -140,7 +140,7 @@
             <h3>Una mejor búsqueda empieza con los detalles</h3><p>Prueba con operación, tipo, comuna, presupuesto y características. Puedes seleccionar las alternativas que quieras compartir.</p>
           </div>
           <div id="results-toolbar" class="results-toolbar hidden">
-            <div class="result-tabs"><button class="result-tab" data-result-tab="all">Todas <span id="tab-all-count">0</span></button><button class="result-tab active" data-result-tab="compatible">Compatibles <span id="tab-compatible-count">0</span></button><button class="result-tab" data-result-tab="review">Por revisar <span id="tab-review-count">0</span></button><button class="text-button select-visible" id="select-visible">Seleccionar visibles</button></div>
+            <div class="result-tabs"><button class="result-tab active" data-result-tab="all">Todas <span id="tab-all-count">0</span></button><button class="result-tab" data-result-tab="compatible">Compatibles <span id="tab-compatible-count">0</span></button><button class="result-tab" data-result-tab="review">Por revisar <span id="tab-review-count">0</span></button><button class="text-button select-visible" id="select-visible">Seleccionar visibles</button></div>
             <div class="view-switch"><button class="view-button active" data-view="list" aria-label="Vista de lista" title="Lista"><svg viewBox="0 0 24 24"><path d="M9 5h11M9 12h11M9 19h11M4 5h.01M4 12h.01M4 19h.01"/></svg></button><button class="view-button" data-view="map" aria-label="Vista de plano" title="Plano de ubicaciones verificadas"><svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg></button></div>
           </div>
           <div id="results-list" class="results-list"></div>

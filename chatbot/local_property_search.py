@@ -42,6 +42,10 @@ _SPATIAL_TARGETS = (
     ("cercanía a discotecas", r"(?:discotecas?|clubs?\s+nocturnos?|pubs?|bares?)", {"near_nightlife", "near_discotheque", "nightlife nearby"}),
     ("cercanía a barrio rojo", r"(?:barrios?\s+rojos?|zonas?\s+rojas?|zonas?\s+de\s+prostitucion)", {"near_red_light_district"}),
 )
+_SPATIAL_LIST_ITEMS = tuple(pattern for _label, pattern, _aliases in _SPATIAL_TARGETS) + (
+    r"comercios?", r"restaurantes?", r"cafeter[ií]as?", r"servicios?",
+    r"tiendas?", r"centros?\s+comerciales?", r"almacenes?",
+)
 _SPATIAL_NEAR = r"(?:cerca|cercan[oa]s?|proxim[oa]s?|a\s+pasos|a\s+pocos?\s+pasos|a\s+(?:una|dos|tres|cuatro|cinco|\d+)\s+cuadras?|a\s+pocas?\s+cuadras?|a\s+corta\s+distancia|a\s+(?:uno|dos|tres|cuatro|cinco|\d+)\s+minutos?\s+(?:a\s+pie|caminando)|al\s+lado|frente\s+a)"
 _SPATIAL_FAR = r"(?:lejos|alejad[oa]s?|distante[s]?|apartad[oa]s?)"
 _SPATIAL_CONNECTORS = r"(?:(?:de|del|a|al|la|el|los|las|un|una|unos|unas)\s+){0,3}"
@@ -262,16 +266,32 @@ def _spatial_relation(text, start, end):
     far_before = re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", before)
     near_after = re.match(r"\s*(?:(?:esta|queda|se\s+encuentra)\s+)?" + _SPATIAL_NEAR + r"\b", after)
     far_after = re.match(r"\s*(?:(?:esta|queda|se\s+encuentra)\s+)?" + _SPATIAL_FAR + r"\b", after)
-    joiner = re.search(r"\b(?:y|e|o)\s+(?:(?:de|del|a|al|la|el|los|las)\s+)*$", before)
+    # A directly stated relation wins over an earlier list relation, including
+    # constructions such as "cerca de A, pero lejos de B".
+    if far_before or far_after:
+        return "far"
+    relation_start = near_before.start() if near_before else None
+    if near_before or near_after:
+        context = before[:relation_start] if relation_start is not None else before
+        if re.search(r"\b(?:no|sin|evitar|evitando|excluir|excluyendo|nunca|lejos)\b(?:\s+[\w]+){0,5}\s*$", context):
+            return "far"
+        return "near"
+
+    # Proximity can scope an enumerated amenities list: "cerca de comercios,
+    # restaurantes y supermercados". Only inherit across a list made of known
+    # amenity terms; arbitrary intervening description remains unknown.
+    joiner = re.search(r"(?:\b(?:y|e|o)\s+|,\s*)(?:(?:de|del|a|al|la|el|los|las|un|una|unos|unas)\s+)*$", before)
     inherited = None
     if joiner:
         prior = before[:joiner.start()]
+        prior = re.split(r"[;.!?]|\b(?:pero|aunque|sin\s+embargo|excepto|salvo)\b", prior)[-1]
+        prior = prior.replace(",", " ")
         if re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", prior):
             inherited = "far"
         elif re.search(r"\b" + _SPATIAL_NEAR + r"\s+" + _SPATIAL_CONNECTORS + r"$", prior):
             inherited = "near"
         else:
-            for _base, previous_target, _aliases in _SPATIAL_TARGETS:
+            for previous_target in _SPATIAL_LIST_ITEMS:
                 suffix = r"(?:\s+[\w]+){0,5}\s*$"
                 if re.search(r"\b" + _SPATIAL_FAR + r"\s+" + _SPATIAL_CONNECTORS + r"(?:" + previous_target + r")" + suffix, prior):
                     inherited = "far"
@@ -283,17 +303,6 @@ def _spatial_relation(text, start, end):
         if inherited == "near" and re.search(r"\b(?:no|sin|evitar|excluir)\b(?:\s+[\w]+){0,5}\s*$", before[:joiner.start()]):
             return "far"
         return inherited
-    if far_before or far_after:
-        return "far"
-    relation_start = near_before.start() if near_before else None
-    if near_before or near_after:
-        if relation_start is not None:
-            context = before[:relation_start]
-        else:
-            context = before
-        if re.search(r"\b(?:no|sin|evitar|evitando|excluir|excluyendo|nunca|lejos)\b(?:\s+[\w]+){0,5}\s*$", context):
-            return "far"
-        return "near"
     return None
 
 
@@ -832,8 +841,13 @@ class LocalPropertyIndex:
         for i, state, reasons, lexical, dense in eligible:
             row = self.rows[i]
             score = (1 / (60 + lex_rank[i]) if i in lex_rank else 0) + (1 / (60 + dense_rank[i]) if i in dense_rank else 0)
+            feature_evidence_count = sum(_feature_evidence(row, term) is True
+                                         for term in profile.get("required_features", []))
+            feature_evidence_count += sum(_feature_evidence(row, term) is False
+                                          for term in profile.get("excluded_features", []))
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
                 "source_group": property_source_group(row),
+                "feature_evidence_count": feature_evidence_count,
                 "internal_availability_state": row.get("internal_availability_state", row.get("availability_state")),
                 "internal_available": row.get("internal_available") is True,
                 "source_update_fresh": row.get("source_update_fresh"),
@@ -862,6 +876,7 @@ class LocalPropertyIndex:
             source_order = {key: index for index, key in enumerate(
                 profile.get("source_order", SOURCE_PRIORITY_ORDER))}
             group.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                      -x["feature_evidence_count"],
                                       -x["score"],
                                       x["price_clp"] if number(x["price_clp"]) else math.inf,
                                       x["listing_key"]))
@@ -876,6 +891,7 @@ class LocalPropertyIndex:
                 for item, score in zip(head, scores):
                     item["reranker_score"] = float(score)
                 head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
+                                         -x["feature_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
                 group[:len(head)] = head
         return {"mode": "hybrid" if query_vector is not None else "lexical",

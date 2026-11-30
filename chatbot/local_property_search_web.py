@@ -472,6 +472,8 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
         original = rows[card["listing_key"]]
         card["photos"] = _photo_urls(original)
         card["geo"] = _verified_geo(original)
+        metrics = request_match_metrics(profile, original)
+        card.update(metrics)
         matched = ["Operación: " + str(card.get("operation") or "")]
         if card.get("commune"):
             matched.append("Comuna: " + card["commune"])
@@ -514,10 +516,87 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
     }
     for key, value in result.items():
         if key.startswith("verification_") or key in {"candidates_checked", "candidate_pool", "candidate_pool_exhausted",
+                                                       "review_candidates_count", "results_truncated",
                                                        "removed_count", "blocked_count", "connection_error_count",
                                                        "portal_error_count", "price_rejected_count", "link_modified_count"}:
             output[key] = value
     return output
+
+
+def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Count evidence-backed request criteria; this is not a model probability."""
+    checks: list[tuple[str, bool | None]] = []
+
+    def add(label: str, value: bool | None):
+        checks.append((label, value if isinstance(value, bool) else None))
+
+    add("Operación", fold(row.get("operation")) == fold(profile.get("operation")))
+    commune = fold(row.get("commune"))
+    selected_communes = {fold(value) for value in profile.get("comunas", [])}
+    add("Comuna", (commune in selected_communes) if commune else None)
+    property_type = fold(row.get("property_type"))
+    selected_types = {fold(value) for value in profile.get("property_types", [])}
+    add("Tipo", (property_type in selected_types) if property_type else None)
+
+    requested_region = fold(profile.get("region"))
+    if requested_region:
+        row_region = fold(row.get("region"))
+        add("Región", (row_region == requested_region) if row_region else None)
+
+    if profile.get("source_portals_filter_enabled"):
+        selected_sources = {fold(value) for value in profile.get("source_portals", [])}
+        source = fold(row.get("source_portal") or row.get("source_type"))
+        add("Fuente", source in selected_sources)
+    selected_groups = set(profile.get("source_groups", SOURCE_PRIORITY_ORDER))
+    if selected_groups != set(SOURCE_PRIORITY_ORDER):
+        add("Origen", property_source_group(row) in selected_groups)
+
+    has_budget = (profile.get("max_price_clp") not in (None, MAX_BUDGET_CLP)
+                  or profile.get("min_price_clp") is not None
+                  or profile.get("max_price_uf") is not None
+                  or profile.get("min_price_uf") is not None)
+    if has_budget:
+        within_budget, _reason = price_in_profile_range(row, profile)
+        add("Presupuesto", within_budget)
+
+    attributes = row.get("attributes") or {}
+    for key, minimum in (profile.get("minimum_attributes") or {}).items():
+        actual = number(attributes.get(key))
+        add(f"{key}: mínimo {minimum}", (actual >= minimum) if actual is not None else None)
+    for key, maximum in (profile.get("maximum_attributes") or {}).items():
+        actual = number(attributes.get(key))
+        add(f"{key}: máximo {maximum}", (actual <= maximum) if actual is not None else None)
+
+    for feature in profile.get("required_features", []):
+        evidence = _feature_evidence(row, feature)
+        add(feature, (evidence is True) if evidence is not None else None)
+    for feature in profile.get("excluded_features", []):
+        evidence = _feature_evidence(row, feature)
+        add(f"Lejos de {feature}", (evidence is False) if evidence is not None else None)
+
+    target = profile.get("verified_location") or {}
+    if target:
+        point = _verified_geo({"geo": target})
+        geo = _verified_geo(row)
+        radius = number(target.get("radius_m"))
+        if point and geo and radius:
+            lat1, lon1, lat2, lon2 = map(math.radians, (point["latitude"], point["longitude"],
+                                                       geo["latitude"], geo["longitude"]))
+            h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+            distance = 6_371_000 * 2 * math.asin(math.sqrt(min(1, max(0, h))))
+            add("Radio de ubicación", distance <= radius)
+        else:
+            add("Radio de ubicación", None)
+    elif profile.get("location_targets"):
+        for location in profile["location_targets"]:
+            add(f"Ubicación: {public_text(location)}", None)
+
+    total = len(checks)
+    confirmed = sum(value is True for _label, value in checks)
+    unknown = [label for label, value in checks if value is None]
+    return {"match_percent": round(100 * confirmed / total) if total else None,
+            "match_confirmed": confirmed, "match_total": total,
+            "match_unknown": unknown}
 
 
 def _spatial_claim(feature: str) -> tuple[str, bool] | None:
@@ -886,8 +965,12 @@ class SearchRuntime:
                 pending.append(candidate)
             if len(active) >= limit:
                 break
-        result = {**engine_result, "results": active[:limit] + pending[:max(0, limit - len(active))],
+        visible_results = active[:limit] + pending[:max(0, limit - len(active))]
+        result = {**engine_result, "results": visible_results,
                   "compatible_count": len(active), "review_count": min(len(pending), max(0, limit - len(active))),
+                  "review_candidates_count": len(pending),
+                  "results_truncated": (len(active) + len(pending) > len(visible_results)
+                                        or checked < len(candidates)),
                   "removed_count": counts["REMOVED"], "blocked_count": counts["BLOCKED"],
                   "connection_error_count": counts["CONNECTION_ERROR"], "portal_error_count": counts["PORTAL_ERROR"],
                   "price_rejected_count": counts["PRICE_OUT_OF_RANGE"],

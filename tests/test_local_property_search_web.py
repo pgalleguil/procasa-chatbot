@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from chatbot.local_property_search_web import build_profile, catalog_facets, create_app, explain_cards, parse_natural_query
+from chatbot.local_property_search_web import (build_profile, catalog_facets, create_app,
+    explain_cards, parse_natural_query, request_match_metrics)
 from chatbot.local_property_search import LocalPropertyIndex
 from scripts.local_property_search_app import classify_result, result_rows
 from scripts.prepare_local_property_search_catalog import prepare_catalog
@@ -142,6 +143,23 @@ def test_natural_query_combines_baseline_attributes_budget_and_neighborhood_requ
     assert profile["minimum_attributes"] == {"bedrooms": 3, "bathrooms": 2, "parking": 1}
     assert profile["max_price_clp"] == 1_200_000
     assert profile["required_features"] == ["cercanía a colegio", "sector tranquilo"]
+
+
+def test_requirement_match_percent_counts_only_explicit_evidence_not_model_score():
+    query = "departamento venta Ñuñoa cerca supermercado"
+    search_facets = catalog_facets({
+        "listing": {"commune": "Ñuñoa", "property_type": "Departamento", "source_portal": "PROCASA"},
+    })
+    profile, _ = build_profile(query, {}, search_facets)
+    known = {"operation": "VENTA", "commune": "Ñuñoa", "property_type": "Departamento",
+             "description": "Cerca de comercios, restaurantes y supermercados"}
+    unknown = {**known, "description": "Supermercados en la comuna"}
+    known_metrics = request_match_metrics(profile, known)
+    unknown_metrics = request_match_metrics(profile, unknown)
+    assert known_metrics == {"match_percent": 100, "match_confirmed": 4, "match_total": 4,
+                             "match_unknown": []}
+    assert unknown_metrics == {"match_percent": 75, "match_confirmed": 3, "match_total": 4,
+                               "match_unknown": ["cercanía a supermercado"]}
 
 
 def test_named_school_is_not_misread_as_a_second_commune_filter():
@@ -333,7 +351,10 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert "<html" in client.get("/").text
         app_js = client.get("/assets/app.js")
         assert app_js.status_code == 200
-        assert 'filterTab: "compatible"' in app_js.text
+        assert 'filterTab: "all"' in app_js.text
+        assert "Sin evidencia en la ficha:" in app_js.text
+        assert "evidencia completa en ficha" in app_js.text
+        assert 'value="50" selected' in client.get("/").text
         facets_response = client.get("/api/facets")
         assert facets_response.json()["photo_rows"] == 1
         assert facets_response.json()["verified_geo_rows"] == 1

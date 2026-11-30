@@ -161,6 +161,10 @@ def test_hybrid_semantic_ranking_cannot_turn_unknown_metro_proximity_into_a_matc
     ("cercanía a plaza", "Lejos de la plaza", "excluded"),
     ("cercanía a parque", "Parque a pocos pasos", "compatible"),
     ("cercanía a supermercado", "Cerca del supermercado", "compatible"),
+    ("cercanía a supermercado", "Cerca de farmacias, colegios y supermercados", "compatible"),
+    ("cercanía a supermercado", "Cercano a comercios, restaurantes, supermercados", "compatible"),
+    ("cercanía a supermercado", "Cerca de farmacias, pero lejos de supermercados", "excluded"),
+    ("cercanía a supermercado", "Cerca de farmacias; supermercados en la comuna", "review"),
     ("cercanía a servicios de salud", "A pasos de una farmacia", "compatible"),
     ("sector tranquilo", "Barrio tranquilo y silencioso", "compatible"),
     ("sector tranquilo", "Sector no ruidoso", "compatible"),
@@ -178,6 +182,28 @@ def test_common_location_and_neighborhood_requirements_need_explicit_evidence(te
     assert len(result["compatible"]) == (expected == "compatible")
     assert len(result["review"]) == (expected == "review")
     assert sum(result["excluded"].values()) == (expected == "excluded")
+
+
+def test_explicit_required_feature_evidence_ranks_ahead_of_unknown_within_same_source_group():
+    class ReverseReranker:
+        def score(self, query, texts):
+            return [10.0 if "luminoso" in text else 0.0 for text in texts]
+
+    profile = {**PROFILE, "query": "departamento venta Ñuñoa cerca supermercado",
+               "comunas": ["Ñuñoa"], "property_types": ["DEPARTAMENTO"],
+               "minimum_attributes": {}, "required_features": ["cercanía a supermercado"]}
+    unknown = row("unknown", commune="Ñuñoa", property_type="DEPARTAMENTO",
+                  description="Departamento luminoso; supermercados en la comuna",
+                  source_update_fresh=False)
+    explicit = row("explicit", commune="Ñuñoa", property_type="DEPARTAMENTO",
+                   description="Cerca de farmacias, colegios y supermercados",
+                   source_update_fresh=False)
+    result = LocalPropertyIndex([unknown, explicit], reranker=ReverseReranker()).search(
+        profile, limit=2, now=NOW)
+    assert result["compatible_count"] == 0
+    assert [item["listing_key"] for item in result["review"]] == ["explicit", "unknown"]
+    assert result["review"][0]["feature_evidence_count"] == 1
+    assert result["review"][1]["feature_evidence_count"] == 0
 
 
 def test_named_school_structured_nearby_flag_does_not_prove_the_requested_school():

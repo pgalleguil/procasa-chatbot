@@ -2,7 +2,7 @@
   "use strict";
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { facets: null, result: null, searchId: null, demandRequestId: null, draftQuery: "", awaitingConfirmation: false, previewParsed: null, filterTab: "compatible", view: "list", selected: new Set(), sourceOrder: [], selectedSourceGroups: new Set(), yapoEnabled: false, pollTimer: null, toastTimer: null };
+  const state = { facets: null, result: null, searchId: null, demandRequestId: null, draftQuery: "", awaitingConfirmation: false, previewParsed: null, filterTab: "all", view: "list", selected: new Set(), sourceOrder: [], selectedSourceGroups: new Set(), yapoEnabled: false, pollTimer: null, toastTimer: null };
   const api = async (path, options = {}) => {
     const response = await fetch(path, { cache: "no-store", ...options, headers: { "Content-Type": "application/json", ...(options.headers || {}) } });
     const isJson = (response.headers.get("content-type") || "").includes("application/json");
@@ -254,7 +254,8 @@
       const response = await api(`/api/demand/${encodeURIComponent(state.demandRequestId)}/search`, { method: "POST", body: JSON.stringify({ filters, limit: Number($("#result-limit").value || 10) }) });
       setSearchBusy(true);
       await pollJob(response.job_id, "Buscando propiedades…", async result => {
-        state.result = result; state.searchId = result.search_id; state.selected.clear();
+        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all";
+        $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "all"));
         setQuerySummary(result.profile, filters, response.parsed); renderResults(); setSearchBusy(false);
         state.awaitingConfirmation = false; $("#search-button-label").textContent = "Revisar criterios";
         $("#yapo-force-search").disabled = !state.demandRequestId || !state.yapoEnabled;
@@ -315,12 +316,17 @@
     const meta = el("div", "property-meta");
     addMeta(meta, card.commune); addMeta(meta, card.sector && card.sector !== "Sector no informado" ? card.sector : "");
     addMeta(meta, card.attributes_display); if (card.operation) addMeta(meta, card.operation);
+    if (Number.isFinite(Number(card.match_percent))) addMeta(meta, `Requisitos con evidencia: ${card.match_confirmed}/${card.match_total} · ${card.match_percent}%`);
     if (card.source_updated_at) addMeta(meta, `Prop360 actualizado: ${new Date(card.source_updated_at).toLocaleDateString("es-CL")}`);
     if (card.last_verified_at) addMeta(meta, `Página pública revisada: ${new Date(card.last_verified_at).toLocaleString("es-CL")}`);
     content.append(meta);
     if (card.description) content.append(el("p", "property-description", card.description));
     const featureText = (card.features_display || "").split(" · ").filter(Boolean).slice(0, 5);
     if (featureText.length) { const features = el("div", "feature-chips"); featureText.forEach(text => features.append(el("span", "feature-chip", text))); content.append(features); }
+    const declaredEvidence = (card.coincidencias || []).find(item => /^(La ficha declara|La ficha describe)/.test(item));
+    const unknownFeatures = (card.match_unknown || []).filter(item => /cercan|distancia|sector|tranquil|colegio|supermerc|metro|plaza|discoteca|barrio rojo/i.test(item));
+    if (declaredEvidence) content.append(el("p", "evidence-note confirmed", `Evidencia: ${declaredEvidence}`));
+    else if (unknownFeatures.length) content.append(el("p", "evidence-note unknown", `Sin evidencia en la ficha: ${unknownFeatures.slice(0, 3).join("; ")}`));
     const bottom = el("div", "card-bottom"); const source = el("div", "source-line");
     source.append(el("span", "source-pill", card.source_group_label || "Anunciante sin clasificar"));
     if (isProcasa && card.procasa_office) source.append(el("span", "source-pill", card.procasa_office));
@@ -332,6 +338,9 @@
     const detailsButton = el("button", "detail-toggle", "Coincidencias +"); detailsButton.type = "button"; links.append(detailsButton); bottom.append(links); content.append(bottom);
     const details = el("div", "property-details hidden"); details.append(el("strong", "", "Coincidencias registradas"));
     const matched = el("ul", "reason-list"); (card.coincidencias || []).forEach(item => matched.append(el("li", "", item))); details.append(matched);
+    details.append(el("strong", "", "Cobertura de requisitos"));
+    details.append(el("span", "", `${card.match_confirmed}/${card.match_total} criterios con evidencia explícita · ${card.match_percent}% (no es una probabilidad del modelo).`));
+    if (card.match_unknown?.length) { const unknown = el("ul", "reason-list"); card.match_unknown.forEach(item => unknown.append(el("li", "", `Sin evidencia: ${item}`))); details.append(unknown); }
     details.append(el("strong", "", "Estado de revisión")); details.append(el("span", "", card.estado || "Revisar ficha"));
     if (isProcasa) {
       details.append(el("strong", "", "Disponibilidad comercial interna"));
@@ -359,15 +368,23 @@
   const renderResults = () => {
     const result = state.result; const list = $("#results-list"); list.replaceChildren();
     if (!result) return;
+    if (state.filterTab === "compatible" && !result.compatible_count && result.review_count) {
+      state.filterTab = "review";
+      $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "review"));
+    }
     $("#processing-panel").classList.add("hidden"); $("#empty-state").classList.add("hidden"); $("#results-toolbar").classList.remove("hidden"); $("#result-footnote").classList.remove("hidden");
     $("#tab-all-count").textContent = result.results.length.toLocaleString("es-CL");
     $("#tab-compatible-count").textContent = result.compatible_count.toLocaleString("es-CL"); $("#tab-review-count").textContent = result.review_count.toLocaleString("es-CL");
-    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : `${result.compatible_count.toLocaleString("es-CL")} alternativas que cumplen los filtros`;
+    const totalReview = Number(result.review_candidates_count ?? result.review_count ?? 0);
+    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : result.compatible_count ? `${result.compatible_count.toLocaleString("es-CL")} confirmadas · ${totalReview.toLocaleString("es-CL")} por revisar` : totalReview ? `0 confirmadas · ${totalReview.toLocaleString("es-CL")} candidatas por revisar` : "No hay candidatas para estos filtros";
     const methods = result.mode === "hybrid" ? "BGE-M3 + BM25" : "BM25"; const reranked = result.reranked ? " · reordenadas por Cross-Encoder" : "";
     const pending = result.review_count ? ` · ${result.review_count} pendientes visibles` : "";
     const outcomes = [`${result.candidates_checked || 0} candidatos evaluados`, `${result.removed_count || 0} anuncios eliminados confirmados`, `${result.blocked_count || 0} accesos bloqueados`, `${result.connection_error_count || 0} errores de conexión`, `${result.price_rejected_count || 0} precios comprobados sobre presupuesto`].join(" · ");
-    $("#results-subtitle").textContent = result.archive_only ? `${result.review_count} registros históricos · sin confirmar disponibilidad · búsqueda léxica local` : `${outcomes}${pending} · ${methods}${reranked} · ${result.elapsed_ms} ms`;
-    $("#result-footnote").textContent = result.archive_only ? "Estas fichas se conservan para consulta histórica y no constituyen alternativas comerciales vigentes. Verifica publicación, precio y referencias antes de cualquier gestión." : "Relevancia ordenada con BGE-M3 + BM25 y Cross-Encoder. La puntuación ordena resultados y no reemplaza la revisión comercial.";
+    const more = result.results_truncated ? ` · ${result.results.length} visibles; aumenta el máximo para revisar más candidatas` : "";
+    const fullEvidence = result.results.filter(card => Number.isFinite(Number(card.match_total)) && Number(card.match_total) > 0 && card.match_confirmed === card.match_total).length;
+    const evidenceSummary = result.results.some(card => Number(card.match_total) > 0) ? ` · evidencia completa en ficha: ${fullEvidence}/${result.results.length} visibles` : "";
+    $("#results-subtitle").textContent = result.archive_only ? `${result.review_count} registros históricos · sin confirmar disponibilidad · búsqueda léxica local` : `${outcomes}${pending}${more}${evidenceSummary} · ${methods}${reranked} · ${result.elapsed_ms} ms`;
+    $("#result-footnote").textContent = result.archive_only ? "Estas fichas se conservan para consulta histórica y no constituyen alternativas comerciales vigentes. Verifica publicación, precio y referencias antes de cualquier gestión." : "La cobertura cuenta requisitos explícitos respaldados por la ficha; no es una probabilidad. La cercanía descrita en el anuncio no equivale a distancia verificada por coordenadas.";
     for (const card of visibleResults()) list.append(cardElement(card));
     list.classList.toggle("hidden", state.view !== "list"); $("#map-view").classList.toggle("hidden", state.view !== "map");
     $("#export-button").disabled = state.selected.size === 0; updateSelection();
@@ -451,7 +468,9 @@
     try {
       const response = await api(`/api/history/${encodeURIComponent(item.search_id)}/run`, { method: "POST", body: "{}" });
       await pollJob(response.job_id, "Ejecutando búsqueda guardada…", async result => {
-        state.result = result; state.searchId = result.search_id; state.selected.clear(); setQuerySummary(result.profile, profileFilters(result.profile)); renderResults(); setSearchBusy(false);
+        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all";
+        $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "all"));
+        setQuerySummary(result.profile, profileFilters(result.profile)); renderResults(); setSearchBusy(false);
         setProgress("Búsqueda lista", "La búsqueda guardada se ejecutó con el catálogo local actual.", 100, "Listo", true); await loadHistory();
       });
     } catch (error) { setSearchBusy(false); showToast(error.message, true); }

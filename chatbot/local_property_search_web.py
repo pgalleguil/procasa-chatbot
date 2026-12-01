@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOURCE_PRIORITY_ORDER, fold,
     _feature_evidence, _image_caption_view_evidence, normalized_price_clp, number, parse_spatial_query_features,
     _listing_view_evidence, _view_feature_evidence, price_in_profile_range,
-    property_source_group, public_text, validate_profile)
+    property_source_group, public_text, validate_profile, feature_pattern, FEATURE_TERMS)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
@@ -42,7 +42,7 @@ KNOWN_FEATURES = {
     "piscina", "patio", "terraza", "balcon", "bodega", "estacionamiento",
     "gimnasio", "amoblado", "aire acondicionado", "condominio", "mascotas",
     "jardin", "parrilla", "ascensor", "seguridad", "lavanderia",
-}
+} | set(FEATURE_TERMS)
 PRIVATE_QUERY_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b|(?<!\d)(?:\+?56[\s().-]*)?(?:9[\s().-]*\d{4}[\s().-]?\d{4}|2[\s().-]*\d{4}[\s().-]?\d{4})(?!\d)")
 
 
@@ -189,6 +189,8 @@ def _parse_number(text: str) -> float | None:
         multiplier, raw = 1_000_000, raw[:-6]
     elif raw.endswith("mil"):
         multiplier, raw = 1_000, raw[:-3]
+    elif raw.endswith("mm"):
+        multiplier, raw = 1_000_000, raw[:-2]
     elif raw.endswith("m"):
         multiplier, raw = 1_000_000, raw[:-1]
     # Chilean thousands separator; decimal comma/dot is accepted only when not
@@ -234,7 +236,7 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
     if matched:
         result["comunas"] = sorted(matched, key=len, reverse=True)
     types = [item["name"] for item in facets.get("property_types", [])]
-    synonyms = (("departamento", ("departamento", "depto", "departamentos")),
+    synonyms = (("departamento", ("departamento", "depto", "dpto", "departamentos", "deptos", "dptos")),
                 ("casa", ("casa", "casas")), ("oficina", ("oficina", "oficinas")),
                 ("terreno", ("terreno", "sitio")), ("parcela", ("parcela", "parcela")),
                 ("local", ("local comercial", "local")), ("bodega", ("bodega",)))
@@ -249,11 +251,12 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
                 result["property_types"] = found
                 break
     minima: dict[str, float] = {}
+    maxima: dict[str, float] = {}
     spanish_counts = {"uno": 1, "una": 1, "un": 1, "dos": 2, "tres": 3, "cuatro": 4,
                       "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
     attribute_patterns = {
-        "bedrooms": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:dormitorios?|dorms?|habitaciones?)",
-        "bathrooms": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:banos?|banos? completos?)",
+        "bedrooms": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:dormitorios?|dorms?|habitaciones?|d)(?!\w)",
+        "bathrooms": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:banos?(?: completos?)?|b)(?!\w)",
         "parking": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:estacionamientos?|parking)",
         "storage": r"(\d+|uno|una|un|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:bodegas?)",
     }
@@ -261,30 +264,56 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         found = re.search(pattern, text)
         if found:
             raw_count = found.group(1)
-            minima[key] = int(raw_count) if raw_count.isdigit() else spanish_counts[raw_count]
+            count = int(raw_count) if raw_count.isdigit() else spanish_counts[raw_count]
+            context = re.split(r"[,;.!?]|\bpero\b|\by\s+con\b", text[:found.start()])[-1]
+            if re.search(r"\b(?:hasta|maximo|maxima|no mas de)\s*$", context):
+                maxima[key] = count
+            elif re.search(r"\b(?:exactamente|solo)\s*$", context):
+                minima[key] = maxima[key] = count
+            else:
+                minima[key] = count
+    for surface in re.finditer(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(?:m2|metros cuadrados)\s*(util(?:es)?|total(?:es)?)(?!\w)", text):
+        amount = _parse_number(surface.group(1))
+        if amount is None:
+            continue
+        key = "usable_surface_m2" if surface.group(2).startswith("util") else "total_surface_m2"
+        context = re.split(r"[,;.!?]|\bpero\b", text[:surface.start()])[-1]
+        if re.search(r"\b(?:ideal(?:mente)?|ojala|preferible|deseable)\b", context):
+            continue
+        if re.search(r"\b(?:hasta|maximo|maxima|no mas de)\s*$", context):
+            maxima[key] = amount
+        else:
+            minima[key] = amount
     parking_is_excluded = re.search(
         r"\b(?:sin|no|evitar|excluir)\s+(?:tener\s+|con\s+)?(?:\w+\s+){0,2}(?:estacionamiento|parking)\b",
         text,
     )
-    if "parking" not in minima and not parking_is_excluded and re.search(r"\b(?:con\s+)?(?:estacionamiento|parking)\b", text):
+    parking_mention = re.search(r"\b(?:con\s+)?(?:estacionamiento|parking)\b", text)
+    parking_soft = bool(parking_mention and re.search(
+        r"\b(?:ideal(?:mente)?|ojala|preferible|deseable|de preferencia|si tiene)\b",
+        text[:parking_mention.start()]))
+    if "parking" not in minima and not parking_is_excluded and parking_mention and not parking_soft:
         minima["parking"] = 1
     if minima:
         result["minimum_attributes"] = minima
+    if maxima:
+        result["maximum_attributes"] = maxima
     required, excluded, preferred = [], [], []
-    soft_language = re.search(r"\b(ideal(?:mente)?|ojala|ojal[aá]|preferible|deseable|si tiene|de preferencia)\b", text)
     for feature in sorted(KNOWN_FEATURES):
-        term = r"(?<!\w)" + re.escape(feature) + r"(?!\w)"
-        if not re.search(term, text):
+        term = feature_pattern(feature)
+        match = re.search(term, text)
+        if not match:
             continue
-        if feature == "estacionamiento" and minima.get("parking"):
+        if feature == "estacionamiento" and ("parking" in minima or "parking" in maxima):
             # A numeric parking requirement is already checked against the
             # structured parking count; do not also require a boolean feature.
             continue
-        if feature == "bodega" and minima.get("storage"):
+        if feature == "bodega" and ("storage" in minima or "storage" in maxima):
             continue
-        if re.search(r"\b(?:sin|no|evitar|excluir)\s+(?:tener\s+|con\s+)?(?:\w+\s+){0,2}" + term, text):
+        context = re.split(r"[,;.!?]|\bpero\b|\by\s+con\b", text[:match.start()])[-1]
+        if re.search(r"\b(?:sin|no|evitar|excluir)\s+(?:tener\s+|con\s+)?(?:\w+\s+){0,2}$", context):
             excluded.append(feature)
-        elif soft_language and soft_language.start() <= text.find(feature):
+        elif re.search(r"\b(?:ideal(?:mente)?|ojala|preferible|deseable|si tiene|de preferencia)\b", context):
             preferred.append(feature)
         else:
             required.append(feature)
@@ -299,36 +328,49 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         result["excluded_features"] = excluded
     if preferred:
         result["preferred_features"] = preferred
-    price_match = re.search(
-        r"(?:hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)",
-        text)
-    if price_match:
-        raw = price_match.group(1).strip().rstrip(".,").strip()
-        explicit_currency = raw.startswith("$")
-        raw_number = raw.lstrip("$").strip()
-        is_uf = raw.endswith("uf")
-        scaled = bool(re.search(r"(?:millon(?:es)?|mil|m)$", raw_number))
-        raw_number = re.sub(r"\s*uf$", "", raw_number)
-        amount = _parse_number(raw_number)
-        if amount and is_uf:
-            result["budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
-            result["max_price_uf"] = int(round(amount))
-        elif amount and (amount >= 10_000 or explicit_currency or scaled):
-            result["max_price_clp"] = int(round(amount))
-    min_match = re.search(r"(?:desde|minimo|minima|sobre)\s*(\$?\s*[\d.,]+\s*(?:millones?|millon|mil|m)?\s*(?:uf)?)", text)
-    if min_match:
-        raw = min_match.group(1).strip().rstrip(".,").strip()
-        explicit_currency = raw.startswith("$")
-        raw_number = raw.lstrip("$").strip()
-        is_uf = raw.endswith("uf")
-        scaled = bool(re.search(r"(?:millon(?:es)?|mil|m)$", raw_number))
-        raw_number = re.sub(r"\s*uf$", "", raw_number)
-        amount = _parse_number(raw_number)
-        if amount and is_uf:
-            result["minimum_budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
-            result["min_price_uf"] = int(round(amount))
-        elif amount and (amount >= 10_000 or explicit_currency or scaled):
-            result["min_price_clp"] = int(round(amount))
+    # Scan every bound rather than treating the first numeric qualifier as
+    # a budget (e.g. "hasta 3 dormitorios, hasta 150 MM").
+    price_amount = r"(?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?\b|millon\b|mil\b|mm\b|m\b)?\s*(?:uf\b)?"
+    for bound, qualifier, note_key in (
+        ("max", r"hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de", "budget_note"),
+        ("min", r"desde|minimo|minima|sobre", "minimum_budget_note"),
+    ):
+        for match in re.finditer(r"\b(?:" + qualifier + r")\s*(" + price_amount + r")", text):
+            raw = match.group(1).strip().rstrip(".,").strip()
+            if re.match(r"\s*(?:m2|metros cuadrados|dormitorios?|dorms?|habitaciones?|banos?|estacionamientos?|bodegas?|d\b|b\b)", text[match.end():]):
+                continue
+            is_uf = raw.startswith("uf") or raw.endswith("uf")
+            explicit_currency = raw.startswith("$")
+            raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw.lstrip("$").strip())
+            scaled = bool(re.search(r"(?:millon(?:es)?|mil|mm|m)$", raw_number))
+            amount = _parse_number(raw_number)
+            if amount is None:
+                continue
+            if is_uf:
+                key = bound + "_price_uf"
+                result[note_key] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
+            elif amount >= 10_000 or explicit_currency or scaled:
+                key = bound + "_price_clp"
+            else:
+                continue
+            # Repeated constraints intersect; never silently relax a bound.
+            value = int(math.floor(amount) if bound == "max" else math.ceil(amount))
+            if key in result:
+                value = min(value, result[key]) if bound == "max" else max(value, result[key])
+            result[key] = value
+    # A single explicitly denominated amount without a bound is conventionally
+    # the budget ceiling, e.g. "depto 97 MM". Bare numbers are not prices.
+    if not any(k in result for k in ("max_price_clp", "max_price_uf", "min_price_clp", "min_price_uf")):
+        standalone = list(re.finditer(r"(?<![\w.,])(?:uf\s*[\d.,]+|\$\s*[\d.,]+(?:\s*(?:millones?\b|millon\b|mil\b|mm\b|m\b))?|[\d.,]+\s*(?:uf\b|millones?\b|millon\b|mil\b|mm\b))(?![\w.,])", text))
+        if len(standalone) == 1:
+            raw = standalone[0].group(0).strip()
+            is_uf = raw.startswith("uf") or raw.endswith("uf")
+            raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw.lstrip("$").strip())
+            amount = _parse_number(raw_number)
+            if amount:
+                result["max_price_uf" if is_uf else "max_price_clp"] = int(math.floor(amount))
+                if is_uf:
+                    result["budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
     return result
 
 
@@ -391,7 +433,7 @@ def build_profile(query: str, filters: dict[str, Any], facets: dict[str, Any]) -
     if operation not in {"venta", "arriendo"}:
         raise ValueError("Operación inválida.")
     minimum_attributes = dict(parsed.get("minimum_attributes", {}))
-    maximum_attributes: dict[str, float] = {}
+    maximum_attributes: dict[str, float] = dict(parsed.get("maximum_attributes", {}))
     for field, target in (("minimum_attributes", minimum_attributes), ("maximum_attributes", maximum_attributes)):
         explicit = filters.get(field) or {}
         if not isinstance(explicit, dict) or set(explicit) - set(ATTRIBUTES):
@@ -484,7 +526,7 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
         original = rows[card["listing_key"]]
         card["photos"] = _photo_urls(original)
         card["geo"] = _verified_geo(original)
-        metrics = request_match_metrics(profile, original)
+        metrics = request_match_metrics(profile, original, include_breakdown=True)
         card.update(metrics)
         matched = ["Operación: " + str(card.get("operation") or "")]
         if card.get("commune"):
@@ -544,7 +586,7 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
     return output
 
 
-def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+def request_match_metrics(profile: dict[str, Any], row: dict[str, Any], *, include_breakdown: bool = False) -> dict[str, Any]:
     """Count evidence-backed request criteria; this is not a model probability."""
     checks: list[tuple[str, bool | None]] = []
     scope = profile.get("match_scope") or {}
@@ -604,11 +646,8 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
         add(feature, (evidence is True) if evidence is not None else None)
     for feature in profile.get("excluded_features", []):
         evidence = _feature_evidence(row, feature)
-        add(f"Lejos de {feature}", (evidence is False) if evidence is not None else None)
-    for feature in profile.get("preferred_features", []):
-        evidence = _feature_evidence(row, feature)
-        add(feature, (evidence is True) if evidence is not None else None)
-
+        label = f"Lejos de {feature}" if _spatial_claim(feature) else f"Sin {feature}"
+        add(label, (evidence is False) if evidence is not None else None)
     target = profile.get("verified_location") or {}
     if target:
         point = _verified_geo({"geo": target})
@@ -626,12 +665,26 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
         for location in profile["location_targets"]:
             add(f"Ubicación: {public_text(location)}", None)
 
+    required_checks = list(checks)
+    for feature in profile.get("preferred_features", []):
+        evidence = _feature_evidence(row, feature)
+        add(feature, (evidence is True) if evidence is not None else None)
+    preferred_checks = checks[len(required_checks):]
     total = len(checks)
     confirmed = sum(value is True for _label, value in checks)
     unknown = [label for label, value in checks if value is None]
-    return {"match_percent": round(100 * confirmed / total) if total else None,
-            "match_confirmed": confirmed, "match_total": total,
-            "match_unknown": unknown}
+    result = {"match_percent": round(100 * confirmed / total) if total else None,
+              "match_confirmed": confirmed, "match_total": total,
+              "match_unknown": unknown}
+    failed = [label for label, value in checks if value is False]
+    if failed:
+        result["match_failed"] = failed
+    if include_breakdown:
+        result.update(match_required_total=len(required_checks),
+                      match_required_confirmed=sum(value is True for _, value in required_checks),
+                      match_preferred_total=len(preferred_checks),
+                      match_preferred_confirmed=sum(value is True for _, value in preferred_checks))
+    return result
 
 
 def _spatial_claim(feature: str) -> tuple[str, bool] | None:
@@ -642,6 +695,7 @@ def _spatial_claim(feature: str) -> tuple[str, bool] | None:
         "cercanía a universidad": "cercanía a una universidad",
         "cercanía a plaza": "cercanía a una plaza",
         "cercanía a parque": "cercanía a un parque o área verde",
+        "cercanía a mall": "cercanía a un centro comercial",
         "cercanía a supermercado": "cercanía a un supermercado",
         "cercanía a servicios de salud": "cercanía a servicios de salud",
         "cercanía a discotecas": "cercanía a lugares de vida nocturna",
@@ -979,7 +1033,7 @@ class SearchRuntime:
                 price_verified = (verification.get("price_status") in {"PRICE_MATCH", "PRICE_CHANGED"}
                                   and verification.get("price_value") is not None
                                   and verification.get("price_currency") in {"CLP", "UF"})
-            if price_verified and budget_ok is False:
+            if budget_ok is False:
                 counts["PRICE_OUT_OF_RANGE"] += 1
                 continue
             candidate["price_clp"] = live_clp or candidate.get("price_clp")
@@ -1351,7 +1405,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
 
     @app.get("/assets/{filename}")
     async def asset(filename: str):
-        if filename not in {"app.css", "app.js"}:
+        if filename not in {"app.css", "app.js", "result-view.js"}:
             raise HTTPException(404, "Recurso no encontrado")
         path = UI_DIR / filename
         return FileResponse(path, media_type="text/css" if filename.endswith(".css") else "text/javascript")
@@ -1449,7 +1503,8 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
             region = body.filters.get("region") or parsed.get("region")
             if region:
                 profile["region"] = public_text(region)[:100]
-            profile["preferred_features"] = list(parsed.get("preferred_features", []))
+            # build_profile already applies the user-confirmed preferences;
+            # do not overwrite their edits with the original draft.
             profile["_result_limit"] = body.limit
             runtime.demand.update_request_profile(request_id, profile, result_limit=body.limit)
         except (ValueError, TypeError) as exc:

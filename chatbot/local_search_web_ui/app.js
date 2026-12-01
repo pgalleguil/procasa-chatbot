@@ -45,7 +45,7 @@
     state.sourceOrder = state.facets.source_groups.map(item => item.key);
     state.selectedSourceGroups = new Set(state.sourceOrder);
     renderSourcePriority();
-    $("#commune-count").textContent = `${state.facets.communes.length} disponibles`;
+    $("#commune-count").textContent = `${state.facets.communes.length} disponibles`; filterCommunes();
     const catalog = status.catalog || {};
     const syncDate = catalog.last_successful_sync_at ? new Date(catalog.last_successful_sync_at).toLocaleString("es-CL") : "sin fecha de sincronización";
     const ageText = catalog.age_hours === null || catalog.age_hours === undefined ? "" : ` · ${catalog.age_hours} h de antigüedad`;
@@ -143,19 +143,23 @@
     const groups = submittedFilters.source_groups || [];
     if (groups.length < state.facets.source_groups.length) chips.push(["Origen", groups.map(key => state.facets.source_groups.find(item => item.key === key)?.name || key).join(", ") || "ninguno"]);
     if (submittedFilters.source_order?.length) chips.push(["Prioridad", submittedFilters.source_order.map(key => state.facets.source_groups.find(item => item.key === key)?.name || key).join(" → ")]);
-    const isUf = submittedFilters.max_price_uf || profile.max_price_uf;
+    const isUf = submittedFilters.max_price_uf || profile.max_price_uf || submittedFilters.min_price_uf || profile.min_price_uf;
     const maxPrice = isUf ? (submittedFilters.max_price_uf || profile.max_price_uf) : (submittedFilters.max_price_clp || (profile.max_price_clp < 100000000000 ? profile.max_price_clp : null));
     const minPrice = isUf ? (submittedFilters.min_price_uf || profile.min_price_uf) : (submittedFilters.min_price_clp || profile.min_price_clp);
     if (minPrice || maxPrice) chips.push([`Precio ${isUf ? "UF" : "CLP"}`, `${minPrice || "sin mínimo"} – ${maxPrice || "sin máximo"}`]);
-    if (profile.minimum_attributes?.bedrooms) chips.push(["Dormitorios", `desde ${profile.minimum_attributes.bedrooms}`]);
-    if (profile.minimum_attributes?.bathrooms) chips.push(["Baños", `desde ${profile.minimum_attributes.bathrooms}`]);
+    const attrLabels = { bedrooms: "Dormitorios", bathrooms: "Baños", parking: "Estacionamientos", storage: "Bodegas", usable_surface_m2: "Superficie útil (m²)", total_surface_m2: "Superficie total (m²)" };
+    for (const [key, label] of Object.entries(attrLabels)) {
+      const min = profile.minimum_attributes?.[key], max = profile.maximum_attributes?.[key];
+      if (min != null || max != null) chips.push([label, min === max ? String(min) : [min != null ? `desde ${min}` : "", max != null ? `hasta ${max}` : ""].filter(Boolean).join(" · ")]);
+    }
+    if (profile.excluded_features?.length) chips.push(["Excluye", profile.excluded_features.join(", ")]);
     if (profile.required_features?.length) chips.push(["Incluye", profile.required_features.join(", ")]);
     if (profile.preferred_features?.length) chips.push(["Preferencias", profile.preferred_features.join(", ")]);
     for (const [label, value] of chips) { const chip = el("span", "summary-chip"); chip.append(el("strong", "", `${label}:`), document.createTextNode(` ${value}`)); box.append(chip); }
     box.classList.toggle("hidden", !chips.length);
   };
   const setSearchBusy = busy => {
-    $("#search-button").disabled = busy || !state.facets;
+    $("#search-button").disabled = busy || !state.facets; $("#apply-filters").disabled = busy || !state.facets;
     $("#query").disabled = busy;
     $("#refresh-catalog").disabled = busy;
     $("#reload-catalog-bottom").disabled = busy;
@@ -181,6 +185,7 @@
       if (parsed.min_price_uf && !$("#price-min").value) $("#price-min").value = String(parsed.min_price_uf);
     }
     $$('[data-attr-min]').forEach(input => { if (!input.value && parsed.minimum_attributes?.[input.dataset.attrMin] !== undefined) input.value = parsed.minimum_attributes[input.dataset.attrMin]; });
+    $$('[data-attr-max]').forEach(input => { if (!input.value && parsed.maximum_attributes?.[input.dataset.attrMax] !== undefined) input.value = parsed.maximum_attributes[input.dataset.attrMax]; });
     if (!$("#required-features").value) $("#required-features").value = (parsed.required_features || []).join(", ");
     if (!$("#excluded-features").value) $("#excluded-features").value = (parsed.excluded_features || []).join(", ");
     if (!$("#preferred-features").value) $("#preferred-features").value = (parsed.preferred_features || []).join(", ");
@@ -201,7 +206,7 @@
     $("#search-button-label").textContent = "Revisar criterios";
     $("#archive-search").disabled = true;
     $("#query-summary").replaceChildren(); $("#query-summary").classList.add("hidden");
-    $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden");
+    $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden"); ["#result-overview","#result-controls","#visible-summary","#map-view"].forEach(id=>$(id).classList.add("hidden"));
     $("#result-footnote").classList.add("hidden"); $("#empty-state").classList.remove("hidden");
     $("#results-title").textContent = "Tus resultados aparecerán aquí";
     $("#results-subtitle").textContent = "Describe la búsqueda y aplica los filtros necesarios.";
@@ -222,6 +227,7 @@
     await poll();
   };
   const runSearch = async () => {
+    if ($("#search-button").disabled) return;
     const query = $("#query").value.trim();
     if (state.draftQuery && query !== state.draftQuery) resetCriteriaForNewQuery();
     const narrowedSources = allChecked("source").length < (state.facets?.sources.length || 0) || state.selectedSourceGroups.size < (state.sourceOrder.length || 0);
@@ -254,7 +260,7 @@
       const response = await api(`/api/demand/${encodeURIComponent(state.demandRequestId)}/search`, { method: "POST", body: JSON.stringify({ filters, limit: Number($("#result-limit").value || 10) }) });
       setSearchBusy(true);
       await pollJob(response.job_id, "Buscando propiedades…", async result => {
-        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all";
+        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all"; resetResultControls();
         $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "all"));
         setQuerySummary(result.profile, filters, response.parsed); renderResults(); setSearchBusy(false);
         state.awaitingConfirmation = false; $("#search-button-label").textContent = "Revisar criterios";
@@ -314,9 +320,11 @@
     topline.append(title, badge, checkbox); content.append(topline);
     const price = priceText(card); const priceLine = el("div", "price-line"); priceLine.append(el("strong", "price-main", price.main)); if (price.alternate) priceLine.append(el("span", "price-alt", price.alternate)); content.append(priceLine);
     const meta = el("div", "property-meta");
+    if(card.property_code) addMeta(meta, `Código ${card.property_code}`);
     addMeta(meta, card.commune); addMeta(meta, card.sector && card.sector !== "Sector no informado" ? card.sector : "");
     addMeta(meta, card.attributes_display); if (card.operation) addMeta(meta, card.operation);
-    if (Number.isFinite(Number(card.match_percent))) addMeta(meta, `Requisitos con evidencia: ${card.match_confirmed}/${card.match_total} · ${card.match_percent}%`);
+    const match=ProcasaResultView.evidence(card);
+    if(match){ const box=el("div","match-box"), line=el("div","match-line"); line.append(el("strong","match-value",`${match.percent}%`),el("span","",`${match.confirmed}/${match.total} criterios respaldados`)); const track=el("progress","match-progress"); track.max=100; track.value=match.percent; track.setAttribute("aria-label",`Coincidencia ${match.percent} por ciento`); box.append(line,track); if(card.match_required_total!=null) box.append(el("small","match-breakdown",`Obligatorios ${card.match_required_confirmed}/${card.match_required_total}${card.match_preferred_total ? ` · Preferencias ${card.match_preferred_confirmed}/${card.match_preferred_total}` : ""}`)); content.append(box); }
     if (card.source_updated_at) addMeta(meta, `Prop360 actualizado: ${new Date(card.source_updated_at).toLocaleDateString("es-CL")}`);
     if (card.last_verified_at) addMeta(meta, `Página pública revisada: ${new Date(card.last_verified_at).toLocaleString("es-CL")}`);
     content.append(meta);
@@ -324,7 +332,7 @@
     const featureText = (card.features_display || "").split(" · ").filter(Boolean).slice(0, 5);
     if (featureText.length) { const features = el("div", "feature-chips"); featureText.forEach(text => features.append(el("span", "feature-chip", text))); content.append(features); }
     const declaredEvidence = (card.coincidencias || []).find(item => /^(La ficha declara|La ficha describe|El anuncio declara|La descripción de fotografía respalda|La descripción automática de imagen sugiere)/.test(item));
-    const unknownFeatures = (card.match_unknown || []).filter(item => /cercan|distancia|sector|tranquil|colegio|supermerc|metro|plaza|discoteca|barrio rojo|vista|playa|mar/i.test(item));
+    const unknownFeatures = card.match_unknown || [];
     if (declaredEvidence) content.append(el("p", "evidence-note unknown", `Evidencia pendiente de confirmar: ${declaredEvidence}`));
     else if (unknownFeatures.length) content.append(el("p", "evidence-note unknown", `Sin evidencia en la ficha: ${unknownFeatures.slice(0, 3).join("; ")}`));
     const bottom = el("div", "card-bottom"); const source = el("div", "source-line");
@@ -341,6 +349,7 @@
     details.append(el("strong", "", "Cobertura de requisitos"));
     details.append(el("span", "", `${card.match_confirmed}/${card.match_total} criterios con evidencia explícita · ${card.match_percent}% (no es una probabilidad del modelo).`));
     if (card.match_unknown?.length) { const unknown = el("ul", "reason-list"); card.match_unknown.forEach(item => unknown.append(el("li", "", `Sin evidencia: ${item}`))); details.append(unknown); }
+    if (card.match_failed?.length) { const failed = el("ul", "reason-list"); card.match_failed.forEach(item => failed.append(el("li", "", `No cumple: ${item}`))); details.append(failed); }
     details.append(el("strong", "", "Estado de revisión")); details.append(el("span", "", card.estado || "Revisar ficha"));
     if (isProcasa) {
       details.append(el("strong", "", "Disponibilidad comercial interna"));
@@ -364,15 +373,19 @@
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path"); path.setAttribute("d", "M5 18 20 6l15 12M9 16v18h22V16M16 34V23h8v11M14 19h3m6 0h3"); icon.append(path);
     node.append(icon, el("span", "", "Fotografía no disponible")); return node;
   };
-  const visibleResults = () => (state.result?.results || []).filter(card => state.filterTab === "all" || card.grupo === state.filterTab);
+  const visibleResults = () => ProcasaResultView.selectResults(state.result?.results || [], {tab: state.filterTab, sort: $("#result-sort").value, minMatch: Number($("#match-min").value), source: $("#result-source").value, text: $("#result-text").value});
+  const resetResultControls = () => { $("#result-sort").value="recommended"; $("#match-min").value="0"; $("#result-source").value=""; $("#result-text").value=""; };
+  const filterCommunes = () => { const q=ProcasaResultView.fold($("#commune-search").value); $$("#commune-options .check-option").forEach(label=>label.classList.toggle("hidden",!ProcasaResultView.fold(label.querySelector("input").value).includes(q))); };
+  const updateResultSources = rows => { const select=$("#result-source"), previous=select.value; const names=new Map(rows.filter(row=>row.source_group).map(row=>[row.source_group,row.source_group_label||row.source_group])); select.replaceChildren(new Option("Todos los orígenes",""),...[...names].map(([key,name])=>new Option(name,key))); select.value=names.has(previous)?previous:""; };
   const renderResults = () => {
     const result = state.result; const list = $("#results-list"); list.replaceChildren();
     if (!result) return;
-    if (state.filterTab === "compatible" && !result.compatible_count && result.review_count) {
-      state.filterTab = "review";
-      $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "review"));
-    }
+    updateResultSources(result.results);
     $("#processing-panel").classList.add("hidden"); $("#empty-state").classList.add("hidden"); $("#results-toolbar").classList.remove("hidden"); $("#result-footnote").classList.remove("hidden");
+    ["#result-overview","#result-controls","#visible-summary"].forEach(id=>$(id).classList.remove("hidden"));
+    $("#overview-compatible").textContent=result.results.filter(r=>r.grupo==="compatible").length;
+    $("#overview-review").textContent=result.results.filter(r=>r.grupo==="review").length;
+    $("#overview-complete").textContent=result.results.filter(r=>ProcasaResultView.evidence(r)?.percent===100).length;
     $("#tab-all-count").textContent = result.results.length.toLocaleString("es-CL");
     $("#tab-compatible-count").textContent = result.compatible_count.toLocaleString("es-CL"); $("#tab-review-count").textContent = result.review_count.toLocaleString("es-CL");
     const totalReview = Number(result.review_candidates_count ?? result.review_count ?? 0);
@@ -385,11 +398,12 @@
     const evidenceSummary = result.results.some(card => Number(card.match_total) > 0) ? ` · evidencia completa en ficha: ${fullEvidence}/${result.results.length} visibles` : "";
     $("#results-subtitle").textContent = result.archive_only ? `${result.review_count} registros históricos · sin confirmar disponibilidad · búsqueda léxica local` : `${outcomes}${pending}${more}${evidenceSummary} · ${methods}${reranked} · ${result.elapsed_ms} ms`;
     $("#result-footnote").textContent = result.archive_only ? "Estas fichas se conservan para consulta histórica y no constituyen alternativas comerciales vigentes. Verifica publicación, precio y referencias antes de cualquier gestión." : "La cobertura cuenta requisitos explícitos respaldados por la ficha; no es una probabilidad. La cercanía descrita en el anuncio no equivale a distancia verificada por coordenadas.";
-    for (const card of visibleResults()) list.append(cardElement(card));
-    list.classList.toggle("hidden", state.view !== "list"); $("#map-view").classList.toggle("hidden", state.view !== "map");
+    const visible=visibleResults(); for(const card of visible) list.append(cardElement(card));
+    list.classList.toggle("grid-layout",state.view==="grid"); list.classList.toggle("hidden",state.view==="map"); $("#map-view").classList.toggle("hidden",state.view!=="map");
+    $("#visible-summary").textContent=`${visible.length} de ${result.results.length} fichas recuperadas · compatibles primero · filtros de pantalla`; $("#select-visible").disabled=!visible.length;
     $("#export-button").disabled = state.selected.size === 0; updateSelection();
     if (state.view === "map") renderMap();
-    if (!visibleResults().length) { const empty = el("p", "muted", result.candidate_pool_exhausted ? "Se agotaron los candidatos disponibles para esta búsqueda; no quedaron anuncios confirmados." : "No hay resultados en esta pestaña. Prueba otra pestaña o cambia los filtros."); list.append(empty); }
+    if (!visible.length) list.append(el("p","empty-filter-result",result.results.length?"Ninguna ficha coincide con estos filtros de pantalla. Restablece los filtros o cambia de pestaña.":"No hay candidatas con estos criterios. Revisa los requisitos obligatorios."));
   };
   const updateSelection = () => { $("#selected-count").textContent = state.selected.size.toLocaleString("es-CL"); $("#export-button").disabled = state.selected.size === 0 || !state.searchId; };
   const renderMap = () => {
@@ -417,7 +431,7 @@
       const group = document.createElementNS(svgNS, "g"); group.setAttribute("tabindex", "0"); group.setAttribute("role", "button"); group.setAttribute("aria-label", `${n}. ${marker.title || marker.commune}`);
       const circle = document.createElementNS(svgNS, "circle"); circle.setAttribute("cx", x); circle.setAttribute("cy", y); circle.setAttribute("r", "9"); circle.setAttribute("class", `map-marker ${marker.grupo}`); group.append(circle);
       const label = document.createElementNS(svgNS, "text"); label.setAttribute("x", x + 12); label.setAttribute("y", y + 3); label.setAttribute("class", "map-label"); label.textContent = `${n}. ${marker.commune || "Propiedad"}`; group.append(label);
-      const focus = () => { $(".property-card[data-key=\"" + CSS.escape(marker.listing_key) + "\"]")?.scrollIntoView({ behavior: "smooth", block: "center" }); };
+      const focus = () => { state.view="list"; $$("[data-view]").forEach(button=>button.classList.toggle("active",button.dataset.view==="list")); renderResults(); $(".property-card[data-key=\"" + CSS.escape(marker.listing_key) + "\"]")?.scrollIntoView({ behavior: "smooth", block: "center" }); };
       group.addEventListener("click", focus); group.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); focus(); } }); svg.append(group);
     });
     let zoom = 1, centerX = 400, centerY = 225;
@@ -468,7 +482,7 @@
     try {
       const response = await api(`/api/history/${encodeURIComponent(item.search_id)}/run`, { method: "POST", body: "{}" });
       await pollJob(response.job_id, "Ejecutando búsqueda guardada…", async result => {
-        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all";
+        state.result = result; state.searchId = result.search_id; state.selected.clear(); state.filterTab = "all"; resetResultControls();
         $$('[data-result-tab]').forEach(button => button.classList.toggle("active", button.dataset.resultTab === "all"));
         setQuerySummary(result.profile, profileFilters(result.profile)); renderResults(); setSearchBusy(false);
         setProgress("Búsqueda lista", "La búsqueda guardada se ejecutó con el catálogo local actual.", 100, "Listo", true); await loadHistory();
@@ -514,7 +528,7 @@
       const response = await api("/api/catalog/reload", { method: "POST", body: "{}" }); setSearchBusy(true); state.result = null;
       setProgress("Actualizando catálogo local…", "Los textos ya presentes se reutilizan desde la caché SQLite; se calculan solo los embeddings faltantes.", 7, "Catálogo");
       await pollJob(response.job_id, "Actualizando catálogo local…", async result => {
-        await loadFacets(); $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden"); $("#result-footnote").classList.add("hidden"); $("#empty-state").classList.remove("hidden"); $("#results-title").textContent = "Tus resultados aparecerán aquí"; $("#results-subtitle").textContent = "Describe la búsqueda y aplica los filtros necesarios.";
+        await loadFacets(); $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden"); ["#result-overview","#result-controls","#visible-summary","#map-view"].forEach(id=>$(id).classList.add("hidden")); $("#result-footnote").classList.add("hidden"); $("#empty-state").classList.remove("hidden"); $("#results-title").textContent = "Tus resultados aparecerán aquí"; $("#results-subtitle").textContent = "Describe la búsqueda y aplica los filtros necesarios.";
         setSearchBusy(false); setProgress("Catálogo actualizado", `${result.rows.toLocaleString("es-CL")} fichas · caché SQLite incremental`, 100, "Listo", true); showToast("Catálogo local actualizado.");
       });
     } catch (error) { setSearchBusy(false); showToast(error.message, true); }
@@ -527,7 +541,7 @@
       await pollJob(response.job_id, "Sincronizando cartera PROCASA…", async result => {
         const report = result.sync || {};
         await loadFacets();
-        $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden");
+        $("#results-list").replaceChildren(); $("#results-toolbar").classList.add("hidden"); ["#result-overview","#result-controls","#visible-summary","#map-view"].forEach(id=>$(id).classList.add("hidden"));
         $("#result-footnote").classList.add("hidden"); $("#empty-state").classList.remove("hidden");
         $("#results-title").textContent = "Tus resultados aparecerán aquí";
         $("#results-subtitle").textContent = "Describe la búsqueda y aplica los filtros necesarios.";
@@ -563,7 +577,7 @@
       yapoButton.disabled = !state.demandRequestId || state.awaitingConfirmation || !state.yapoEnabled;
       yapoButton.title = state.yapoEnabled ? "Buscar nuevas alternativas en Yapo" : `Yapo bloqueado hasta certificar el scraper. ${status.yapo_certification?.reason || "Habilitación local desactivada."}`;
       $("#top-status-text").textContent = status.ready ? `${status.models_loaded ? "Modelos cargados" : "Modelos pendientes"} · ${status.gpu} · ${status.rows.toLocaleString("es-CL")} fichas` : status.error ? "Error al cargar el motor" : status.message;
-      if (status.ready && !state.facets) { await loadFacets(); await loadHistory(); $("#search-button").disabled = false; setProgress("Buscador listo", `${status.rows.toLocaleString("es-CL")} fichas listas para búsqueda local.`, 100, "Listo", true); }
+      if (status.ready && !state.facets) { await loadFacets(); await loadHistory(); $("#search-button").disabled = false; $("#apply-filters").disabled=false; setProgress("Buscador listo", `${status.rows.toLocaleString("es-CL")} fichas listas para búsqueda local.`, 100, "Listo", true); }
       else if (!status.ready && status.phase === "error") { setProgress("No se pudo iniciar el buscador", status.error || status.message, 100, "Error"); }
       else if (!status.ready) setProgress("Preparando el buscador local", status.message, status.percent || 2, status.phase || "Cargando");
     } catch (error) { $("#top-status-text").textContent = "Servidor local sin respuesta"; $("#status-dot").classList.add("error"); }
@@ -571,6 +585,13 @@
   };
 
   $("#search-button").addEventListener("click", runSearch);
+  $("#apply-filters").addEventListener("click",runSearch);
+  $("#commune-search").addEventListener("input",filterCommunes);
+  $("#toggle-filters").addEventListener("click",()=>{const hidden=$("#filter-body").classList.toggle("hidden");$("#toggle-filters").textContent=hidden?"Mostrar":"Ocultar";$("#toggle-filters").setAttribute("aria-expanded",String(!hidden));});
+  $$("[data-example]").forEach(button=>button.addEventListener("click",()=>{if($("#query").disabled)return;$("#query").value=button.dataset.example;$("#query").dispatchEvent(new Event("input"));$("#query").focus();}));
+  ["#result-sort","#match-min","#result-source"].forEach(id=>$(id).addEventListener("change",renderResults));
+  $("#result-text").addEventListener("input",renderResults);
+  $("#reset-result-controls").addEventListener("click",()=>{resetResultControls();renderResults();});
   $("#query").addEventListener("input", () => {
     const query = $("#query").value.trim();
     if (state.draftQuery && query !== state.draftQuery) resetCriteriaForNewQuery();
@@ -586,6 +607,6 @@
   $$("[data-result-tab]").forEach(button => button.addEventListener("click", () => { state.filterTab = button.dataset.resultTab; $$("[data-result-tab]").forEach(other => other.classList.toggle("active", other === button)); renderResults(); }));
   $$("[data-view]").forEach(button => button.addEventListener("click", () => { state.view = button.dataset.view; $$("[data-view]").forEach(other => other.classList.toggle("active", other === button)); renderResults(); }));
   $("#select-visible").addEventListener("click", () => { const rows = visibleResults(); const allSelected = rows.every(row => state.selected.has(row.listing_key)); rows.forEach(row => allSelected ? state.selected.delete(row.listing_key) : state.selected.add(row.listing_key)); renderResults(); });
-  $("#clear-filters").addEventListener("click", () => { $("#operation").value = ""; $$("input[name='commune'],input[name='property-type']").forEach(input => { input.checked = false; }); $$('input[name="source"]').forEach(input => { input.checked = true; }); $$('[data-attr-min],[data-attr-max]').forEach(input => { input.value = ""; }); $("#price-min").value = ""; $("#price-max").value = ""; $("#required-features").value = ""; $("#excluded-features").value = ""; state.selectedSourceGroups = new Set(state.sourceOrder); renderSourcePriority(); showToast("Filtros opcionales limpiados."); });
+  $("#clear-filters").addEventListener("click", () => { $("#region-filter").value=""; $("#price-currency").value="CLP"; $("#preferred-features").value=""; $("#commune-search").value=""; filterCommunes(); $("#operation").value = ""; $$("input[name='commune'],input[name='property-type']").forEach(input => { input.checked = false; }); $$('input[name="source"]').forEach(input => { input.checked = true; }); $$('[data-attr-min],[data-attr-max]').forEach(input => { input.value = ""; }); $("#price-min").value = ""; $("#price-max").value = ""; $("#required-features").value = ""; $("#excluded-features").value = ""; state.selectedSourceGroups = new Set(state.sourceOrder); renderSourcePriority(); showToast("Filtros opcionales limpiados."); });
   statusLoop();
 })();

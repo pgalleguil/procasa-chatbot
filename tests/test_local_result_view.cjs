@@ -1,0 +1,13 @@
+const test=require("node:test"),assert=require("node:assert/strict");
+const {selectResults,evidence}=require("../chatbot/local_search_web_ui/result-view.js");
+const rows=[{listing_key:"a",grupo:"compatible",match_percent:80,match_total:5,match_confirmed:4,price_clp:120,commune:"Ñuñoa",source_group:"sucre"},{listing_key:"b",grupo:"compatible",match_percent:100,price_clp:150,source_group:"other"},{listing_key:"c",grupo:"review",match_percent:100,price_clp:80,commune:"Ñuñoa",source_group:"sucre"},{listing_key:"d",grupo:"compatible",match_percent:null,price_clp:null}];
+const keys=r=>r.map(x=>x.listing_key);
+test("default and eligibility",()=>assert.deepEqual(keys(selectResults(rows)),["a","b","d","c"]));
+test("match order, unknown last",()=>assert.deepEqual(keys(selectResults(rows,{sort:"match"})),["b","a","d","c"]));
+test("ascending price",()=>assert.deepEqual(keys(selectResults(rows,{sort:"price-asc"})),["a","b","d","c"]));
+test("descending price",()=>assert.deepEqual(keys(selectResults(rows,{sort:"price-desc"})),["b","a","d","c"]));
+test("threshold and source",()=>assert.deepEqual(keys(selectResults(rows,{minMatch:90,source:"sucre"})),["c"]));
+test("accent insensitive",()=>assert.deepEqual(keys(selectResults(rows,{text:"nunoa",tab:"review"})),["c"]));
+test("unknown evidence",()=>assert.equal(evidence(rows[3]),null));
+test("known evidence",()=>assert.deepEqual(evidence(rows[0]),{percent:80,total:5,confirmed:4}));
+test("immutable classification",()=>{selectResults(rows,{sort:"match"});assert.deepEqual(keys(rows),["a","b","c","d"]);assert.equal(rows[2].grupo,"review");});

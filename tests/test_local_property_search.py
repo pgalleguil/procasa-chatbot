@@ -472,3 +472,125 @@ def test_invalid_profile_types():
     for p in ([], {**PROFILE,"query":123}, {**PROFILE,"minimum_attributes":[]}):
         with pytest.raises(ValueError):
             index.search(p, now=NOW)
+
+
+@pytest.mark.parametrize(("feature", "attribute"), [("estacionamiento", "parking"), ("bodega", "storage")])
+def test_excluded_amenities_use_structured_counts(feature, attribute):
+    profile = {**PROFILE, "excluded_features": [feature]}
+    rows = [row("zero", attributes={"bedrooms": 3, attribute: 0}),
+            row("positive", attributes={"bedrooms": 3, attribute: 1}),
+            row("unknown", attributes={"bedrooms": 3})]
+    result = LocalPropertyIndex(rows).search(profile, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["zero"]
+    assert [x["listing_key"] for x in result["review"]] == ["unknown"]
+    assert sum(result["excluded"].values()) == 1
+
+
+def test_confirmed_preference_precedes_semantic_score_inside_same_source_and_tier():
+    class ReverseReranker:
+        def score(self, query, docs):
+            return [100 if "patio amplio" in doc else 0 for doc in docs]
+    rows = [row("preferred", features={"terraza": True}),
+            row("semantic", description="patio amplio", features={"terraza": False}),
+            row("expensive", price_clp=150_000_000, features={"terraza": True})]
+    result = LocalPropertyIndex(rows, reranker=ReverseReranker()).search(
+        {**PROFILE, "preferred_features": ["terraza"]}, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["preferred", "semantic"]
+    assert result["compatible"][0]["preferred_evidence_count"] == 1
+    assert result["excluded"] == {"OVER_BUDGET": 1}
+
+
+@pytest.mark.parametrize(("features", "description", "expected"), [
+    ({"has_terrace": True}, "Casa", "compatible"),
+    ({"has_terrace": False}, "Casa", "excluded"),
+    ({"terraza": None}, "Casa", "review"),
+    ({}, "Casa cerca de una terraza", "review"),
+])
+def test_prop360_feature_aliases_and_unknowns(features, description, expected):
+    profile = {**PROFILE, "required_features": ["terraza"]}
+    result = LocalPropertyIndex([row("a", features=features, description=description)]).search(profile, now=NOW)
+    assert bool(result["compatible"]) == (expected == "compatible")
+    assert bool(result["review"]) == (expected == "review")
+    assert bool(result["excluded"]) == (expected == "excluded")
+
+
+def test_lexical_aliases_do_not_change_embedding_document():
+    from chatbot.local_property_search import lexical_tokens
+    assert "terraza" in lexical_tokens("has_terrace")
+    assert "departamento" in lexical_tokens("depto")
+    assert "americana" in lexical_tokens("cocina integrada")
+    assert "has_terrace" in property_text(row("a", features={"has_terrace": True}))
+
+
+def test_negation_does_not_cross_explicit_positive_clause():
+    result = LocalPropertyIndex([row("a", description="Sin piscina y con terraza")]).search(
+        {**PROFILE, "required_features": ["terraza"], "excluded_features": ["piscina"]}, now=NOW)
+    assert result["compatible_count"] == 1
+
+
+def test_reranking_considers_candidates_from_second_visible_source():
+    class Reranker:
+        def score(self, query, texts):
+            return [10 if "ganadora" in t else 0 for t in texts]
+    rows = [
+        row("a", procasa_office="PROCASA SUCRE"),
+        row("b", procasa_office="PROCASA LAS CONDES", description="patio amplio"),
+        row("c", procasa_office="PROCASA LAS CONDES", description="ganadora"),
+    ]
+    result = LocalPropertyIndex(rows, reranker=Reranker(), rerank_pool=2).search(PROFILE, limit=2, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["a", "c"]
+
+
+def test_dense_and_rerank_receive_expanded_inmobiliary_shorthand():
+    from chatbot.local_property_search import ranking_query_text
+    assert ranking_query_text({"query": "dpto 2D 2B"}) == "departamento 2 dormitorios 2 baños"
+
+
+@pytest.mark.parametrize(("term", "description", "state"), [
+    ("cercanía a mall", "A pasos del centro comercial", "compatible"),
+    ("cercanía a mall", "Mall en la comuna", "review"),
+    ("cercanía a mall", "Lejos del mall", "excluded"),
+    ("sol de mañana", "Recibe sol por la mañana", "compatible"),
+    ("sol de mañana", "Orientación oriente", "review"),
+    ("sol de mañana", "Sin sol de mañana", "excluded"),
+    ("jardín soleado", "Jardín soleado", "compatible"),
+    ("jardín soleado", "Jardín y living luminoso", "review"),
+    ("sector tranquilo", "Barrio silencioso", "compatible"),
+    ("sector tranquilo", "Edificio con aislación acústica", "review"),
+    ("sector tranquilo", "Zona muy ruidosa", "excluded"),
+])
+def test_semantic_listing_evidence_is_not_invented(term, description, state):
+    result = LocalPropertyIndex([row("a", description=description)]).search(
+        {**PROFILE, "required_features": [term]}, now=NOW)
+    assert bool(result["compatible"]) == (state == "compatible")
+    assert bool(result["review"]) == (state == "review")
+    assert bool(result["excluded"]) == (state == "excluded")
+
+
+def test_sea_view_text_discovery_stays_pending_and_ranks_above_no_claim():
+    rows = [row("no-claim", description="A pasos de la playa"),
+            row("claim", description="Vista panorámica al mar")]
+    result = LocalPropertyIndex(rows).search(
+        {**PROFILE, "required_features": ["vista al mar/playa"]}, now=NOW)
+    assert result["compatible_count"] == 0
+    assert [item["listing_key"] for item in result["review"]] == ["claim", "no-claim"]
+
+
+def test_dense_facets_are_batched_and_cannot_override_filters():
+    class Vector:
+        def __matmul__(self, other):
+            return .9
+    class Embedder:
+        def __init__(self):
+            self.calls = []
+        def encode(self, texts):
+            self.calls.append(list(texts))
+            return [Vector() for _ in texts]
+    encoder = Embedder()
+    rows = [row("good", description="Cerca del mall, barrio tranquilo"),
+            row("bad", price_clp=200_000_000, description="Cerca del mall, barrio tranquilo")]
+    result = LocalPropertyIndex(rows, encoder).search(
+        {**PROFILE, "required_features": ["cercanía a mall", "sector tranquilo"]}, now=NOW)
+    assert encoder.calls[-1][1:] == ["cercanía a mall", "sector tranquilo"]
+    assert result["compatible_count"] == 1
+    assert result["excluded"] == {"OVER_BUDGET": 1}

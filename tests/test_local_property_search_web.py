@@ -404,6 +404,8 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert status["index_build_count"] == 1
         assert client.get("/").status_code == 200
         assert "<html" in client.get("/").text
+        assert client.get("/assets/result-view.js").status_code == 200
+        assert 'id="result-sort"' in client.get("/").text
         app_js = client.get("/assets/app.js")
         assert app_js.status_code == 200
         assert 'filterTab: "all"' in app_js.text
@@ -580,3 +582,90 @@ def test_procasa_sync_requires_sqlite_path_and_never_falls_back_to_mongo_uri(tmp
             time.sleep(.01)
         assert job["status"] == "done", job
         assert job["result"]["sync"]["new_properties"] == 2
+
+
+@pytest.mark.parametrize(("query", "key", "value"), [
+    ("departamento venta hasta UF 6.000", "max_price_uf", 6000),
+    ("departamento venta presupuesto de UF 2.500", "max_price_uf", 2500),
+    ("departamento venta desde UF 3.000", "min_price_uf", 3000),
+    ("departamento venta hasta 6.000 UF", "max_price_uf", 6000),
+    ("casa venta hasta $150 millones", "max_price_clp", 150000000),
+])
+def test_chilean_budget_currency_prefix_and_suffix(query, key, value):
+    profile, parsed = build_profile(query, {}, facets())
+    assert parsed[key] == value
+    assert profile[key] == value
+
+
+def test_optional_parking_is_not_a_hard_minimum():
+    profile, _ = build_profile("departamento venta, idealmente con estacionamiento", {}, facets())
+    assert "parking" not in profile["minimum_attributes"]
+    assert profile["preferred_features"] == ["estacionamiento"]
+
+
+def test_parser_handles_shorthand_surface_and_millions():
+    profile, _ = build_profile("dpto venta 2D 2B, desde 70 m2 utiles, hasta 150 MM", {}, facets())
+    assert profile["property_types"] == ["DEPARTAMENTO"]
+    assert profile["minimum_attributes"] == {"bedrooms": 2, "bathrooms": 2, "usable_surface_m2": 70}
+    assert profile["max_price_clp"] == 150_000_000
+
+
+def test_parser_does_not_confuse_surface_and_price():
+    profile, _ = build_profile("casa venta hasta 80 m2 utiles", {}, facets())
+    assert profile["maximum_attributes"] == {"usable_surface_m2": 80}
+    assert profile["max_price_clp"] == 100_000_000_000
+
+
+def test_parser_explicit_maximum_and_exact_counts():
+    profile, _ = build_profile("casa venta hasta 3 dormitorios, exactamente 2 baños", {}, facets())
+    assert profile["minimum_attributes"] == {"bathrooms": 2}
+    assert profile["maximum_attributes"] == {"bedrooms": 3, "bathrooms": 2}
+
+
+def test_parser_aliases_and_negation_scope():
+    parsed = parse_natural_query("casa venta sin piscina y con terrazas y cocina integrada", facets())
+    assert parsed["excluded_features"] == ["piscina"]
+    assert set(parsed["required_features"]) == {"terraza", "cocina americana"}
+
+
+def test_parser_preference_scope_does_not_leak_across_clauses():
+    parsed = parse_natural_query("casa venta idealmente terraza, con patio", facets())
+    assert parsed["preferred_features"] == ["terraza"]
+    assert parsed["required_features"] == ["patio"]
+
+
+@pytest.mark.parametrize(("query", "budget"), [
+    ("casa venta hasta 3 dormitorios, hasta 150 MM", 150_000_000),
+    ("casa venta hasta 80 m2 utiles, hasta 120 millones", 120_000_000),
+    ("casa venta 97 MM", 97_000_000),
+    ("casa venta hasta 150 millones, tope 120 millones", 120_000_000),
+])
+def test_budget_is_not_lost_after_attribute_bounds(query, budget):
+    profile, _ = build_profile(query, {}, facets())
+    assert profile["max_price_clp"] == budget
+
+
+def test_uf_range_must_be_consistent():
+    with pytest.raises(ValueError):
+        build_profile("casa venta desde UF 6000 hasta UF 5000", {}, facets())
+
+
+def test_match_breakdown_separates_preferences():
+    profile, _ = build_profile("departamento venta Las Condes, idealmente con terraza", {}, facets())
+    sample = {**ROWS["listing-1"], "features": {"terraza": False}}
+    metrics = request_match_metrics(profile, sample, include_breakdown=True)
+    assert metrics["match_required_confirmed"] == metrics["match_required_total"]
+    assert metrics["match_preferred_total"] == 1
+    assert metrics["match_preferred_confirmed"] == 0
+    assert metrics["match_percent"] < 100
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("casa venta cerca del metro y del mall, con sol de mañana", ["cercanía al metro", "cercanía a mall", "sol de mañana"]),
+    ("casa venta cerca de colegios y centros comerciales, que haya silencio", ["cercanía a colegio", "cercanía a mall", "sector tranquilo"]),
+    ("departamento venta vista al mar", ["vista al mar/playa"]),
+    ("casa venta con jardín soleado", ["jardín soleado"]),
+])
+def test_semantic_request_examples_are_explicitly_retained(query, expected):
+    parsed = parse_natural_query(query, facets())
+    assert set(expected) <= set(parsed.get("required_features", []))

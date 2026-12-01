@@ -37,6 +37,7 @@ _SPATIAL_TARGETS = (
     ("cercanía a universidad", r"(?:universidades?|campus)", {"near_university", "university nearby"}),
     ("cercanía a plaza", r"plazas?", {"near_plaza", "plaza cercana"}),
     ("cercanía a parque", r"(?:parques?|areas?\s+verdes?)", {"near_park", "near_green_area", "park nearby"}),
+    ("cercanía a mall", r"(?:malls?|centros?\s+comerciales?)", {"near_mall", "near_shopping_center"}),
     ("cercanía a supermercado", r"supermercados?", {"near_supermarket", "supermarket nearby"}),
     ("cercanía a servicios de salud", r"(?:hospitales?|clinicas?|consultorios?|farmacias?|centros?\s+medicos?)", {"near_health_service", "near_hospital", "near_pharmacy"}),
     ("cercanía a discotecas", r"(?:discotecas?|clubs?\s+nocturnos?|pubs?|bares?)", {"near_nightlife", "near_discotheque", "nightlife nearby"}),
@@ -95,8 +96,54 @@ def public_value(value):
     return value
 
 
+FEATURE_TERMS = {
+    "patio": ("patio", "patios", "has_patio"),
+    "terraza": ("terraza", "terrazas", "has_terrace"),
+    "balcon": ("balcon", "balcones", "has_balcony"),
+    "jardin": ("jardin", "jardines", "jardinformado"),
+    "parrilla": ("parrilla", "parrillas", "has_grill"),
+    "aire acondicionado": ("aire acondicionado", "has_air_conditioning"),
+    "ascensor": ("ascensor", "ascensores"),
+    "estacionamiento": ("estacionamiento", "estacionamientos", "parking"),
+    "bodega": ("bodega", "bodegas", "storage"),
+    "piscina": ("piscina", "piscinas"),
+    "cocina americana": ("cocina americana", "cocina integrada", "cocina abierta"),
+    "cocina cerrada": ("cocina cerrada", "cocina independiente", "cocina separada"),
+    "home office": ("home office", "espacio de trabajo", "espacio para teletrabajo"),
+    "logia": ("logia", "logias"),
+    "quincho": ("quincho", "quinchos"),
+    "pieza de servicio": ("pieza de servicio", "dormitorio de servicio", "habitacion de servicio"),
+    "walk in closet": ("walk in closet", "walk-in closet", "walkincloset"),
+    "sol de mañana": ("sol de mañana", "sol en la mañana", "sol por la mañana", "sol matinal", "sol de la mañana", "sol de manana", "sol en la manana", "sol por la manana", "sol de la manana"),
+    "sol de tarde": ("sol de tarde", "sol en la tarde", "sol por la tarde", "sol de la tarde", "sol vespertino"),
+    "buena iluminación natural": ("buena iluminación natural", "mucha luz natural", "luminoso", "luminosa", "muy iluminado", "muy iluminada", "iluminacion natural"),
+    "jardín soleado": ("jardín soleado", "jardín con sol", "sol en el jardín", "sol en jardín", "jardín recibe sol", "jardin soleado"),
+    "vista despejada": ("vista despejada", "vistas despejadas", "vista sin obstrucciones"),
+}
+
+def _feature_aliases(term):
+    normalized = fold(term).replace("_", " ")
+    for aliases in FEATURE_TERMS.values():
+        if normalized in {fold(x).replace("_", " ") for x in aliases}:
+            return aliases
+    return (fold(term),)
+
+def feature_pattern(term):
+    return r"(?<!\w)(?:" + "|".join(
+        re.escape(fold(x)) for x in sorted(set(_feature_aliases(term)), key=lambda x: (-len(x), x))) + r")(?!\w)"
+
 def tokens(text):
     return re.findall(r"[a-z0-9]+", fold(public_text(text)))
+
+def lexical_tokens(text):
+    """Normalize explicit aliases for BM25; preserve embedding documents."""
+    normalized = fold(public_text(text))
+    for canonical in FEATURE_TERMS:
+        normalized = re.sub(feature_pattern(canonical), canonical, normalized)
+    normalized = re.sub(r"\b(?:depto|dpto|departamentos|deptos|dptos)\b", "departamento", normalized)
+    normalized = re.sub(r"\b(?:dorms?|dormitorio|habitaciones?|bedrooms)\b", "dormitorios", normalized)
+    normalized = re.sub(r"\b(?:banos?|bathrooms)\b", "banos", normalized)
+    return tokens(normalized)
 
 def number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -265,6 +312,16 @@ def profile_text(profile):
     # Hard filters already enforce commune/type; rank by actual preferences.
     return str(profile.get("query") or "").strip()
 
+def ranking_query_text(profile):
+    """Expand unambiguous abbreviations for dense retrieval and reranking.
+    Existing catalog embeddings stay byte-for-byte compatible.
+    """
+    text = profile_text(profile)
+    text = re.sub(r"\b(?:depto|dpto|deptos|dptos)\b", "departamento", text, flags=re.I)
+    text = re.sub(r"\b(\d+)\s*d\b", r"\1 dormitorios", text, flags=re.I)
+    text = re.sub(r"\b(\d+)\s*b\b", r"\1 baños", text, flags=re.I)
+    return text
+
 def _recent(value, hours, now):
     if isinstance(value, str):
         try:
@@ -345,7 +402,9 @@ def parse_spatial_query_features(query):
     """
     text = fold(query)
     required, excluded, preferred = [], [], []
-    soft = _SPATIAL_SOFT.search(text)
+    def soft_at(position):
+        clause = re.split(r"[;.!?]|\b(?:pero|sin embargo|aunque)\b", text[:position])[-1]
+        return bool(_SPATIAL_SOFT.search(clause))
     for base, target_pattern, _aliases in _SPATIAL_TARGETS:
         for match in re.finditer(r"(?<!\w)(?:" + target_pattern + r")(?!\w)", text):
             relation = _spatial_relation(text, match.start(), match.end())
@@ -358,7 +417,7 @@ def parse_spatial_query_features(query):
                     term = base + ": " + name
             if relation == "far":
                 target = excluded
-            elif soft and soft.start() <= match.start():
+            elif soft_at(match.start()):
                 target = preferred
             else:
                 target = required
@@ -368,10 +427,12 @@ def parse_spatial_query_features(query):
         r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?)\b",
         r"\b(?:sin|lejos\s+del?)\s+ruido\b",
         r"\bsin\s+(?:fiestas?|bulla)\b",
+        r"\b(?:mucho\s+silencio|haya\s+silencio|con\s+silencio|poco\s+ruido|que\s+no\s+haya\s+ruido|no\s+sea\s+ruidos[oa])\b",
     )
     quiet_match = next((match for pattern in quiet_patterns if (match := re.search(pattern, text))), None)
     if quiet_match:
-        target = preferred if soft and soft.start() <= quiet_match.start() else required
+        prefix = re.split(r"[,;.!?]|\bpero\b", text[:quiet_match.start()])[-1]
+        target = excluded if re.search(r"\b(?:no|sin)\s+(?:es\s+|sea\s+)?$", prefix) else preferred if soft_at(quiet_match.start()) else required
         if "sector tranquilo" not in target:
             target.append("sector tranquilo")
     view_match = _VIEW_CLAIM.search(text)
@@ -379,7 +440,7 @@ def parse_spatial_query_features(query):
         prefix = text[max(0, view_match.start() - 45):view_match.start()]
         if re.search(r"\b(?:sin|no|evitar|evitando|excluir|excluyendo)\b(?:\s+[\w]+){0,3}\s*$", prefix):
             target = excluded
-        elif soft and soft.start() <= view_match.start():
+        elif soft_at(view_match.start()):
             target = preferred
         else:
             target = required
@@ -395,7 +456,7 @@ def _feature_text_evidence(text, term):
     phrase = fold(term)
     if not phrase:
         return None
-    pattern = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+    pattern = re.compile(feature_pattern(phrase))
     positive = negative = False
     negation = re.compile(
         r"(?:\bno\b|\bsin\b|\bningun[oa]?\b|\bcarece de\b|"
@@ -405,6 +466,9 @@ def _feature_text_evidence(text, term):
     normalized_text = fold(text)
     for match in pattern.finditer(normalized_text):
         prefix = normalized_text[max(0, match.start() - 70):match.start()]
+        prefix = re.split(r"[,;.!?]|\bpero\b|\by\s+con\b", prefix)[-1]
+        if re.search(r"\b(?:cerca|cercan[oa]s?|proxim[oa]s?|a pasos|frente)\s+(?:de|del|a|al)\s+(?:(?:una?|la|el)\s+)?$", prefix):
+            continue
         if negation.search(prefix):
             negative = True
         else:
@@ -421,12 +485,13 @@ def _feature_text_evidence(text, term):
 def _structured_feature(row, term):
     """Return a known boolean feature value, or None when evidence is absent."""
     wanted = fold(term)
+    aliases = {fold(alias).replace("_", " ") for alias in _feature_aliases(term)}
     false_values = {"0", "false", "no", "ninguno", "ninguna", "sin", "no tiene", "no incluye"}
     true_values = {"1", "true", "si", "yes", "tiene", "incluye", "incluido", "incluida"}
     for source in (row.get("attributes") or {}, public_value(row.get("features") or {})):
         if isinstance(source, dict):
             for key, value in source.items():
-                if fold(key) != wanted:
+                if fold(key).replace("_", " ") not in aliases:
                     continue
                 if isinstance(value, bool):
                     return value
@@ -443,7 +508,7 @@ def _structured_feature(row, term):
         elif isinstance(source, (list, tuple, set)):
             for item in source:
                 normalized = fold(item)
-                if normalized == wanted:
+                if normalized.replace("_", " ") in aliases:
                     return True
                 if normalized:
                     status = _feature_text_evidence(normalized, wanted)
@@ -568,7 +633,10 @@ def _view_feature_evidence(row):
 def _spatial_text_evidence(text, spec):
     normalized = fold(text)
     if spec["kind"] == "quiet":
-        positive = bool(re.search(r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?|sin\s+ruido|no\s+hay\s+ruido|no\s+(?:es\s+)?ruidos[oa])\b", normalized))
+        positive = bool(re.search(r"\b(?:sector|barrio|zona|entorno|calle|ambiente)\s+(?:muy\s+)?(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?)\b|\b(?:sin\s+ruido|no\s+hay\s+ruido|no\s+(?:es\s+)?ruidos[oa]|poco\s+ruido|aislacion\s+acustica)\b", normalized))
+        # An acoustic insulation claim is not proof that the neighborhood is quiet.
+        if re.search(r"\baislacion\s+acustica\b", normalized) and not re.search(r"\b(?:tranquil[oa]s?|silencios[oa]s?|sin\s+ruido|poco\s+ruido)\b", normalized):
+            positive = False
         negative = False
         for match in re.finditer(r"\b(?:ruidos[oa]s?|bullicios[oa]s?|ruido\s+constante|mucho\s+ruido|con\s+ruido|con\s+bulla)\b", normalized):
             prefix = normalized[max(0, match.start() - 25):match.start()]
@@ -626,7 +694,8 @@ def _spatial_feature_evidence(row, spec):
                     evidence = _spatial_text_evidence(item, spec)
                     if evidence is not None:
                         values.append(evidence)
-    text_evidence = _spatial_text_evidence(property_text(row), spec)
+    text = " ".join(public_text(row.get(key)) for key in ("title", "description", "search_text"))
+    text_evidence = _spatial_text_evidence(text, spec)
     if text_evidence is not None:
         values.append(text_evidence)
     known = set(values)
@@ -644,10 +713,20 @@ def _feature_evidence(row, term):
     spatial = _spatial_spec(term)
     if spatial:
         return _spatial_feature_evidence(row, spatial)
+    # A dedicated parking/storage count is stronger than a bare mention in ad copy.
+    count_key = {"estacionamiento": "parking", "estacionamientos": "parking",
+                 "parking": "parking", "bodega": "storage", "bodegas": "storage"}.get(normalized_term)
+    if count_key:
+        raw_count = (row.get("attributes") or {}).get(count_key)
+        count = number(raw_count)
+        if not isinstance(raw_count, bool) and count is not None and count >= 0:
+            return count > 0
     known = _structured_feature(row, term)
     if known is not None:
         return known
-    return _feature_text_evidence(property_text(row), term)
+    # Unknown structured fields and unverified captions are not positive claims.
+    text = " ".join(public_text(row.get(key)) for key in ("title", "description", "search_text"))
+    return _feature_text_evidence(text, term)
 
 
 def _near_metro_evidence(row):
@@ -871,6 +950,8 @@ def validate_profile(profile):
         raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
     if (profile.get("max_price_uf") or profile.get("min_price_uf")) and profile.get("min_price_clp") is not None:
         raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
+    if profile.get("min_price_uf") is not None and profile.get("max_price_uf") is not None and profile["min_price_uf"] > profile["max_price_uf"]:
+        raise ValueError("min_price_uf exceeds max_price_uf")
     minimum_price = profile.get("min_price_clp")
     if minimum_price is not None and (not number(minimum_price) or minimum_price <= 0):
         raise ValueError("min_price_clp must be positive when supplied")
@@ -910,7 +991,7 @@ class LocalPropertyIndex:
         if any(not isinstance(k, str) or not k for k in keys) or len(set(keys)) != len(keys):
             raise ValueError("unique listing_key required")
         self.texts = [property_text(r) for r in self.rows]
-        self.counts = [Counter(tokens(t)) for t in self.texts]
+        self.counts = [Counter(lexical_tokens(t)) for t in self.texts]
         self.lengths = [sum(c.values()) for c in self.counts]
         self.avglen = max(1, sum(self.lengths) / max(1, len(self.rows)))
         self.df = Counter(word for counts in self.counts for word in counts)
@@ -940,8 +1021,18 @@ class LocalPropertyIndex:
         if not isinstance(limit, int) or not 1 <= limit <= 500:
             raise ValueError("limit must be 1..500")
         now = now or datetime.now(timezone.utc)
-        terms = set(tokens(profile_text(profile)))
-        query_vector = self.embedder.encode([profile_text(profile)])[0] if self.vectors is not None and terms else None
+        ranking_query = ranking_query_text(profile)
+        terms = set(lexical_tokens(ranking_query))
+        # Complex needs can be diluted in a single vector. Retrieve on the
+        # whole query plus up to four positive semantic facets in one batch.
+        # These scores only order candidates already admitted by hard filters.
+        facets = []
+        if terms:
+            for term in (profile.get("required_features", []) + profile.get("preferred_features", [])):
+                if term not in facets and len(facets) < 4:
+                    facets.append(term)
+        query_vectors = self.embedder.encode([ranking_query, *facets]) if self.vectors is not None and terms else None
+        query_vector = query_vectors[0] if query_vectors is not None else None
         eligible = []
         rejected = Counter()
         for i, row in enumerate(self.rows):
@@ -954,14 +1045,22 @@ class LocalPropertyIndex:
             if query_vector is not None:
                 # CLI provides unit-normalized vectors.
                 dense = float(self.vectors[i] @ query_vector)
+                if facets:
+                    facet_scores = [float(self.vectors[i] @ vector) for vector in query_vectors[1:]]
+                    if any(not math.isfinite(score) for score in facet_scores):
+                        raise ValueError("nonfinite facet similarity")
+                    dense = .70 * dense + .30 * (sum(facet_scores) / len(facet_scores))
                 if not math.isfinite(dense):
                     raise ValueError("nonfinite embedding similarity")
             eligible.append((i, state, reasons, lexical, dense))
         # Reciprocal rank fusion: no incompatible listing can win on similarity.
-        lex_order = sorted((x for x in eligible if x[3] > 0), key=lambda x: (-x[3], self.rows[x[0]]["listing_key"]))
-        lex_rank = {x[0]: rank for rank, x in enumerate(lex_order, 1)}
-        dense_order = sorted((x for x in eligible if x[4] is not None), key=lambda x: (-x[4], self.rows[x[0]]["listing_key"]))
-        dense_rank = {x[0]: rank for rank, x in enumerate(dense_order, 1)}
+        lex_rank, dense_rank = {}, {}
+        for tier in ("compatible", "review"):
+            tier_rows = [x for x in eligible if x[1] == tier]
+            lex_order = sorted((x for x in tier_rows if x[3] > 0), key=lambda x: (-x[3], self.rows[x[0]]["listing_key"]))
+            lex_rank.update({x[0]: rank for rank, x in enumerate(lex_order, 1)})
+            dense_order = sorted((x for x in tier_rows if x[4] is not None), key=lambda x: (-x[4], self.rows[x[0]]["listing_key"]))
+            dense_rank.update({x[0]: rank for rank, x in enumerate(dense_order, 1)})
         groups = {"compatible": [], "review": []}
         for i, state, reasons, lexical, dense in eligible:
             row = self.rows[i]
@@ -970,7 +1069,15 @@ class LocalPropertyIndex:
                                          for term in profile.get("required_features", []))
             feature_evidence_count += sum(_feature_evidence(row, term) is False
                                           for term in profile.get("excluded_features", []))
+            preferred_evidence_count = sum(_feature_evidence(row, term) is True
+                                           for term in profile.get("preferred_features", []))
+            # Text-only sea-view claims are discovery evidence, not verified
+            # visual evidence. Prefer them to listings without such a claim.
+            suggestive_count = int(state == "review" and _VIEW_FEATURE in profile.get("required_features", [])
+                                   and _listing_view_evidence(row) is True)
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
+                "suggestive_evidence_count": suggestive_count,
+                "preferred_evidence_count": preferred_evidence_count,
                 "source_group": property_source_group(row),
                 "feature_evidence_count": feature_evidence_count,
                 "internal_availability_state": row.get("internal_availability_state", row.get("availability_state")),
@@ -1002,14 +1109,23 @@ class LocalPropertyIndex:
                 profile.get("source_order", SOURCE_PRIORITY_ORDER))}
             group.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                       -x["feature_evidence_count"],
+                                      -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
                                       -x["score"],
                                       x["price_clp"] if number(x["price_clp"]) else math.inf,
                                       x["listing_key"]))
             if self.reranker and group and terms:
                 # Rerank separately within each safety tier. Never promote
                 # an unverified row to compatible or reintroduce exclusions.
-                head = group[:max(limit, self.rerank_pool)]
-                scores = list(self.reranker.score(profile_text(profile),
+                # Rerank a bounded pool for every source that contributes to
+                # the requested window, not just leftovers of the first source.
+                visible_sources = {x["source_group"] for x in group[:limit]}
+                head, source_counts = [], Counter()
+                for item in group:
+                    source = item["source_group"]
+                    if source in visible_sources and source_counts[source] < max(limit, self.rerank_pool):
+                        head.append(item)
+                        source_counts[source] += 1
+                scores = list(self.reranker.score(ranking_query,
                               [self.text_by_key[x["listing_key"]] for x in head]))
                 if len(scores) != len(head) or any(not math.isfinite(float(s)) for s in scores):
                     raise ValueError("invalid reranker scores")
@@ -1017,8 +1133,14 @@ class LocalPropertyIndex:
                     item["reranker_score"] = float(score)
                 head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                          -x["feature_evidence_count"],
+                                         -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
-                group[:len(head)] = head
+                reranked_keys = {item["listing_key"] for item in head}
+                remaining = [item for item in group if item["listing_key"] not in reranked_keys]
+                group[:] = sorted(head + remaining, key=lambda x: (
+                    source_order.get(x["source_group"], len(source_order)),
+                    -x["feature_evidence_count"], -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
+                    "reranker_score" not in x))
         return {"mode": "hybrid" if query_vector is not None else "lexical",
                 "reranked": self.reranker is not None and bool(terms),
                 "scanned": len(self.rows), "excluded": dict(rejected),

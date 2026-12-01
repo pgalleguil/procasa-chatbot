@@ -507,7 +507,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     }
 
 
-REPORTING_VERSION = "commercial_funnel_v4"
+REPORTING_VERSION = "commercial_funnel_v5"
 
 
 # Topic-level evidence: a reply to one question does not resolve the others.
@@ -604,6 +604,77 @@ def _funnel_information_evidence(office_turns, customers, agents, dt):
             unresolved.append(item)
     return resolved, unresolved
 
+
+
+def _search_action_readiness(summary, observations, *, mismatch=False):
+    """Internal routing only. Evidence is required; never authorize contact."""
+    search = summary.get("search") or {}
+    evidence = (summary.get("field_evidence") or {}).get("DEMAND") or {}
+    if not isinstance(search, dict) or not isinstance(evidence, dict):
+        search, evidence = {}, {}
+
+    def supported(key):
+        item = evidence.get(key)
+        return (isinstance(item, dict)
+                and item.get("status") not in {"rejected", "unconfirmed", "inferred"}
+                and bool(item.get("provider_message_id") or item.get("message_id"))
+                and item.get("source") != "original_listing")
+
+    # Separate evidence-supported requirements from unconfirmed portal data.
+    criteria = {k: v for k, v in search.items()
+                if supported(k) and v is not None and v != "" and v != []}
+    op = criteria.get("operation")
+    contextual_operation = False
+    if op not in {"VENTA", "ARRIENDO"} and not mismatch:
+        op_evidence = evidence.get("operation") or {}
+        if (isinstance(op_evidence, dict) and op_evidence.get("source") == "original_listing"
+                and search.get("operation") in {"VENTA", "ARRIENDO"}):
+            criteria["operation"] = search["operation"]
+            op = criteria["operation"]
+            contextual_operation = True
+    explicit = [str(ref) for _, source, signal, ref in observations
+                if source in {"OFFICE", "EXECUTIVE"}
+                and signal in {"ASK_ALTERNATIVES", "SEARCH_UPDATED"} and ref]
+    missing = []
+    if op not in {"VENTA", "ARRIENDO"}:
+        missing.append("operation")
+    if not criteria.get("comunas") and not criteria.get("location_reference"):
+        missing.append("location")
+    if not criteria.get("property_types") and not criteria.get("property_type"):
+        missing.append("property_type")
+    budget = criteria.get("max_price_clp")
+    if not (isinstance(budget, (int, float)) and not isinstance(budget, bool) and 0 < budget < float("inf")):
+        missing.append("budget")
+    # A free-text location can be ambiguous; route to manual review rather
+    # than silently assuming a commune.
+    ambiguous_location = bool(criteria.get("location_reference") and not criteria.get("comunas"))
+    questions = []
+    if explicit:
+        if "operation" in missing and "property_type" in missing:
+            questions.append("¿Qué tipo de propiedad buscas, para comprar o arrendar?")
+        elif "operation" in missing:
+            questions.append("¿Estás buscando comprar o arrendar?")
+        elif "property_type" in missing:
+            questions.append("¿Qué tipo de propiedad estás buscando?")
+        if "location" in missing and "budget" in missing:
+            questions.append("¿En qué sector te gustaría buscar y hasta qué presupuesto?")
+        elif "location" in missing or ambiguous_location:
+            questions.append("¿En qué comuna o sector te gustaría que busquemos?")
+        elif "budget" in missing:
+            questions.append("¿Hasta qué presupuesto te gustaría que busquemos?")
+    ready = bool(explicit and not missing and not ambiguous_location and not mismatch)
+    return {
+        "status": ("READY_FOR_ADMIN_REVIEW" if ready else
+                   "MANUAL_REVIEW" if mismatch or not explicit else "NEEDS_CLARIFICATION"),
+        "criteria": criteria,
+        "missing_fields": missing,
+        "operation_from_original_listing": contextual_operation,
+        "ambiguous_location": ambiguous_location,
+        "customer_request_refs": list(dict.fromkeys(explicit)),
+        "draft_questions": questions[:2] if not mismatch else [],
+        "max_questions": 2,
+        "execution_authorized": False,
+    }
 
 def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
                                *, capture_start=None, crm_contact_result=None):
@@ -882,6 +953,10 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
             propose("VERIFICAR_CONTACTO_DECLARADO", [declared_ref], reminder=15)
         elif contact_state == "CONTACTADO_SIN_RESPUESTA" and not actions:
             propose("EVALUAR_ESCENARIO_1", [m.get("provider_message_id") for m in outgoing], owner="EXISTING_SILENCE_WORKER")
+    for action in actions:
+        if action["action"] == "BUSCAR_ALTERNATIVAS":
+            action["search_readiness"] = _search_action_readiness(
+                summary, observations, mismatch=mismatch)
     return {
         "version": REPORTING_VERSION, "contact_state": contact_state,
         "action_candidates": actions, "action_policy": "SHADOW_ONLY",

@@ -452,7 +452,8 @@ def main() -> int:
     (args.output_dir / "profile_audit_records.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     if rows:
         with (args.output_dir / "profile_audit_review.csv").open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v for k, v in row.items()} for row in rows)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

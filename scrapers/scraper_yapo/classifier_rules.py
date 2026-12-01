@@ -1520,6 +1520,11 @@ def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
             if str(value).strip().isdigit() and str(value).strip() != current
             and str(value).strip() in attributed_ids
         })
+        cards_by_id = {
+            str(item.get("listing_id") or ""): item for item in rail.get("real_estate_listing_cards") or []
+            if isinstance(item, dict)
+        }
+        ids = [ad_id for ad_id in ids if not _same_property_candidate(extracted, cards_by_id.get(ad_id, {}))]
         if ids:
             return [current, *ids], "publisher_more_ads"
     profile = _fresh_exact_profile_context(extracted)

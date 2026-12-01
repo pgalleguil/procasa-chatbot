@@ -630,3 +630,19 @@ def test_parser_preference_scope_does_not_leak_across_clauses():
     parsed = parse_natural_query("casa venta idealmente terraza, con patio", facets())
     assert parsed["preferred_features"] == ["terraza"]
     assert parsed["required_features"] == ["patio"]
+
+
+@pytest.mark.parametrize(("query", "budget"), [
+    ("casa venta hasta 3 dormitorios, hasta 150 MM", 150_000_000),
+    ("casa venta hasta 80 m2 utiles, hasta 120 millones", 120_000_000),
+    ("casa venta 97 MM", 97_000_000),
+    ("casa venta hasta 150 millones, tope 120 millones", 120_000_000),
+])
+def test_budget_is_not_lost_after_attribute_bounds(query, budget):
+    profile, _ = build_profile(query, {}, facets())
+    assert profile["max_price_clp"] == budget
+
+
+def test_uf_range_must_be_consistent():
+    with pytest.raises(ValueError):
+        build_profile("casa venta desde UF 6000 hasta UF 5000", {}, facets())

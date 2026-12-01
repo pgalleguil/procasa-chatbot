@@ -539,3 +539,8 @@ def test_reranking_considers_candidates_from_second_visible_source():
     ]
     result = LocalPropertyIndex(rows, reranker=Reranker(), rerank_pool=2).search(PROFILE, limit=2, now=NOW)
     assert [x["listing_key"] for x in result["compatible"]] == ["a", "c"]
+
+
+def test_dense_and_rerank_receive_expanded_inmobiliary_shorthand():
+    from chatbot.local_property_search import ranking_query_text
+    assert ranking_query_text({"query": "dpto 2D 2B"}) == "departamento 2 dormitorios 2 baños"

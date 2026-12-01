@@ -143,12 +143,16 @@
     const groups = submittedFilters.source_groups || [];
     if (groups.length < state.facets.source_groups.length) chips.push(["Origen", groups.map(key => state.facets.source_groups.find(item => item.key === key)?.name || key).join(", ") || "ninguno"]);
     if (submittedFilters.source_order?.length) chips.push(["Prioridad", submittedFilters.source_order.map(key => state.facets.source_groups.find(item => item.key === key)?.name || key).join(" → ")]);
-    const isUf = submittedFilters.max_price_uf || profile.max_price_uf;
+    const isUf = submittedFilters.max_price_uf || profile.max_price_uf || submittedFilters.min_price_uf || profile.min_price_uf;
     const maxPrice = isUf ? (submittedFilters.max_price_uf || profile.max_price_uf) : (submittedFilters.max_price_clp || (profile.max_price_clp < 100000000000 ? profile.max_price_clp : null));
     const minPrice = isUf ? (submittedFilters.min_price_uf || profile.min_price_uf) : (submittedFilters.min_price_clp || profile.min_price_clp);
     if (minPrice || maxPrice) chips.push([`Precio ${isUf ? "UF" : "CLP"}`, `${minPrice || "sin mínimo"} – ${maxPrice || "sin máximo"}`]);
-    if (profile.minimum_attributes?.bedrooms) chips.push(["Dormitorios", `desde ${profile.minimum_attributes.bedrooms}`]);
-    if (profile.minimum_attributes?.bathrooms) chips.push(["Baños", `desde ${profile.minimum_attributes.bathrooms}`]);
+    const attrLabels = { bedrooms: "Dormitorios", bathrooms: "Baños", parking: "Estacionamientos", storage: "Bodegas", usable_surface_m2: "Superficie útil (m²)", total_surface_m2: "Superficie total (m²)" };
+    for (const [key, label] of Object.entries(attrLabels)) {
+      const min = profile.minimum_attributes?.[key], max = profile.maximum_attributes?.[key];
+      if (min != null || max != null) chips.push([label, min === max ? String(min) : [min != null ? `desde ${min}` : "", max != null ? `hasta ${max}` : ""].filter(Boolean).join(" · ")]);
+    }
+    if (profile.excluded_features?.length) chips.push(["Excluye", profile.excluded_features.join(", ")]);
     if (profile.required_features?.length) chips.push(["Incluye", profile.required_features.join(", ")]);
     if (profile.preferred_features?.length) chips.push(["Preferencias", profile.preferred_features.join(", ")]);
     for (const [label, value] of chips) { const chip = el("span", "summary-chip"); chip.append(el("strong", "", `${label}:`), document.createTextNode(` ${value}`)); box.append(chip); }
@@ -181,6 +185,7 @@
       if (parsed.min_price_uf && !$("#price-min").value) $("#price-min").value = String(parsed.min_price_uf);
     }
     $$('[data-attr-min]').forEach(input => { if (!input.value && parsed.minimum_attributes?.[input.dataset.attrMin] !== undefined) input.value = parsed.minimum_attributes[input.dataset.attrMin]; });
+    $$('[data-attr-max]').forEach(input => { if (!input.value && parsed.maximum_attributes?.[input.dataset.attrMax] !== undefined) input.value = parsed.maximum_attributes[input.dataset.attrMax]; });
     if (!$("#required-features").value) $("#required-features").value = (parsed.required_features || []).join(", ");
     if (!$("#excluded-features").value) $("#excluded-features").value = (parsed.excluded_features || []).join(", ");
     if (!$("#preferred-features").value) $("#preferred-features").value = (parsed.preferred_features || []).join(", ");
@@ -341,6 +346,7 @@
     details.append(el("strong", "", "Cobertura de requisitos"));
     details.append(el("span", "", `${card.match_confirmed}/${card.match_total} criterios con evidencia explícita · ${card.match_percent}% (no es una probabilidad del modelo).`));
     if (card.match_unknown?.length) { const unknown = el("ul", "reason-list"); card.match_unknown.forEach(item => unknown.append(el("li", "", `Sin evidencia: ${item}`))); details.append(unknown); }
+    if (card.match_failed?.length) { const failed = el("ul", "reason-list"); card.match_failed.forEach(item => failed.append(el("li", "", `No cumple: ${item}`))); details.append(failed); }
     details.append(el("strong", "", "Estado de revisión")); details.append(el("span", "", card.estado || "Revisar ficha"));
     if (isProcasa) {
       details.append(el("strong", "", "Disponibilidad comercial interna"));

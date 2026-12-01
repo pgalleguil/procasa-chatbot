@@ -108,7 +108,7 @@ FEATURE_TERMS = {
     "piscina": ("piscina", "piscinas"),
     "cocina americana": ("cocina americana", "cocina integrada", "cocina abierta"),
     "cocina cerrada": ("cocina cerrada", "cocina independiente", "cocina separada"),
-    "home office": ("home office", "escritorio", "espacio de trabajo", "espacio para teletrabajo"),
+    "home office": ("home office", "espacio de trabajo", "espacio para teletrabajo"),
     "logia": ("logia", "logias"),
     "quincho": ("quincho", "quinchos"),
     "pieza de servicio": ("pieza de servicio", "dormitorio de servicio", "habitacion de servicio"),
@@ -305,6 +305,16 @@ def property_text(row):
 def profile_text(profile):
     # Hard filters already enforce commune/type; rank by actual preferences.
     return str(profile.get("query") or "").strip()
+
+def ranking_query_text(profile):
+    """Expand unambiguous abbreviations for dense retrieval and reranking.
+    Existing catalog embeddings stay byte-for-byte compatible.
+    """
+    text = profile_text(profile)
+    text = re.sub(r"\b(?:depto|dpto|deptos|dptos)\b", "departamento", text, flags=re.I)
+    text = re.sub(r"\b(\d+)\s*d\b", r"\1 dormitorios", text, flags=re.I)
+    text = re.sub(r"\b(\d+)\s*b\b", r"\1 baños", text, flags=re.I)
+    return text
 
 def _recent(value, hours, now):
     if isinstance(value, str):
@@ -926,6 +936,8 @@ def validate_profile(profile):
         raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
     if (profile.get("max_price_uf") or profile.get("min_price_uf")) and profile.get("min_price_clp") is not None:
         raise ValueError("No combines presupuestos CLP y UF en una misma solicitud")
+    if profile.get("min_price_uf") is not None and profile.get("max_price_uf") is not None and profile["min_price_uf"] > profile["max_price_uf"]:
+        raise ValueError("min_price_uf exceeds max_price_uf")
     minimum_price = profile.get("min_price_clp")
     if minimum_price is not None and (not number(minimum_price) or minimum_price <= 0):
         raise ValueError("min_price_clp must be positive when supplied")
@@ -995,8 +1007,9 @@ class LocalPropertyIndex:
         if not isinstance(limit, int) or not 1 <= limit <= 500:
             raise ValueError("limit must be 1..500")
         now = now or datetime.now(timezone.utc)
-        terms = set(lexical_tokens(profile_text(profile)))
-        query_vector = self.embedder.encode([profile_text(profile)])[0] if self.vectors is not None and terms else None
+        ranking_query = ranking_query_text(profile)
+        terms = set(lexical_tokens(ranking_query))
+        query_vector = self.embedder.encode([ranking_query])[0] if self.vectors is not None and terms else None
         eligible = []
         rejected = Counter()
         for i, row in enumerate(self.rows):
@@ -1079,7 +1092,7 @@ class LocalPropertyIndex:
                     if source in visible_sources and source_counts[source] < max(limit, self.rerank_pool):
                         head.append(item)
                         source_counts[source] += 1
-                scores = list(self.reranker.score(profile_text(profile),
+                scores = list(self.reranker.score(ranking_query,
                               [self.text_by_key[x["listing_key"]] for x in head]))
                 if len(scores) != len(head) or any(not math.isfinite(float(s)) for s in scores):
                     raise ValueError("invalid reranker scores")
@@ -1087,7 +1100,7 @@ class LocalPropertyIndex:
                     item["reranker_score"] = float(score)
                 head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                          -x["feature_evidence_count"],
-                                      -x["preferred_evidence_count"],
+                                         -x["preferred_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
                 reranked_keys = {item["listing_key"] for item in head}
                 remaining = [item for item in group if item["listing_key"] not in reranked_keys]

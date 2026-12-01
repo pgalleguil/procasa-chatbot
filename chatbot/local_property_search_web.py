@@ -328,36 +328,49 @@ def parse_natural_query(query: str, facets: dict[str, Any]) -> dict[str, Any]:
         result["excluded_features"] = excluded
     if preferred:
         result["preferred_features"] = preferred
-    price_match = re.search(
-        r"(?:hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de)\s*((?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?|millon|mil|mm\b|m\b)?\s*(?:uf\b)?)",
-        text)
-    if price_match:
-        raw = price_match.group(1).strip().rstrip(".,").strip()
-        explicit_currency = raw.startswith("$")
-        raw_number = raw.lstrip("$").strip()
-        is_uf = raw.startswith("uf") or raw.endswith("uf")
-        scaled = bool(re.search(r"(?:millon(?:es)?|mil|mm|m)$", raw_number))
-        raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw_number)
-        amount = _parse_number(raw_number)
-        if amount and is_uf:
-            result["budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
-            result["max_price_uf"] = int(round(amount))
-        elif amount and (amount >= 10_000 or explicit_currency or scaled):
-            result["max_price_clp"] = int(round(amount))
-    min_match = re.search(r"(?:desde|minimo|minima|sobre)\s*((?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?|millon|mil|mm\b|m\b)?\s*(?:uf\b)?)", text)
-    if min_match:
-        raw = min_match.group(1).strip().rstrip(".,").strip()
-        explicit_currency = raw.startswith("$")
-        raw_number = raw.lstrip("$").strip()
-        is_uf = raw.startswith("uf") or raw.endswith("uf")
-        scaled = bool(re.search(r"(?:millon(?:es)?|mil|mm|m)$", raw_number))
-        raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw_number)
-        amount = _parse_number(raw_number)
-        if amount and is_uf:
-            result["minimum_budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
-            result["min_price_uf"] = int(round(amount))
-        elif amount and (amount >= 10_000 or explicit_currency or scaled):
-            result["min_price_clp"] = int(round(amount))
+    # Scan every bound rather than treating the first numeric qualifier as
+    # a budget (e.g. "hasta 3 dormitorios, hasta 150 MM").
+    price_amount = r"(?:uf\s*|\$\s*)?[\d.,]+\s*(?:millones?\b|millon\b|mil\b|mm\b|m\b)?\s*(?:uf\b)?"
+    for bound, qualifier, note_key in (
+        ("max", r"hasta|maximo|maxima|presupuesto(?: de)?|tope(?: de)?|menos de|no mas de", "budget_note"),
+        ("min", r"desde|minimo|minima|sobre", "minimum_budget_note"),
+    ):
+        for match in re.finditer(r"\b(?:" + qualifier + r")\s*(" + price_amount + r")", text):
+            raw = match.group(1).strip().rstrip(".,").strip()
+            if re.match(r"\s*(?:m2|metros cuadrados|dormitorios?|dorms?|habitaciones?|banos?|estacionamientos?|bodegas?|d\b|b\b)", text[match.end():]):
+                continue
+            is_uf = raw.startswith("uf") or raw.endswith("uf")
+            explicit_currency = raw.startswith("$")
+            raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw.lstrip("$").strip())
+            scaled = bool(re.search(r"(?:millon(?:es)?|mil|mm|m)$", raw_number))
+            amount = _parse_number(raw_number)
+            if amount is None:
+                continue
+            if is_uf:
+                key = bound + "_price_uf"
+                result[note_key] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
+            elif amount >= 10_000 or explicit_currency or scaled:
+                key = bound + "_price_clp"
+            else:
+                continue
+            # Repeated constraints intersect; never silently relax a bound.
+            value = int(math.floor(amount) if bound == "max" else math.ceil(amount))
+            if key in result:
+                value = min(value, result[key]) if bound == "max" else max(value, result[key])
+            result[key] = value
+    # A single explicitly denominated amount without a bound is conventionally
+    # the budget ceiling, e.g. "depto 97 MM". Bare numbers are not prices.
+    if not any(k in result for k in ("max_price_clp", "max_price_uf", "min_price_clp", "min_price_uf")):
+        standalone = list(re.finditer(r"(?<![\w.,])(?:uf\s*[\d.,]+|\$\s*[\d.,]+(?:\s*(?:millones?\b|millon\b|mil\b|mm\b|m\b))?|[\d.,]+\s*(?:uf\b|millones?\b|millon\b|mil\b|mm\b))(?![\w.,])", text))
+        if len(standalone) == 1:
+            raw = standalone[0].group(0).strip()
+            is_uf = raw.startswith("uf") or raw.endswith("uf")
+            raw_number = re.sub(r"^uf\s*|\s*uf$", "", raw.lstrip("$").strip())
+            amount = _parse_number(raw_number)
+            if amount:
+                result["max_price_uf" if is_uf else "max_price_clp"] = int(math.floor(amount))
+                if is_uf:
+                    result["budget_note"] = {"source_unit": "UF", "conversion_rate": None, "conversion_date": None}
     return result
 
 

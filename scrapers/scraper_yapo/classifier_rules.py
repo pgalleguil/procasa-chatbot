@@ -438,6 +438,7 @@ _OWNER_DECLARATION_RULES = (
     ("OWNER_SALE_BY_OWNER", "owner_explicit", "ALTA", r"\b(?:vende|venden|vendemos|venta|se vende|vta)\s+(?:(?:directamente|directa|por|de|del|su|sus|el|la|los|las|legitimo|legitima|legitimos|legitimas)\s+){0,4}(?:propio\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|titulares)\b|\bpropiedad\s+(?:vendida|en venta)\s+(?:por|de)\s+(?:(?:su|el|la|sus|los|las)\s+)?(?:dueno|duena|propietario|propietaria|propietarios|duenos)\b|\b(?:casa|departamento|propiedad|vivienda|inmueble)\s+en venta\s+por\s+(?:(?:sus|su|el|la|los|las)\s+)?(?:duenos|dueno|duena|propietario|propietaria|propietarios)\b"),
     ("OWNER_SUBJECT_SELLS", "owner_explicit", "ALTA", r"\b(?:(?:el|la|los|las|su|sus)\s+)?(?:propio\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|titulares)\s+(?:directamente\s+)?(?:vende|venden|vendemos)\b"),
     ("OWNER_DIRECT_IDENTITY", "owner_explicit", "ALTA", r"\b(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias)\s+directo(?:s)?\b|\bdirecto\s+(?:el\s+|la\s+|su\s+)?(?:dueno|duena|propietario|propietaria)\b"),
+    ("OWNER_FIRST_PERSON_RENTS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:arriendo|arrendamos|alquilo|alquilamos|estoy arrendando|estamos arrendando|pongo en arriendo)\s+(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|terreno|terrenos)\b"),
     ("OWNER_FIRST_PERSON_IDENTITY", "owner_first_person", "ALTA", r"\b(?:soy|somos)\s+(?:(?:el|la|los|las)\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|copropietario|copropietaria)\b(?:\s+de\s+(?:(?:la|el|mi|esta|este|su)\s+)?(?:propiedad|casa|departamento|vivienda|inmueble|hogar|terreno|bien raiz))?"),
     ("OWNER_FIRST_PERSON_SELLS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:vendo|vendemos|estoy vendiendo|estamos vendiendo|me encuentro vendiendo|pongo en venta|pongo a la venta|ofrezco en venta)\s+(?:(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+)(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|hogar|hogares|terreno|terrenos|bien raiz|bienes raices)\b"),
     ("OWNER_FIRST_PERSON_SELLS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:ofrezco|ofrecemos)\s+(?:(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+)(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|hogar|hogares|terreno|terrenos)\s+en venta\b"),
@@ -1453,6 +1454,55 @@ def classify_with_rules(extracted: dict[str, Any]) -> dict[str, Any] | None:
     return classify_yapo_listing(extracted)
 
 
+def _same_property_candidate(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Conservative duplicate detection: exact location and address or title."""
+    def norm(row, *keys):
+        return next((normalize_text(str(row.get(key) or "")).strip() for key in keys if row.get(key)), "")
+    location_left = norm(left, "comuna_slug", "comuna")
+    location_right = norm(right, "comuna_slug", "comuna")
+    if not location_left or location_left != location_right:
+        return False
+    address_left = norm(left, "direccion_exacta")
+    address_right = norm(right, "direccion_exacta")
+    if address_left and address_right:
+        return address_left == address_right
+    title_left = norm(left, "title", "titulo")
+    title_right = norm(right, "title", "titulo")
+    return bool(title_left and title_left == title_right)
+
+
+def _history_distinct_ads(extracted: dict[str, Any]) -> list[str]:
+    profile = str(extracted.get("seller_profile_id") or "")
+    current = str(extracted.get("listing_id") or "")
+    if not profile.isdigit() or not current.isdigit():
+        return []
+    # A historical observation is not evidence of current availability.
+    # Require comparable property metadata before using older ads.
+    title = str(extracted.get("title") or "")
+    comuna = str(extracted.get("comuna_slug") or extracted.get("comuna") or "")
+    if not title or not comuna:
+        return []
+    ids = [current]
+    now = datetime.now(timezone.utc)
+    for row in extracted.get("publisher_history") or []:
+        if not isinstance(row, dict) or str(row.get("seller_profile_id") or "") != profile:
+            continue
+        ad_id = str(row.get("listing_id") or "")
+        if not ad_id.isdigit() or ad_id in ids or not row.get("title") or not row.get("comuna"):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(row.get("observed_at") or "").replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                continue
+            if not now - timedelta(days=90) <= stamp <= now + timedelta(minutes=5):
+                continue
+        except (ValueError, TypeError):
+            continue
+        if not _same_property_candidate(extracted, row):
+            ids.append(ad_id)
+    return ids if len(ids) > 1 else []
+
+
 def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
     """Operational rule: one additional real-estate ad by the same publisher.
 
@@ -1474,21 +1524,20 @@ def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
             return [current, *ids], "publisher_more_ads"
     profile = _fresh_exact_profile_context(extracted)
     if profile is None:
-        return [], ""
+        history = _history_distinct_ads(extracted)
+        return (history, "exact_profile_mongo_history_90d") if history else ([], "")
     cards = {
         str(item.get("listing_id") or "").strip(): item
         for item in profile.get("observed_listings") or [] if isinstance(item, dict)
         and str(item.get("listing_id") or "").strip().isdigit()
     }
-    if current not in cards:
-        return [], ""
-    def fingerprint(item):
-        values = tuple(normalize_text(str(item.get(key) or "")) for key in ("title", "comuna", "operation", "property_type"))
-        return values if values[0] and values[1] else None
-    current_key = fingerprint(cards[current])
-    others = sorted(ad_id for ad_id, item in cards.items() if ad_id != current
-                    and (current_key is None or fingerprint(item) != current_key))
-    return ([current, *others], "exact_seller_profile") if others else ([], "")
+    others = sorted(ad_id for ad_id, item in cards.items()
+                    if ad_id != current and current in cards
+                    and not _same_property_candidate(cards[current], item))
+    if others:
+        return [current, *others], "exact_seller_profile"
+    history = _history_distinct_ads(extracted)
+    return (history, "exact_profile_mongo_history_90d") if history else ([], "")
 
 
 def _apply_multiple_ads_policy(result: dict[str, Any], ids: list[str], provenance: str) -> dict[str, Any]:
@@ -1552,6 +1601,17 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         "CANJE_POTENCIAL" if state.startswith("CORREDOR") else
         "CAPTACION_POTENCIAL" if state.startswith("DUEÑO") else "REVISION"
     )
+    if state == "INCIERTO":
+        support = (result.get("contextual_analysis") or {}).get("owner_support_signals") or []
+        owner_indications = bool(result.get("owner_evidence") or any(
+            item.get("family") in {"no_intermediary", "no_commission", "direct_deal"} for item in support
+        ))
+        broker_indications = bool(result.get("broker_evidence"))
+        result["review_priority"] = (
+            "CONFLICTO_IDENTIDAD" if result.get("contradictions") or (owner_indications and broker_indications) else
+            "TENDENCIA_PROPIETARIO" if owner_indications else
+            "TENDENCIA_CORREDOR" if broker_indications else "INFORMACION_INSUFICIENTE"
+        )
     return result
 
 
@@ -1950,13 +2010,17 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
         eligible = [index for index in indexes if isinstance(results[index], dict)
                     and results[index].get("state") != "AD_REMOVED"
                     and str(records[index].get("listing_id") or "").isdigit()]
-        ids = sorted({str(records[index]["listing_id"]) for index in eligible})
-        if profile_id.isdigit() and len(ids) >= 2:
+        if profile_id.isdigit():
             for index in eligible:
                 result = results[index]
                 if result.get("classification_filter") == "1_MULTIPLE_PUBLISHER_ADS":
                     continue
-                _apply_multiple_ads_policy(result, ids, "exact_profile_current_batch")
+                current_id = str(records[index]["listing_id"])
+                ids = sorted({str(records[other]["listing_id"]) for other in eligible
+                              if other != index and str(records[other]["listing_id"]) != current_id
+                              and not _same_property_candidate(records[index], records[other])})
+                if ids:
+                    _apply_multiple_ads_policy(result, [current_id, *ids], "exact_profile_current_batch")
         evidence_sources = []
         for index in indexes:
             result = results[index]

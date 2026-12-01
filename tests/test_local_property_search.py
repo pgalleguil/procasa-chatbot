@@ -498,3 +498,44 @@ def test_confirmed_preference_precedes_semantic_score_inside_same_source_and_tie
     assert [x["listing_key"] for x in result["compatible"]] == ["preferred", "semantic"]
     assert result["compatible"][0]["preferred_evidence_count"] == 1
     assert result["excluded"] == {"OVER_BUDGET": 1}
+
+
+@pytest.mark.parametrize(("features", "description", "expected"), [
+    ({"has_terrace": True}, "Casa", "compatible"),
+    ({"has_terrace": False}, "Casa", "excluded"),
+    ({"terraza": None}, "Casa", "review"),
+    ({}, "Casa cerca de una terraza", "review"),
+])
+def test_prop360_feature_aliases_and_unknowns(features, description, expected):
+    profile = {**PROFILE, "required_features": ["terraza"]}
+    result = LocalPropertyIndex([row("a", features=features, description=description)]).search(profile, now=NOW)
+    assert bool(result["compatible"]) == (expected == "compatible")
+    assert bool(result["review"]) == (expected == "review")
+    assert bool(result["excluded"]) == (expected == "excluded")
+
+
+def test_lexical_aliases_do_not_change_embedding_document():
+    from chatbot.local_property_search import lexical_tokens
+    assert "terraza" in lexical_tokens("has_terrace")
+    assert "departamento" in lexical_tokens("depto")
+    assert "americana" in lexical_tokens("cocina integrada")
+    assert "has_terrace" in property_text(row("a", features={"has_terrace": True}))
+
+
+def test_negation_does_not_cross_explicit_positive_clause():
+    result = LocalPropertyIndex([row("a", description="Sin piscina y con terraza")]).search(
+        {**PROFILE, "required_features": ["terraza"], "excluded_features": ["piscina"]}, now=NOW)
+    assert result["compatible_count"] == 1
+
+
+def test_reranking_considers_candidates_from_second_visible_source():
+    class Reranker:
+        def score(self, query, texts):
+            return [10 if "ganadora" in t else 0 for t in texts]
+    rows = [
+        row("a", procasa_office="PROCASA SUCRE"),
+        row("b", procasa_office="PROCASA LAS CONDES", description="patio amplio"),
+        row("c", procasa_office="PROCASA LAS CONDES", description="ganadora"),
+    ]
+    result = LocalPropertyIndex(rows, reranker=Reranker(), rerank_pool=2).search(PROFILE, limit=2, now=NOW)
+    assert [x["listing_key"] for x in result["compatible"]] == ["a", "c"]

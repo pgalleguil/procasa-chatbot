@@ -95,8 +95,49 @@ def public_value(value):
     return value
 
 
+FEATURE_TERMS = {
+    "patio": ("patio", "patios", "has_patio"),
+    "terraza": ("terraza", "terrazas", "has_terrace"),
+    "balcon": ("balcon", "balcones", "has_balcony"),
+    "jardin": ("jardin", "jardines", "jardinformado"),
+    "parrilla": ("parrilla", "parrillas", "has_grill"),
+    "aire acondicionado": ("aire acondicionado", "has_air_conditioning"),
+    "ascensor": ("ascensor", "ascensores"),
+    "estacionamiento": ("estacionamiento", "estacionamientos", "parking"),
+    "bodega": ("bodega", "bodegas", "storage"),
+    "piscina": ("piscina", "piscinas"),
+    "cocina americana": ("cocina americana", "cocina integrada", "cocina abierta"),
+    "cocina cerrada": ("cocina cerrada", "cocina independiente", "cocina separada"),
+    "home office": ("home office", "escritorio", "espacio de trabajo", "espacio para teletrabajo"),
+    "logia": ("logia", "logias"),
+    "quincho": ("quincho", "quinchos"),
+    "pieza de servicio": ("pieza de servicio", "dormitorio de servicio", "habitacion de servicio"),
+    "walk in closet": ("walk in closet", "walk-in closet", "walkincloset"),
+}
+
+def _feature_aliases(term):
+    normalized = fold(term).replace("_", " ")
+    for aliases in FEATURE_TERMS.values():
+        if normalized in {fold(x).replace("_", " ") for x in aliases}:
+            return aliases
+    return (fold(term),)
+
+def feature_pattern(term):
+    return r"(?<!\w)(?:" + "|".join(
+        re.escape(fold(x)) for x in sorted(set(_feature_aliases(term)), key=lambda x: (-len(x), x))) + r")(?!\w)"
+
 def tokens(text):
     return re.findall(r"[a-z0-9]+", fold(public_text(text)))
+
+def lexical_tokens(text):
+    """Normalize explicit aliases for BM25; preserve embedding documents."""
+    normalized = fold(public_text(text))
+    for canonical in FEATURE_TERMS:
+        normalized = re.sub(feature_pattern(canonical), canonical, normalized)
+    normalized = re.sub(r"\b(?:depto|dpto|departamentos|deptos|dptos)\b", "departamento", normalized)
+    normalized = re.sub(r"\b(?:dorms?|dormitorio|habitaciones?|bedrooms)\b", "dormitorios", normalized)
+    normalized = re.sub(r"\b(?:banos?|bathrooms)\b", "banos", normalized)
+    return tokens(normalized)
 
 def number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -395,7 +436,7 @@ def _feature_text_evidence(text, term):
     phrase = fold(term)
     if not phrase:
         return None
-    pattern = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+    pattern = re.compile(feature_pattern(phrase))
     positive = negative = False
     negation = re.compile(
         r"(?:\bno\b|\bsin\b|\bningun[oa]?\b|\bcarece de\b|"
@@ -405,6 +446,9 @@ def _feature_text_evidence(text, term):
     normalized_text = fold(text)
     for match in pattern.finditer(normalized_text):
         prefix = normalized_text[max(0, match.start() - 70):match.start()]
+        prefix = re.split(r"[,;.!?]|\bpero\b|\by\s+con\b", prefix)[-1]
+        if re.search(r"\b(?:cerca|cercan[oa]s?|proxim[oa]s?|a pasos|frente)\s+(?:de|del|a|al)\s+(?:(?:una?|la|el)\s+)?$", prefix):
+            continue
         if negation.search(prefix):
             negative = True
         else:
@@ -421,12 +465,13 @@ def _feature_text_evidence(text, term):
 def _structured_feature(row, term):
     """Return a known boolean feature value, or None when evidence is absent."""
     wanted = fold(term)
+    aliases = {fold(alias).replace("_", " ") for alias in _feature_aliases(term)}
     false_values = {"0", "false", "no", "ninguno", "ninguna", "sin", "no tiene", "no incluye"}
     true_values = {"1", "true", "si", "yes", "tiene", "incluye", "incluido", "incluida"}
     for source in (row.get("attributes") or {}, public_value(row.get("features") or {})):
         if isinstance(source, dict):
             for key, value in source.items():
-                if fold(key) != wanted:
+                if fold(key).replace("_", " ") not in aliases:
                     continue
                 if isinstance(value, bool):
                     return value
@@ -443,7 +488,7 @@ def _structured_feature(row, term):
         elif isinstance(source, (list, tuple, set)):
             for item in source:
                 normalized = fold(item)
-                if normalized == wanted:
+                if normalized.replace("_", " ") in aliases:
                     return True
                 if normalized:
                     status = _feature_text_evidence(normalized, wanted)
@@ -655,7 +700,9 @@ def _feature_evidence(row, term):
     known = _structured_feature(row, term)
     if known is not None:
         return known
-    return _feature_text_evidence(property_text(row), term)
+    # Unknown structured fields and unverified captions are not positive claims.
+    text = " ".join(public_text(row.get(key)) for key in ("title", "description", "search_text"))
+    return _feature_text_evidence(text, term)
 
 
 def _near_metro_evidence(row):
@@ -918,7 +965,7 @@ class LocalPropertyIndex:
         if any(not isinstance(k, str) or not k for k in keys) or len(set(keys)) != len(keys):
             raise ValueError("unique listing_key required")
         self.texts = [property_text(r) for r in self.rows]
-        self.counts = [Counter(tokens(t)) for t in self.texts]
+        self.counts = [Counter(lexical_tokens(t)) for t in self.texts]
         self.lengths = [sum(c.values()) for c in self.counts]
         self.avglen = max(1, sum(self.lengths) / max(1, len(self.rows)))
         self.df = Counter(word for counts in self.counts for word in counts)
@@ -948,7 +995,7 @@ class LocalPropertyIndex:
         if not isinstance(limit, int) or not 1 <= limit <= 500:
             raise ValueError("limit must be 1..500")
         now = now or datetime.now(timezone.utc)
-        terms = set(tokens(profile_text(profile)))
+        terms = set(lexical_tokens(profile_text(profile)))
         query_vector = self.embedder.encode([profile_text(profile)])[0] if self.vectors is not None and terms else None
         eligible = []
         rejected = Counter()
@@ -966,10 +1013,13 @@ class LocalPropertyIndex:
                     raise ValueError("nonfinite embedding similarity")
             eligible.append((i, state, reasons, lexical, dense))
         # Reciprocal rank fusion: no incompatible listing can win on similarity.
-        lex_order = sorted((x for x in eligible if x[3] > 0), key=lambda x: (-x[3], self.rows[x[0]]["listing_key"]))
-        lex_rank = {x[0]: rank for rank, x in enumerate(lex_order, 1)}
-        dense_order = sorted((x for x in eligible if x[4] is not None), key=lambda x: (-x[4], self.rows[x[0]]["listing_key"]))
-        dense_rank = {x[0]: rank for rank, x in enumerate(dense_order, 1)}
+        lex_rank, dense_rank = {}, {}
+        for tier in ("compatible", "review"):
+            tier_rows = [x for x in eligible if x[1] == tier]
+            lex_order = sorted((x for x in tier_rows if x[3] > 0), key=lambda x: (-x[3], self.rows[x[0]]["listing_key"]))
+            lex_rank.update({x[0]: rank for rank, x in enumerate(lex_order, 1)})
+            dense_order = sorted((x for x in tier_rows if x[4] is not None), key=lambda x: (-x[4], self.rows[x[0]]["listing_key"]))
+            dense_rank.update({x[0]: rank for rank, x in enumerate(dense_order, 1)})
         groups = {"compatible": [], "review": []}
         for i, state, reasons, lexical, dense in eligible:
             row = self.rows[i]
@@ -1020,7 +1070,15 @@ class LocalPropertyIndex:
             if self.reranker and group and terms:
                 # Rerank separately within each safety tier. Never promote
                 # an unverified row to compatible or reintroduce exclusions.
-                head = group[:max(limit, self.rerank_pool)]
+                # Rerank a bounded pool for every source that contributes to
+                # the requested window, not just leftovers of the first source.
+                visible_sources = {x["source_group"] for x in group[:limit]}
+                head, source_counts = [], Counter()
+                for item in group:
+                    source = item["source_group"]
+                    if source in visible_sources and source_counts[source] < max(limit, self.rerank_pool):
+                        head.append(item)
+                        source_counts[source] += 1
                 scores = list(self.reranker.score(profile_text(profile),
                               [self.text_by_key[x["listing_key"]] for x in head]))
                 if len(scores) != len(head) or any(not math.isfinite(float(s)) for s in scores):
@@ -1031,7 +1089,12 @@ class LocalPropertyIndex:
                                          -x["feature_evidence_count"],
                                       -x["preferred_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
-                group[:len(head)] = head
+                reranked_keys = {item["listing_key"] for item in head}
+                remaining = [item for item in group if item["listing_key"] not in reranked_keys]
+                group[:] = sorted(head + remaining, key=lambda x: (
+                    source_order.get(x["source_group"], len(source_order)),
+                    -x["feature_evidence_count"], -x["preferred_evidence_count"],
+                    "reranker_score" not in x))
         return {"mode": "hybrid" if query_vector is not None else "lexical",
                 "reranked": self.reranker is not None and bool(terms),
                 "scanned": len(self.rows), "excluded": dict(rejected),

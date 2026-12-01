@@ -599,3 +599,34 @@ def test_optional_parking_is_not_a_hard_minimum():
     profile, _ = build_profile("departamento venta, idealmente con estacionamiento", {}, facets())
     assert "parking" not in profile["minimum_attributes"]
     assert profile["preferred_features"] == ["estacionamiento"]
+
+
+def test_parser_handles_shorthand_surface_and_millions():
+    profile, _ = build_profile("dpto venta 2D 2B, desde 70 m2 utiles, hasta 150 MM", {}, facets())
+    assert profile["property_types"] == ["DEPARTAMENTO"]
+    assert profile["minimum_attributes"] == {"bedrooms": 2, "bathrooms": 2, "usable_surface_m2": 70}
+    assert profile["max_price_clp"] == 150_000_000
+
+
+def test_parser_does_not_confuse_surface_and_price():
+    profile, _ = build_profile("casa venta hasta 80 m2 utiles", {}, facets())
+    assert profile["maximum_attributes"] == {"usable_surface_m2": 80}
+    assert profile["max_price_clp"] == 100_000_000_000
+
+
+def test_parser_explicit_maximum_and_exact_counts():
+    profile, _ = build_profile("casa venta hasta 3 dormitorios, exactamente 2 baños", {}, facets())
+    assert profile["minimum_attributes"] == {"bathrooms": 2}
+    assert profile["maximum_attributes"] == {"bedrooms": 3, "bathrooms": 2}
+
+
+def test_parser_aliases_and_negation_scope():
+    parsed = parse_natural_query("casa venta sin piscina y con terrazas y cocina integrada", facets())
+    assert parsed["excluded_features"] == ["piscina"]
+    assert set(parsed["required_features"]) == {"terraza", "cocina americana"}
+
+
+def test_parser_preference_scope_does_not_leak_across_clauses():
+    parsed = parse_natural_query("casa venta idealmente terraza, con patio", facets())
+    assert parsed["preferred_features"] == ["terraza"]
+    assert parsed["required_features"] == ["patio"]

@@ -23,7 +23,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", default=os.getenv("TEMP", "."), help="Carpeta externa al repositorio para datos del piloto.")
     parser.add_argument("--html-cache-dir", default="", help="Caché histórica de HTML; se reutiliza sin sobrescribir.")
     parser.add_argument("--target-per-stratum", type=int, default=15)
-    parser.add_argument("--candidate-pool-size", type=int, default=100)
+    parser.add_argument("--candidate-pool-size", type=int, default=160)
     parser.add_argument("--historical-control-per-stratum", type=int, default=3)
     parser.add_argument("--max-pages", type=int, default=8)
     parser.add_argument("--inter-stratum-delay-seconds", type=float, default=30.0)

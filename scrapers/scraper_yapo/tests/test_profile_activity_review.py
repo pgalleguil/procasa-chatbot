@@ -259,6 +259,68 @@ def test_profile_audit_targets_only_corridor_records_with_owner_conflicts():
     assert _profile_priority({"seller_profile_id": "12345"}, {"state": "CORREDOR_SEGURO"}) == 0
 
 
+def test_yapo_seller_rail_recognizes_current_property_routes():
+    from scrapers.scraper_yapo.extractor import _is_yapo_real_estate_listing_path
+    assert _is_yapo_real_estate_listing_path("/casas/33192896")
+    assert _is_yapo_real_estate_listing_path("/departamentos/33192896")
+    assert _is_yapo_real_estate_listing_path("/bienes-raices-venta-de-propiedades-casas/33192896")
+    assert not _is_yapo_real_estate_listing_path("/empleos/33192896")
+
+
+def test_page_depth_selection_uses_first_middle_and_deep_pages_deterministically():
+    from scrapers.scraper_yapo.pilot import _select_page_depth_balanced, _selected_page_depth_counts
+    rows = [
+        {"listing_id": str(100000 + page * 10 + index), "page_number": page}
+        for page in range(1, 9) for index in range(6)
+    ]
+    selected = _select_page_depth_balanced(rows, 15, seed="test-depth")
+    assert _selected_page_depth_counts(selected) == {
+        "first_pages": 5, "intermediate_pages": 5, "deep_pages": 5,
+    }
+    assert [row["listing_id"] for row in selected] == [
+        row["listing_id"] for row in _select_page_depth_balanced(rows, 15, seed="test-depth")
+    ]
+
+
+def test_page_depth_selection_fills_from_available_depths_without_inventing_deep_pages():
+    from scrapers.scraper_yapo.pilot import _select_page_depth_balanced, _selected_page_depth_counts
+    rows = [{"listing_id": str(200000 + i), "page_number": 1 + i % 4} for i in range(14)]
+    selected = _select_page_depth_balanced(rows, 9, seed="fallback-depth")
+    counts = _selected_page_depth_counts(selected)
+    assert len(selected) == 9
+    assert counts["first_pages"] and counts["intermediate_pages"]
+    assert "deep_pages" not in counts
+
+
+def test_saved_pilot_audit_uses_only_supplied_mongo_history_and_reports_filter_counts():
+    from copy import deepcopy
+    from scrapers.scraper_yapo.audit_uncertain_profiles import audit_profiles
+    detail = {
+        **_ad(), "title": "Casa con patio", "comuna": "Maipú", "operation": "venta",
+        "property_type": "casa", "publicador_visible": "Vendedor Particular",
+        "description": "Casa luminosa y amplia.",
+    }
+    record = {
+        "listing_id": "12345678", "seller_profile_id": "12345", "html_validation_status": "OK",
+        "classification": {"state": "INCIERTO", "classification_filter": "3_TITLE_DESCRIPTION_AND_CONTEXT"},
+        "details": deepcopy(detail),
+    }
+    history = [{
+        "listing_id": "12345679", "seller_profile_id": "12345", "title": "Departamento céntrico",
+        "comuna": "Santiago", "operation": "arriendo", "property_type": "departamento",
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }]
+    summary, rows = audit_profiles(
+        [record], publisher_history_by_profile={"12345": history},
+        publisher_history_metrics={"status": "completed_read_only_find", "profiles": 1, "writes": 0},
+    )
+    assert rows[0]["after"] == "CORREDOR_SEGURO"
+    assert rows[0]["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert summary["classification_counts_by_filter_before"]["3_TITLE_DESCRIPTION_AND_CONTEXT"]["INCIERTO"] == 1
+    assert summary["classification_counts_by_filter_after"]["1_MULTIPLE_PUBLISHER_ADS"]["CORREDOR_SEGURO"] == 1
+    assert summary["publisher_history_metrics"]["writes"] == 0
+
+
 def test_two_ads_in_same_commune_are_sufficient_for_operational_rule():
     ad = _ad()
     rows = ad["publisher_profile_context"]["observed_listings"][:2]

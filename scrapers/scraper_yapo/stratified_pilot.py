@@ -32,6 +32,7 @@ except ImportError:  # direct script execution
 COMMUNES = ("Maipú", "Pudahuel", "Cerrillos", "Estación Central", "Lo Prado")
 PROPERTY_TYPES = ("casa", "departamento")
 OPERATIONS = ("venta", "arriendo")
+DEFAULT_CANDIDATE_POOL_SIZE = 160
 PREDICTED_CLASSES = ("DUEÑO", "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "INCIERTO", "AD_REMOVED")
 
 
@@ -64,7 +65,10 @@ def _stable_order(items: Iterable[dict[str, Any]], seed: int, suffix: str = "") 
     )
 
 
-def _load_completed_stratum(summary_path: Path, target: int) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+def _load_completed_stratum(
+    summary_path: Path, target: int, minimum_candidate_pool_size: int = 0,
+    require_page_depth_balanced: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Load a fully completed stratum for safe continuation after a portal pause."""
     if not summary_path.is_file():
         return None
@@ -78,6 +82,8 @@ def _load_completed_stratum(summary_path: Path, target: int) -> tuple[dict[str, 
         if (
             summary.get("controlled_sample_complete") is not True
             or int(summary.get("controlled_sample_processed") or 0) != target
+            or int(summary.get("candidate_pool_size") or 0) < minimum_candidate_pool_size
+            or (require_page_depth_balanced and summary.get("page_depth_balanced") is not True)
             or not records_path.is_file()
         ):
             return None
@@ -85,6 +91,11 @@ def _load_completed_stratum(summary_path: Path, target: int) -> tuple[dict[str, 
         return (summary, records) if isinstance(records, list) and len(records) == target else None
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
+
+
+def _effective_candidate_pool_size(requested: int, max_pages: int) -> int:
+    """Keep enough candidates to reach deep-page listings when at least 6 pages are allowed."""
+    return max(requested, max_pages * 20 if max_pages >= 6 else requested)
 
 
 def build_human_review_sample(
@@ -346,7 +357,7 @@ def run_stratified_pilot(
     output_dir: str | Path,
     *,
     target_per_stratum: int = 15,
-    candidate_pool_size: int = 100,
+    candidate_pool_size: int = DEFAULT_CANDIDATE_POOL_SIZE,
     historical_control_per_stratum: int = 3,
     max_pages: int = 8,
     inter_stratum_delay_seconds: float = 30.0,
@@ -360,6 +371,8 @@ def run_stratified_pilot(
         raise ValueError("El pool debe ser mayor o igual al objetivo de cada estrato.")
     if historical_control_per_stratum < 0 or max_pages < 1 or not 0 <= inter_stratum_delay_seconds <= 300:
         raise ValueError("Controles históricos y páginas fuera de rango.")
+    candidate_pool_size_requested = candidate_pool_size
+    candidate_pool_size = _effective_candidate_pool_size(candidate_pool_size, max_pages)
     proxy_manager = ProxyManager.from_config(config)
     if not proxy_manager.has_proxies() or proxy_manager.provider != "flashproxy":
         raise ValueError("El piloto estratificado exige FlashProxy configurado; se bloqueó antes de abrir conexiones.")
@@ -385,7 +398,11 @@ def run_stratified_pilot(
                 suffix = re.sub(r"[^a-z0-9]+", "_", f"{commune}_{property_type}_{operation}".casefold()).strip("_")
                 stratum_batch_id = f"{batch_id}_{suffix}"
                 saved_summary_path = out / "strata" / f"yapo_search_{stratum_batch_id}_summary.json"
-                saved = _load_completed_stratum(saved_summary_path, target_per_stratum)
+                saved = _load_completed_stratum(
+                    saved_summary_path, target_per_stratum,
+                    minimum_candidate_pool_size=candidate_pool_size,
+                    require_page_depth_balanced=True,
+                )
                 if saved:
                     saved_summary, batch_records = saved
                     for record in batch_records:
@@ -409,6 +426,9 @@ def run_stratified_pilot(
                         "qa_verdict": saved_summary.get("qa_verdict"),
                         "elapsed_seconds": saved_summary.get("elapsed_seconds"),
                         "error_count": len(saved_summary.get("errors_or_blocks") or []),
+                        "selected_page_depth_counts": saved_summary.get("selected_page_depth_counts") or {},
+                        "selected_page_depth_by_role": saved_summary.get("selected_page_depth_by_role") or {},
+                        "candidate_page_depth_by_role": saved_summary.get("candidate_page_depth_by_role") or {},
                         "mongo_dedup_status": saved_summary.get("mongo_dedup_status"),
                         "mongo_writes": int(saved_summary.get("mongo_writes") or 0),
                         "assignment_runs": int(saved_summary.get("assignment_runs") or 0),
@@ -438,6 +458,7 @@ def run_stratified_pilot(
                     additional_existing_urls=used_urls,
                     prioritize_new_with_control=True,
                     historical_control_limit=historical_control_per_stratum,
+                    balance_page_depth=True,
                     verify_current_availability=True,
                 )
                 paths = summary.get("files") or {}
@@ -469,6 +490,9 @@ def run_stratified_pilot(
                     "qa_verdict": summary.get("qa_verdict"),
                     "elapsed_seconds": summary.get("elapsed_seconds"),
                     "error_count": len(summary.get("errors_or_blocks") or []),
+                    "selected_page_depth_counts": summary.get("selected_page_depth_counts") or {},
+                    "selected_page_depth_by_role": summary.get("selected_page_depth_by_role") or {},
+                    "candidate_page_depth_by_role": summary.get("candidate_page_depth_by_role") or {},
                     "mongo_dedup_status": summary.get("mongo_dedup_status"),
                     "mongo_writes": int(summary.get("mongo_writes") or 0),
                     "assignment_runs": int(summary.get("assignment_runs") or 0),
@@ -536,6 +560,31 @@ def run_stratified_pilot(
         record.update(calculate_quality_score(record))
 
     class_counts = Counter(str((row.get("classification") or {}).get("state") or "unavailable") for row in records)
+    classification_by_filter: dict[str, Counter[str]] = defaultdict(Counter)
+    commercial_route_counts: Counter[str] = Counter()
+    page_depth_counts: Counter[str] = Counter()
+    page_depth_available_by_role: dict[str, Counter[str]] = {
+        "NEW_PRIORITY": Counter(), "HISTORICAL_CONTROL": Counter(),
+    }
+    for stratum in strata:
+        for role, counts in (stratum.get("candidate_page_depth_by_role") or {}).items():
+            if role in page_depth_available_by_role:
+                page_depth_available_by_role[role].update(counts)
+    for record in records:
+        classification = record.get("classification") or {}
+        state = str(classification.get("state") or "unavailable")
+        classification_filter = str(classification.get("classification_filter") or "FILTER_NO_APLICABLE")
+        classification_by_filter[classification_filter][state] += 1
+        commercial_route_counts[str(classification.get("commercial_route") or "REVISION")] += 1
+        try:
+            page_number = int(record.get("page_number") or 0)
+        except (TypeError, ValueError):
+            page_number = 0
+        page_depth_counts[
+            "unknown" if page_number <= 0 else
+            "first_pages" if page_number <= 2 else
+            "intermediate_pages" if page_number <= 5 else "deep_pages"
+        ] += 1
     availability_counts = Counter(str(row.get("availability_status") or "NO_VERIFICADO") for row in records)
     scores = [float(row["quality_score"]) for row in records if isinstance(row.get("quality_score"), (int, float))]
     id_counts = Counter(str(row.get("listing_id") or "").strip() for row in records)
@@ -551,6 +600,8 @@ def run_stratified_pilot(
         "strata_count": len(strata),
         "strata": strata,
         "target_total": total_target,
+        "candidate_pool_size_requested": candidate_pool_size_requested,
+        "candidate_pool_size_effective": candidate_pool_size,
         "processed_total": len(records),
         "new_selected_total": sum(int(row.get("new_selected") or 0) for row in strata),
         "historical_control_selected_total": sum(int(row.get("historical_control_selected") or 0) for row in strata),
@@ -560,6 +611,15 @@ def run_stratified_pilot(
         "classification_refreshed_after_profile_correlation": True,
         "incomplete_strata": failures,
         "preliminary_classification_counts": dict(class_counts),
+        "classification_counts_by_filter": {
+            filter_name: dict(states) for filter_name, states in sorted(classification_by_filter.items())
+        },
+        "commercial_route_counts": dict(commercial_route_counts),
+        "selected_page_depth_counts": dict(page_depth_counts),
+        "candidate_page_depth_available_by_role": {
+            role: dict(counts) for role, counts in page_depth_available_by_role.items()
+        },
+        "page_depth_definition": {"first_pages": "1-2", "intermediate_pages": "3-5", "deep_pages": "6+"},
         "availability_status_counts": dict(availability_counts),
         "contact_metrics": contact_metrics,
         "publisher_profile_metrics": profile_metrics,

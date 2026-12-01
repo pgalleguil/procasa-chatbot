@@ -19,11 +19,24 @@ from scrapers.scraper_yapo.classifier_rules import classify_yapo_batch
 from scrapers.scraper_yapo.config import AppConfig
 from scrapers.scraper_yapo.downloader import validate_html
 from scrapers.scraper_yapo.extractor import extract_yapo_publisher_more_ads
+from scrapers.scraper_yapo.mongo_store import MongoStore
 from scrapers.scraper_yapo.publisher_profile import enrich_batch_publisher_profiles, parse_publisher_profile_page
 
 
 def _state(row: dict[str, Any]) -> str:
     return str((row.get("classification") or {}).get("state") or "UNAVAILABLE")
+
+
+def _classification_counts_by_filter(
+    rows: list[dict[str, Any]], state_field: str, filter_field: str,
+    missing_filter_name: str = "FILTER_NO_APLICABLE",
+) -> dict[str, dict[str, int]]:
+    counts: dict[str, Counter] = {}
+    for row in rows:
+        filter_name = str(row.get(filter_field) or missing_filter_name)
+        state = str(row.get(state_field) or "UNAVAILABLE")
+        counts.setdefault(filter_name, Counter())[state] += 1
+    return {name: dict(sorted(counter.items())) for name, counter in sorted(counts.items())}
 
 
 def _result_state(result: dict[str, Any] | None) -> str:
@@ -98,6 +111,8 @@ def audit_profiles(
     merged_live_rows: list[dict[str, Any]] | None = None,
     merged_live_summary: dict[str, Any] | None = None,
     merged_live_batch_id: str = "",
+    publisher_history_by_profile: dict[str, list[dict[str, Any]]] | None = None,
+    publisher_history_metrics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     # Work on copies. This audit does not mutate the pilot, MongoDB, or availability.
     usable = [deepcopy(row) for row in records
@@ -107,6 +122,10 @@ def audit_profiles(
     if any(not value for value in record_ids) or len(set(record_ids)) != len(record_ids):
         raise ValueError("El lote debe contener IDs de anuncio únicos y no vacíos.")
     original = {str(row.get("listing_id") or ""): _state(row) for row in records}
+    original_classifications = {
+        str(row.get("listing_id") or ""): deepcopy(row.get("classification") or {})
+        for row in records
+    }
     original_uncertain_ids = {listing_id for listing_id, state in original.items() if state == "INCIERTO"}
     parsed_count = 0
     for row in usable:
@@ -117,6 +136,9 @@ def audit_profiles(
                       "title", "comuna", "comuna_slug", "direccion_exacta", "operation", "property_type"):
             if row.get(field) not in (None, "", {}, []):
                 detail[field] = row[field]
+        if publisher_history_by_profile is not None:
+            profile_id = str(detail.get("seller_profile_id") or "").strip()
+            detail["publisher_history"] = deepcopy(publisher_history_by_profile.get(profile_id, []))
         html_path = Path(str(row.get("html_path") or row.get("html_source_path") or ""))
         if html_path.is_file():
             try:
@@ -256,6 +278,7 @@ def audit_profiles(
             "url": str(row.get("url") or ""),
             "seller_profile_id": str(detail.get("seller_profile_id") or ""),
             "before": before_state,
+            "before_classification_filter": str((original_classifications.get(listing_id) or {}).get("classification_filter") or ""),
             "offline_after": offline_state,
             "after": final_state,
             "profile_status": profile_status,
@@ -322,6 +345,7 @@ def audit_profiles(
             "listing_id": listing_id, "url": str(record.get("url") or ""),
             "seller_profile_id": str(record.get("seller_profile_id") or ""),
             "before": state, "offline_after": state, "after": state,
+            "before_classification_filter": str((record.get("classification") or {}).get("classification_filter") or ""),
             "profile_status": "NOT_APPLICABLE", "profile_reported_status": "NOT_APPLICABLE",
             "profile_live_evidence_used": False, "profile_timestamp_validity": "MISSING",
             "profile_reason": "HTML no clasificable en este análisis.",
@@ -335,6 +359,8 @@ def audit_profiles(
             "search_seller_type": str(record.get("seller_type") or ""),
             "listing_advertiser_type": str(record.get("listing_advertiser_type") or ""),
             "classification_reason": str((record.get("classification") or {}).get("reason") or ""),
+            "classification_filter": str((record.get("classification") or {}).get("classification_filter") or ""),
+            "commercial_route": str((record.get("classification") or {}).get("commercial_route") or ""),
             "owner_evidence_count": 0, "broker_evidence_count": 0,
             "owner_review_priority_signals": [], "contradictions": [], "rule_ids": [],
             "requires_review": False, "owner_evidence": [], "broker_evidence": [],
@@ -374,6 +400,13 @@ def audit_profiles(
         "classification_counts_before": _state_counts(before_counts),
         "classification_counts_offline": _state_counts(offline_counts),
         "classification_counts_after": _state_counts(after_counts),
+        "classification_counts_by_filter_before": _classification_counts_by_filter(
+            rows, "before", "before_classification_filter", "NO_PERSISTIDO_EN_BASELINE",
+        ),
+        "classification_counts_by_filter_after": _classification_counts_by_filter(
+            rows, "after", "classification_filter", "FILTER_NO_APLICABLE",
+        ),
+        "commercial_route_counts_after": dict(Counter(row.get("commercial_route") or "REVISION" for row in rows)),
         "changed_record_count": len(changed),
         "changed_transitions": [{"before": a, "after": b, "count": n} for (a, b), n in sorted(transitions.items()) if a != b],
         "offline_transitions": [{"before": a, "after": b, "count": n} for (a, b), n in sorted(offline_transitions.items())],
@@ -403,6 +436,7 @@ def audit_profiles(
         ),
         "transitions": [{"before": a, "after": b, "count": n} for (a, b), n in sorted(transitions.items())],
         "profile_metrics": profile_metrics,
+        "publisher_history_metrics": publisher_history_metrics or {"status": "not_requested", "profiles": 0, "matched_profiles": 0},
         "merge_live_evidence_rows": len(merged_live_ids_applied),
         "precision_status": "NOT_MEASURED_NO_INDEPENDENT_LABELS",
         "mongo_writes": 0,
@@ -412,7 +446,7 @@ def audit_profiles(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Audita INCIERTO desde un lote guardado, sin re-scraping de búsquedas ni MongoDB.")
+    parser = argparse.ArgumentParser(description="Reclasifica un lote guardado sin repetir búsquedas; admite historial MongoDB de solo lectura.")
     parser.add_argument("records_json", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--live-profiles", action="store_true", help="Consultar sólo perfiles de los inciertos, con acceso autorizado y presupuesto limitado.")
@@ -421,17 +455,44 @@ def main() -> int:
     parser.add_argument("--merge-live-results", type=Path, help="Combina resultados perfil-verificados de una ejecución previa, sin nuevas solicitudes.")
     parser.add_argument("--merge-live-summary", type=Path, help="Combina métricas de consultas de una auditoría viva previa.")
     parser.add_argument("--merge-live-batch-id", default="", help="ID de lote usado por la consulta viva previa, para recuperar sólo su HTML local ya descargado.")
+    parser.add_argument("--mongo-history-readonly", action="store_true", help="Adjunta historial Yapo acotado de MongoDB usando exclusivamente consultas find.")
     args = parser.parse_args()
     if not 1 <= args.max_profiles <= 50:
         parser.error("--max-profiles debe estar entre 1 y 50")
     records = json.loads(args.records_json.read_text(encoding="utf-8-sig"))
     if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
         parser.error("Se requiere un arreglo de registros del piloto.")
-    cfg = AppConfig() if args.live_profiles else None
+    cfg = AppConfig() if args.live_profiles or args.mongo_history_readonly else None
     if cfg is not None:
-        cfg.yapo_profile_max_profiles = args.max_profiles
-        if not str(getattr(cfg, "flashproxy_proxy_url", "") or "").strip():
+        if args.live_profiles:
+            cfg.yapo_profile_max_profiles = args.max_profiles
+        if args.live_profiles and not str(getattr(cfg, "flashproxy_proxy_url", "") or "").strip():
             parser.error("No hay configuración autorizada de acceso a perfiles.")
+    publisher_history_by_profile = None
+    publisher_history_metrics: dict[str, Any] | None = None
+    if args.mongo_history_readonly:
+        if cfg is None or not cfg.mongo_uri:
+            parser.error("MONGO_URI ausente; no se puede leer historial de anunciantes.")
+        profile_ids = sorted({
+            str(row.get("seller_profile_id") or (row.get("details") or {}).get("seller_profile_id") or "").strip()
+            for row in records
+            if str(row.get("seller_profile_id") or (row.get("details") or {}).get("seller_profile_id") or "").strip().isdigit()
+        })
+        store = MongoStore(cfg)
+        try:
+            publisher_history_by_profile = store.publisher_history_batch(profile_ids)
+        except Exception as exc:
+            parser.error(f"No se pudo leer historial MongoDB de forma segura ({type(exc).__name__}).")
+        finally:
+            if store.client is not None:
+                store.client.close()
+        publisher_history_metrics = {
+            "status": "completed_read_only_find",
+            "profiles": len(profile_ids),
+            "matched_profiles": sum(bool(value) for value in publisher_history_by_profile.values()),
+            "historical_listing_observations": sum(len(value) for value in publisher_history_by_profile.values()),
+            "writes": 0,
+        }
     merged_live_rows = None
     if args.merge_live_results:
         merged_live_rows = json.loads(args.merge_live_results.read_text(encoding="utf-8-sig"))
@@ -446,6 +507,8 @@ def main() -> int:
         records, config=cfg, live_profiles=args.live_profiles,
         batch_id=args.batch_id, merged_live_rows=merged_live_rows,
         merged_live_summary=merged_live_summary, merged_live_batch_id=args.merge_live_batch_id,
+        publisher_history_by_profile=publisher_history_by_profile,
+        publisher_history_metrics=publisher_history_metrics,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "profile_audit_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

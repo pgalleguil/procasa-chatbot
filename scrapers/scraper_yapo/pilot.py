@@ -7,6 +7,7 @@ import json
 import re
 import sys
 import time
+from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -66,6 +67,71 @@ except ImportError:  # direct script execution
 def _listing_id(url: str) -> str:
     match = re.search(r"/(\d{6,})(?:[/?#]|$)", url)
     return match.group(1) if match else ""
+
+
+def _page_depth_bucket(record: dict[str, Any]) -> str:
+    try:
+        page = int(record.get("page_number") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    if page <= 0:
+        return "unknown"
+    if page <= 2:
+        return "first_pages"
+    if page <= 5:
+        return "intermediate_pages"
+    return "deep_pages"
+
+
+def _select_page_depth_balanced(
+    records: list[dict[str, Any]], target: int, *, seed: str = "yapo-depth-sample",
+) -> list[dict[str, Any]]:
+    """Select deterministically across shallow, intermediate, and deep pages."""
+    if target <= 0 or not records:
+        return []
+    groups = {key: [] for key in ("first_pages", "intermediate_pages", "deep_pages", "unknown")}
+    for row in records:
+        groups[_page_depth_bucket(row)].append(row)
+
+    bucket_order = ("first_pages", "intermediate_pages", "deep_pages")
+
+    def stable_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(items, key=lambda row: hashlib.sha256(
+            f"{seed}:{row.get('listing_id') or row.get('url') or ''}".encode("utf-8")
+        ).hexdigest())
+
+    base, remainder = divmod(min(target, len(records)), len(bucket_order))
+    quotas = {key: base + int(index < remainder) for index, key in enumerate(bucket_order)}
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+
+    def take(items: list[dict[str, Any]], count: int) -> None:
+        for row in stable_order(items):
+            identity = str(row.get("listing_id") or row.get("url") or "")
+            if identity and identity in selected_ids:
+                continue
+            if count <= 0:
+                break
+            selected.append(row)
+            if identity:
+                selected_ids.add(identity)
+            count -= 1
+
+    for key in bucket_order:
+        take(groups[key], quotas[key])
+    remaining = min(target, len(records)) - len(selected)
+    if remaining:
+        unused = [row for key in bucket_order for row in groups[key]
+                  if str(row.get("listing_id") or row.get("url") or "") not in selected_ids]
+        unused.extend(row for row in groups["unknown"]
+                      if str(row.get("listing_id") or row.get("url") or "") not in selected_ids)
+        take(unused, remaining)
+    return selected
+
+
+def _selected_page_depth_counts(records: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(_page_depth_bucket(row) for row in records)
+    return {key: counts[key] for key in ("first_pages", "intermediate_pages", "deep_pages", "unknown") if counts[key]}
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -917,6 +983,7 @@ def run_search(
     include_existing: bool = False,
     prioritize_new_with_control: bool = False,
     historical_control_limit: int = 0,
+    balance_page_depth: bool = False,
     verify_current_availability: bool = False,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
@@ -969,9 +1036,16 @@ def run_search(
         "mongo_existing_processed_for_audit": 0,
         "controlled_sample_target": search.max_listings,
         "controlled_sample_processed": 0, "controlled_sample_complete": False,
-        "selection_policy": "new_first_with_historical_control" if prioritize_new_with_control else "new_only_unless_audit_enabled",
+        "selection_policy": (
+            "page_depth_balanced_new_first_with_historical_control"
+            if prioritize_new_with_control and balance_page_depth else
+            "new_first_with_historical_control" if prioritize_new_with_control else
+            "new_only_unless_audit_enabled"
+        ),
+        "page_depth_balanced": bool(balance_page_depth),
         "historical_control_limit": historical_control_limit,
         "candidate_pool_size": search.candidate_pool_size or search.max_listings,
+        "candidate_page_depth_by_role": {},
         "new_priority_selected": 0, "historical_control_selected": 0,
         "new_candidates_in_pool": 0, "historical_candidates_in_pool": 0,
         "mongo_dedup_status": "not_attempted", "filter_matches": 0,
@@ -986,6 +1060,8 @@ def run_search(
         "availability_transport_errors": 0, "availability_url_change_count": 0,
         "availability_from_fresh_detail_download": 0,
         "portal_blocked_count": 0,
+        "skipped_after_portal_block": 0,
+        "stopped_on_portal_block": False,
         "deepseek_calls": 0, "deepseek_enabled": False, "mongo_writes": 0,
         "assignment_runs": 0, "distribution_runs": 0, "notifications": 0,
         "uf_value_clp": config.uf_valor_clp, "uf_date": config.uf_fecha,
@@ -1070,6 +1146,20 @@ def run_search(
         "successful_downloads": int(discovery_report.get("successful_downloads") or 0),
         "cache_responses": int(discovery_report.get("cache_responses") or 0),
     })
+    discovery_was_blocked = any(
+        str(page.get("status") or "").casefold() == "blocked" for page in pages
+    ) or summary["pagination_cause"] in {
+        "html_blocked", "proxy_blocked", "blocked_or_download_error",
+    } or any("yapo_blocked" in str(error).casefold() for error in summary["errors_or_blocks"])
+    if discovery_was_blocked:
+        summary["portal_blocked_count"] += 1
+        summary["stopped_on_portal_block"] = True
+        summary["search_filters_verified"] = False
+        summary["errors_or_blocks"].append("search_stopped_after_portal_block")
+        summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
+        summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
+        summary["files"] = _save_search_outputs(summary, records_out, output_dir)
+        return summary
     if uf_refresh_error:
         summary["errors_or_blocks"].append(uf_refresh_error)
     summary["search_filters_verified"] = bool(pages) and all(
@@ -1111,6 +1201,8 @@ def run_search(
         })
 
     summary["ads_discovered_unique"] = len(unique)
+    new_candidates: list[dict[str, Any]] = []
+    historical_candidates: list[dict[str, Any]] = []
     if not unique:
         summary["mongo_dedup_verified"] = True
         summary["mongo_dedup_status"] = "not_required_no_ads"
@@ -1171,17 +1263,29 @@ def run_search(
                         f"{batch_id}:{item['listing_id']}:historical-control".encode("utf-8")
                     ).hexdigest(),
                 )
-                chosen_new = new_candidates[:max(0, target - control_count)]
-                chosen_history = control_candidates[:control_count]
+                if balance_page_depth:
+                    chosen_new = _select_page_depth_balanced(
+                        new_candidates, min(len(new_candidates), max(0, target - control_count)),
+                        seed=f"{batch_id}:new",
+                    )
+                    chosen_history = _select_page_depth_balanced(
+                        control_candidates, control_count, seed=f"{batch_id}:history",
+                    )
+                else:
+                    chosen_new = new_candidates[:max(0, target - control_count)]
+                    chosen_history = control_candidates[:control_count]
                 remaining = max(0, target - len(chosen_new) - len(chosen_history))
                 if remaining:
-                    extra_new = new_candidates[len(chosen_new):len(chosen_new) + remaining]
+                    selected_new_ids = {str(item.get("listing_id") or "") for item in chosen_new}
+                    extra_new = [item for item in new_candidates
+                                 if str(item.get("listing_id") or "") not in selected_new_ids][:remaining]
                     chosen_new.extend(extra_new)
                     remaining -= len(extra_new)
                 if remaining:
-                    chosen_history.extend(
-                        row for row in control_candidates[control_count:control_count + remaining]
-                    )
+                    selected_history_ids = {str(item.get("listing_id") or "") for item in chosen_history}
+                    extra_history = [row for row in control_candidates
+                                     if str(row.get("listing_id") or "") not in selected_history_ids][:remaining]
+                    chosen_history.extend(extra_history)
                 new_records = [
                     {**row, "mongo_existing_match": False, "sample_selection_role": "NEW_PRIORITY"}
                     for row in chosen_new
@@ -1214,12 +1318,39 @@ def run_search(
             summary["mongo_dedup_status"] = "unverified_unavailable"
             summary["errors_or_blocks"].append(f"mongo_dedup_unverified:{type(exc).__name__}")
             new_records = []
+    summary["selected_page_depth_counts"] = _selected_page_depth_counts(new_records)
+    summary["selected_page_depth_by_role"] = {
+        role: _selected_page_depth_counts([row for row in new_records if row.get("sample_selection_role") == role])
+        for role in ("NEW_PRIORITY", "HISTORICAL_CONTROL")
+    }
+    summary["candidate_page_depth_by_role"] = {
+        "NEW_PRIORITY": _selected_page_depth_counts(new_candidates),
+        "HISTORICAL_CONTROL": _selected_page_depth_counts(historical_candidates),
+    }
     summary["new_ads"] = max(0, len(unique) - summary["mongo_existing"]) if summary["mongo_dedup_verified"] else None
     summary["records_selected_for_processing"] = len(new_records)
 
     availability_stop_due_to_block = False
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
         for row in new_records:
+            if availability_stop_due_to_block:
+                summary["skipped_after_portal_block"] += 1
+                records_out.append({
+                    **row, "filter_status": "PENDIENTE_VALIDACION",
+                    "filter_validation": {"status": "PENDIENTE_VALIDACION", "reasons": ["batch_stopped_after_portal_block"]},
+                    "classification": {}, "classification_evidence": [],
+                    "extraction_issues": ["not_requested_after_portal_block"],
+                    "html_validation_status": "NOT_CHECKED_AFTER_PORTAL_BLOCK",
+                    "availability_status": "NO_VERIFICADO",
+                    "availability_check_blocked": True,
+                    "availability_transport_error": "batch_stopped_after_portal_block",
+                    "scrape_stage": "needs_rescrape", "needs_rescrape": True,
+                    "pipeline_state": "NEEDS_RESCRAPE", "pipeline_complete": False,
+                    "assignment_ready": False, "exclude_from_assignment": True,
+                    "mongo_write_executed": False,
+                })
+                records_out[-1].update(calculate_quality_score(records_out[-1]))
+                continue
             summary["request_attempts"] += int(find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
             try:
                 downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id)
@@ -1269,6 +1400,7 @@ def run_search(
                             if live_availability.get("availability_check_blocked"):
                                 availability_stop_due_to_block = True
                                 summary["availability_blocked_count"] += 1
+                                summary["portal_blocked_count"] += 1
                             if live_availability.get("availability_transport_error"):
                                 summary["availability_transport_errors"] += 1
                             if live_availability.get("availability_url_changed"):
@@ -1284,6 +1416,8 @@ def run_search(
                     else:
                         summary["availability_not_verified"] += 1
                 if downloaded.blocked or validation["status"] == "BLOCKED":
+                    availability_stop_due_to_block = True
+                    summary["portal_blocked_count"] += 1
                     summary["errors_or_blocks"].append(f"listing_blocked:{row['listing_id']}")
                     records_out.append({
                         **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1600,11 +1734,19 @@ def run_search(
                     item["details"]["publisher_history"] = rows
         except Exception as exc:
             summary["publisher_history_metrics"] = {"status": "unverified", "profiles": len(profile_ids), "error_type": type(exc).__name__}
-    summary["publisher_profile_metrics"] = enrich_batch_publisher_profiles(
-        records_out,
-        config,
-        batch_id=batch_id,
-    )
+    if availability_stop_due_to_block:
+        summary["publisher_profile_metrics"] = {
+            "mode": "skipped_after_portal_block",
+            "profile_requests_attempted": 0,
+            "profile_requests_failed": 0,
+        }
+        summary["stopped_on_portal_block"] = True
+    else:
+        summary["publisher_profile_metrics"] = enrich_batch_publisher_profiles(
+            records_out,
+            config,
+            batch_id=batch_id,
+        )
     _reclassify_batch_by_exact_profile(records_out)
     for item in records_out:
         emit_staging_checkpoint(item, "final")

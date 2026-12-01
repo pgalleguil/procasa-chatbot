@@ -84,6 +84,22 @@ def _normalized_publisher_name(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value).strip()
 
 
+_YAPO_PROPERTY_CATEGORY_PATH_RE = re.compile(
+    r"^/(?:"
+    r"bienes-raices-[a-z0-9-]+|"
+    r"casas?|departamentos?|deptos?|terrenos?|parcelas?|"
+    r"oficinas?|locales-comerciales?|estacionamientos?|bodegas?|"
+    r"sitios?|fundos?|"
+    r")(?:/[^/]+)*/\d{6,}/?$",
+    re.I,
+)
+
+
+def _is_yapo_real_estate_listing_path(path: str) -> bool:
+    """Accept Yapo property routes while excluding generic/similar-content links."""
+    return bool(_YAPO_PROPERTY_CATEGORY_PATH_RE.fullmatch(str(path or "")))
+
+
 def extract_yapo_publisher_more_ads(
     html_or_soup: Any,
     publisher_name: str = "",
@@ -157,7 +173,7 @@ def extract_yapo_publisher_more_ads(
                     continue
                 if listing_id not in listing_ids:
                     listing_ids.append(listing_id)
-                if re.fullmatch(r"/bienes-raices-(?:venta|alquiler)-[^/]+/(?:[^/]+/)?\d{6,}/?", path, re.I):
+                if _is_yapo_real_estate_listing_path(path):
                     property_urls.setdefault(listing_id, f"https://{parsed.hostname}{path}")
                     card = anchor.find_parent("article") or anchor.find_parent(class_="d3-ad-tile") or anchor.parent
                     title_node = card.select_one(".d3-ad-tile__title, h3, h4") if card else None

@@ -28,18 +28,20 @@ def _ad():
     }
 
 
-def test_diverse_exact_profile_is_probable_not_confirmed():
+def test_diverse_exact_profile_is_operational_broker_for_canje():
     result = classify_yapo_listing(_ad())
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["commercial_route"] == "CANJE_POTENCIAL"
     assert result["requires_review"] is True
     assert "PROFILE_DIVERSE_PROPERTY_ADS" in result["classification_rule_ids"]
 
 
-def test_owner_claim_conflicting_with_profile_activity_remains_uncertain():
+def test_owner_claim_with_multiple_ads_keeps_conflict_for_review():
     ad = _ad()
     ad["listing_advertiser_type"] = "Propietario"
     result = classify_yapo_listing(ad)
-    assert result["state"] == "INCIERTO"
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["owner_evidence"]
     assert result["requires_review"] is True
 
 
@@ -68,13 +70,13 @@ def test_diverse_profile_evidence_reports_exact_duplicate_cards():
     assert evidence[0]["potential_exact_duplicate_groups"] == [["12345678", "12345681"]]
 
 
-def test_repeated_brokerage_cues_on_exact_profile_are_probable_only():
+def test_repeated_brokerage_cues_retained_under_operational_rule():
     ad = _ad()
     ads = ad["publisher_profile_context"]["observed_listings"]
     ads[0]["commercial_text_cues"] = ["corretaje"]
     ads[1]["commercial_text_cues"] = ["corredor"]
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "CORREDOR_SEGURO"
     assert result["evidence_strength"] == "MEDIA"
     assert "PROFILE_REPEATED_BROKERAGE_CUES" in result["classification_rule_ids"]
 
@@ -219,7 +221,7 @@ def test_targeted_audit_uses_existing_batch_without_network_or_mutation(monkeypa
     summary, rows = audit_uncertain_profiles.audit_profiles(records)
     assert records == old
     assert summary["uncertain_records"] == 1
-    assert summary["transitions"] == [{"before": "INCIERTO", "after": "CORREDOR_PROBABLE", "count": 1}]
+    assert summary["transitions"] == [{"before": "INCIERTO", "after": "CORREDOR_SEGURO", "count": 1}]
     assert rows[0]["human_label"] == ""
     assert summary["mongo_writes"] == 0
 
@@ -255,3 +257,45 @@ def test_profile_audit_targets_only_corridor_records_with_owner_conflicts():
     result = {"state": "CORREDOR_PROBABLE", "owner_evidence": [{"rule_id": "OWNER"}]}
     assert _profile_priority(record, result) == 2
     assert _profile_priority({"seller_profile_id": "12345"}, {"state": "CORREDOR_SEGURO"}) == 0
+
+
+def test_two_ads_in_same_commune_are_sufficient_for_operational_rule():
+    ad = _ad()
+    rows = ad["publisher_profile_context"]["observed_listings"][:2]
+    rows[1]["comuna"] = rows[0]["comuna"]
+    ad["publisher_profile_context"]["observed_listings"] = rows
+    result = classify_yapo_listing(ad)
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert result["commercial_route"] == "CANJE_POTENCIAL"
+    assert result["confidence"] is None
+
+
+def test_one_profile_ad_does_not_prove_owner():
+    ad = _ad()
+    ad["publisher_profile_context"]["observed_listings"] = ad["publisher_profile_context"]["observed_listings"][:1]
+    result = classify_yapo_listing(ad)
+    assert result["state"] == "INCIERTO"
+
+
+def test_verified_seller_rail_is_sufficient_without_profile_page():
+    ad = {
+        "listing_id": "12345678", "publicador_visible": "Persona Particular",
+        "publisher_field_provenance": {"publicador_visible": {"status": "confirmed", "relationship": "publisher", "source": "listing"}},
+        "publisher_more_ads": {
+            "status": "extracted", "publisher_name": "Persona Particular",
+            "listing_ids": ["12345679"], "real_estate_listing_ids": ["12345679"],
+        },
+    }
+    result = classify_yapo_listing(ad)
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    ad["publisher_more_ads"]["publisher_name"] = "Otra Persona"
+    assert classify_yapo_listing(ad)["state"] == "INCIERTO"
+
+
+def test_title_description_owner_fallback_without_multiple_ads():
+    result = classify_yapo_listing({"listing_id": "12345678", "description": "Soy el propietario de esta casa."})
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert result["classification_filter"] == "3_TITLE_DESCRIPTION_AND_CONTEXT"
+    assert result["commercial_route"] == "CAPTACION_POTENCIAL"

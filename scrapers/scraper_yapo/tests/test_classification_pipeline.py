@@ -62,7 +62,8 @@ def test_saved_yapo_listing_33216485_closing_signature_and_more_ads_are_determin
 
     result = classify_with_routing(extracted, max_calls=0, max_budget_usd=0)
     assert result["state"] == "CORREDOR_SEGURO"
-    assert result["source"] == "publisher_linked_commercial_closing_signature"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert result["underlying_evidence_source"] == "publisher_linked_commercial_closing_signature"
     assert result["classification_route"] == "deterministic_only"
     assert result["deepseek_call_executed"] is False
     assert any("Buena Gestión Propiedades" in item for item in result["evidence"])
@@ -85,7 +86,8 @@ def test_saved_yapo_listing_33215229_reverse_signature_is_detected_without_profi
     assert extracted["publisher_more_ads"]["distinct_listing_count"] == 7
     result = classify_with_routing(extracted, max_calls=0, max_budget_usd=0)
     assert result["state"] == "CORREDOR_SEGURO"
-    assert result["source"] == "publisher_linked_commercial_closing_signature"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert result["underlying_evidence_source"] == "publisher_linked_commercial_closing_signature"
     assert result["classification_route"] == "deterministic_only"
     assert result["deepseek_call_executed"] is False
     assert any("Buena Gestión Propiedades" in item for item in result["evidence"])
@@ -402,14 +404,15 @@ def test_real_profile_broker_evidence_correlates_only_by_exact_yapo_profile_id()
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
     results = classify_yapo_batch([source, same_profile, unrelated])
-    assert results[0]["state"] == "CORREDOR_PROBABLE"
-    assert results[1]["state"] == "CORREDOR_PROBABLE"
-    assert results[1]["profile_corroboration"]["source_listing_id"] == "32306422"
+    assert results[0]["state"] == "CORREDOR_SEGURO"
+    assert results[1]["state"] == "CORREDOR_SEGURO"
+    assert results[1]["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert set(results[1]["observed_publisher_listing_ids"]) == {"32306422", "33208287"}
     assert results[1]["requires_review"] is True
     assert results[2]["state"] == "INCIERTO"
 
 
-def test_yapo_owner_listing_is_not_reclassified_from_sibling_broker_signal():
+def test_yapo_owner_listing_keeps_owner_evidence_under_multiple_ads_policy():
     source = {
         **_confirmed("SAULING CHIONG ABE"),
         "listing_id": "32306422",
@@ -425,7 +428,9 @@ def test_yapo_owner_listing_is_not_reclassified_from_sibling_broker_signal():
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
     result = classify_yapo_batch([source, owner_tag_sibling])[1]
-    assert result["state"] == "INCIERTO"
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["owner_evidence"]
+    assert result["requires_review"] is True
 
 
 def test_contact_channel_text_is_not_misread_as_a_different_named_contact():

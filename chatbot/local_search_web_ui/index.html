@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#143a32">
   <title>PROCASA · Buscador inmobiliario</title>
   <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/result-view.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -27,10 +28,10 @@
     <section class="welcome-row">
       <div>
         <p class="eyebrow">HERRAMIENTA COMERCIAL LOCAL</p>
-        <h1>Encuentra la propiedad adecuada</h1>
-        <p class="subheading">Busca en lenguaje natural y ajusta los criterios inmobiliarios desde un solo lugar.</p>
+        <h1>Buscador de propiedades</h1>
+        <p class="subheading">Encuentra alternativas, compara requisitos y selecciona las mejores propiedades para tu cliente.</p>
       </div>
-      <div class="engine-badge"><span class="engine-icon">✦</span><span><strong>BGE-M3 + BM25</strong><small>Cross-Encoder · CUDA local</small></span></div>
+      <div class="engine-badge"><span class="engine-icon">✦</span><span><strong>BGE-M3 + BM25</strong><small>Cross-Encoder · Motor local</small></span></div>
     </section>
 
     <section id="catalog-warning" class="catalog-warning hidden" role="status" aria-live="polite"></section>
@@ -54,13 +55,13 @@
         </label>
         <span class="offline-label"><i></i> Motor local · anuncios públicos en solo lectura</span>
       </div>
-      <div id="demand-review" class="demand-review hidden" role="status"></div>
+      <div class="query-examples"><span>Ejemplos</span><button type="button" data-example="Departamento en venta, 2 dormitorios, hasta 150 millones">Depto · 2 dormitorios</button><button type="button" data-example="Casa en arriendo en Maipú, 3 dormitorios, con patio">Casa · patio</button><button type="button" data-example="Departamento en venta con cocina americana y terraza">Depto · terraza</button></div><div id="demand-review" class="demand-review hidden" role="status"></div>
     </section>
 
     <div class="workspace">
       <aside class="sidebar">
         <section class="panel filter-panel">
-          <div class="panel-heading"><div><p class="eyebrow">CRITERIOS</p><h2>Filtros de búsqueda</h2></div><button class="text-button" id="clear-filters">Limpiar</button></div>
+          <div class="panel-heading"><div><p class="eyebrow">CRITERIOS</p><h2>Filtros de búsqueda</h2></div><div class="filter-actions"><button class="text-button" id="clear-filters">Limpiar</button><button class="text-button" id="toggle-filters" aria-expanded="true" aria-controls="filter-body">Ocultar</button></div></div><div id="filter-body">
           <label class="field-label" for="operation">Operación</label>
           <select id="operation" class="select-control">
             <option value="">Seleccionar operación</option>
@@ -70,15 +71,16 @@
           <label class="field-label" for="region-filter">Región <small>solo si está confirmada</small></label>
           <input class="select-control text-control" id="region-filter" type="text" placeholder="Ej.: Región Metropolitana">
 
-          <fieldset class="choice-group"><legend>Comunas <span id="commune-count"></span></legend><div id="commune-options" class="check-list empty-list">Cargando catálogo…</div></fieldset>
+          <fieldset class="choice-group"><legend>Comunas <span id="commune-count"></span></legend><label class="visually-hidden" for="commune-search">Buscar comuna</label><input id="commune-search" class="select-control text-control" placeholder="Buscar comuna…" autocomplete="off"><div id="commune-options" class="check-list empty-list">Cargando catálogo…</div></fieldset>
           <fieldset class="choice-group"><legend>Tipo de propiedad</legend><div id="type-options" class="check-list empty-list">Cargando catálogo…</div></fieldset>
 
-          <fieldset class="choice-group"><legend>Fuentes <span class="legend-hint">selecciona una o varias</span></legend><div id="source-options" class="check-list compact-list empty-list">Cargando catálogo…</div></fieldset>
+          <details class="advanced-filter"><summary>Fuentes y prioridad comercial</summary><fieldset class="choice-group"><legend>Fuentes <span class="legend-hint">selecciona una o varias</span></legend><div id="source-options" class="check-list compact-list empty-list">Cargando catálogo…</div></fieldset>
           <fieldset class="choice-group priority-group"><legend>Prioridad de origen</legend>
             <p class="priority-note">Desmarca para excluir. Usa ↑ ↓ para cambiar el orden.</p>
             <div id="source-priority-options" class="source-priority-list">Cargando clasificación…</div>
           </fieldset>
 
+          </details>
           <div class="field-label budget-label">Rango de precio <small>unidad</small></div>
           <select id="price-currency" class="select-control"><option value="CLP">CLP</option><option value="UF">UF</option></select>
           <div class="two-inputs">
@@ -112,14 +114,14 @@
           <input class="select-control text-control" id="preferred-features" type="text" placeholder="Idealmente con jardín…">
           <label class="field-label" for="excluded-features">Características a excluir</label>
           <input class="select-control text-control" id="excluded-features" type="text" placeholder="Por ejemplo: sin estacionamiento">
-          <p class="filter-note">Los datos ausentes quedan marcados para revisión. Un anuncio externo no se considera disponible o verificado.</p>
+          <p class="filter-note">Datos ausentes: revisión pendiente. Las preferencias no excluyen propiedades.</p><button id="apply-filters" class="button secondary apply-filters" disabled>Revisar / aplicar criterios</button></div>
         </section>
 
-        <section class="panel history-panel">
+        <details class="panel history-panel"><summary class="history-summary">Historial reciente</summary>
           <div class="panel-heading"><div><p class="eyebrow">LOCAL</p><h2>Historial reciente</h2></div><button id="history-refresh" class="icon-button small-icon" title="Actualizar historial" aria-label="Actualizar historial">↻</button></div>
           <div id="history-list" class="history-list"><p class="muted">Todavía no hay búsquedas.</p></div>
           <p class="history-note">El historial se guarda en SQLite en este computador.</p>
-        </section>
+        </details>
       </aside>
 
       <section class="results-column">
@@ -139,11 +141,13 @@
             <div class="empty-illustration" aria-hidden="true"><svg viewBox="0 0 96 96"><path d="m12 43 36-29 36 29M20 38v43h56V38M39 81V55h18v26M29 48h10M58 48h10"/><circle cx="72" cy="23" r="9"/><path d="m78.5 29.5 7 7"/></svg></div>
             <h3>Una mejor búsqueda empieza con los detalles</h3><p>Prueba con operación, tipo, comuna, presupuesto y características. Puedes seleccionar las alternativas que quieras compartir.</p>
           </div>
+          <div id="result-overview" class="result-overview hidden" aria-live="polite"><div><span>Compatibles</span><strong id="overview-compatible">0</strong></div><div><span>Por revisar</span><strong id="overview-review">0</strong></div><div><span>Coincidencia completa</span><strong id="overview-complete">0</strong></div></div>
           <div id="results-toolbar" class="results-toolbar hidden">
             <div class="result-tabs"><button class="result-tab active" data-result-tab="all">Todas <span id="tab-all-count">0</span></button><button class="result-tab" data-result-tab="compatible">Compatibles <span id="tab-compatible-count">0</span></button><button class="result-tab" data-result-tab="review">Por revisar <span id="tab-review-count">0</span></button><button class="text-button select-visible" id="select-visible">Seleccionar visibles</button></div>
-            <div class="view-switch"><button class="view-button active" data-view="list" aria-label="Vista de lista" title="Lista"><svg viewBox="0 0 24 24"><path d="M9 5h11M9 12h11M9 19h11M4 5h.01M4 12h.01M4 19h.01"/></svg></button><button class="view-button" data-view="map" aria-label="Vista de plano" title="Plano de ubicaciones verificadas"><svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg></button></div>
+            <div class="view-switch"><button class="view-button active" data-view="list" aria-label="Vista de lista" title="Lista"><svg viewBox="0 0 24 24"><path d="M9 5h11M9 12h11M9 19h11M4 5h.01M4 12h.01M4 19h.01"/></svg></button><button class="view-button" data-view="grid" aria-label="Vista de cuadrícula" title="Cuadrícula"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button><button class="view-button" data-view="map" aria-label="Vista de plano" title="Plano de ubicaciones verificadas"><svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg></button></div>
           </div>
-          <div id="results-list" class="results-list"></div>
+          <div id="result-controls" class="result-controls hidden"><label>Ordenar por<select id="result-sort"><option value="recommended">Prioridad y relevancia</option><option value="match">Mayor coincidencia (%)</option><option value="price-asc">Menor precio (CLP)</option><option value="price-desc">Mayor precio (CLP)</option><option value="recent">Actualización reciente</option></select></label><label>Coincidencia mínima<select id="match-min"><option value="0">Todas</option><option value="100">100%</option><option value="90">90% o más</option><option value="80">80% o más</option><option value="60">60% o más</option></select></label><label>Origen<select id="result-source"><option value="">Todos los orígenes</option></select></label><label>Buscar en resultados<input id="result-text" type="search" placeholder="Comuna, código, título…"></label><button id="reset-result-controls" class="text-button">Restablecer</button></div>
+          <div id="visible-summary" class="visible-summary hidden" aria-live="polite"></div><div id="results-list" class="results-list"></div>
           <div id="map-view" class="map-view hidden"></div>
           <div id="result-footnote" class="result-footnote hidden">Relevancia ordenada con BGE-M3 + BM25 y Cross-Encoder. En PROCASA, disponibilidad y precio se muestran desde Prop360; la consulta de la página pública aparece separada. La puntuación ordena resultados y no reemplaza la revisión comercial.</div>
         </section>

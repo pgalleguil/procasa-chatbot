@@ -7,7 +7,8 @@ on:
       - 'scripts/run_local_property_search.py'
       - 'tests/test_local_property_search.py'
       - 'chatbot/local_property_search_web.py'
-      - 'chatbot/local_search_web_ui/app.js'
+      - 'chatbot/local_search_web_ui/**'
+      - 'tests/test_local_result_view.cjs'
       - 'tests/test_local_property_search_web.py'
       - 'chatbot/local_procasa_catalog.py'
       - 'chatbot/local_property_verifier.py'
@@ -31,4 +32,6 @@ jobs:
         with:
           node-version: '22'
       - run: node --check chatbot/local_search_web_ui/app.js
+      - run: node --check chatbot/local_search_web_ui/result-view.js
+      - run: node --test tests/test_local_result_view.cjs
       - run: python scripts/run_local_property_search.py --help

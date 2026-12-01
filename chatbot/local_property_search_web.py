@@ -526,7 +526,7 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
         original = rows[card["listing_key"]]
         card["photos"] = _photo_urls(original)
         card["geo"] = _verified_geo(original)
-        metrics = request_match_metrics(profile, original)
+        metrics = request_match_metrics(profile, original, include_breakdown=True)
         card.update(metrics)
         matched = ["Operación: " + str(card.get("operation") or "")]
         if card.get("commune"):
@@ -586,7 +586,7 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
     return output
 
 
-def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+def request_match_metrics(profile: dict[str, Any], row: dict[str, Any], *, include_breakdown: bool = False) -> dict[str, Any]:
     """Count evidence-backed request criteria; this is not a model probability."""
     checks: list[tuple[str, bool | None]] = []
     scope = profile.get("match_scope") or {}
@@ -648,10 +648,6 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
         evidence = _feature_evidence(row, feature)
         label = f"Lejos de {feature}" if _spatial_claim(feature) else f"Sin {feature}"
         add(label, (evidence is False) if evidence is not None else None)
-    for feature in profile.get("preferred_features", []):
-        evidence = _feature_evidence(row, feature)
-        add(feature, (evidence is True) if evidence is not None else None)
-
     target = profile.get("verified_location") or {}
     if target:
         point = _verified_geo({"geo": target})
@@ -669,6 +665,11 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
         for location in profile["location_targets"]:
             add(f"Ubicación: {public_text(location)}", None)
 
+    required_checks = list(checks)
+    for feature in profile.get("preferred_features", []):
+        evidence = _feature_evidence(row, feature)
+        add(feature, (evidence is True) if evidence is not None else None)
+    preferred_checks = checks[len(required_checks):]
     total = len(checks)
     confirmed = sum(value is True for _label, value in checks)
     unknown = [label for label, value in checks if value is None]
@@ -678,6 +679,11 @@ def request_match_metrics(profile: dict[str, Any], row: dict[str, Any]) -> dict[
     failed = [label for label, value in checks if value is False]
     if failed:
         result["match_failed"] = failed
+    if include_breakdown:
+        result.update(match_required_total=len(required_checks),
+                      match_required_confirmed=sum(value is True for _, value in required_checks),
+                      match_preferred_total=len(preferred_checks),
+                      match_preferred_confirmed=sum(value is True for _, value in preferred_checks))
     return result
 
 
@@ -1398,7 +1404,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
 
     @app.get("/assets/{filename}")
     async def asset(filename: str):
-        if filename not in {"app.css", "app.js"}:
+        if filename not in {"app.css", "app.js", "result-view.js"}:
             raise HTTPException(404, "Recurso no encontrado")
         path = UI_DIR / filename
         return FileResponse(path, media_type="text/css" if filename.endswith(".css") else "text/javascript")

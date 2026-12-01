@@ -404,6 +404,8 @@ def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path
         assert status["index_build_count"] == 1
         assert client.get("/").status_code == 200
         assert "<html" in client.get("/").text
+        assert client.get("/assets/result-view.js").status_code == 200
+        assert 'id="result-sort"' in client.get("/").text
         app_js = client.get("/assets/app.js")
         assert app_js.status_code == 200
         assert 'filterTab: "all"' in app_js.text
@@ -646,3 +648,13 @@ def test_budget_is_not_lost_after_attribute_bounds(query, budget):
 def test_uf_range_must_be_consistent():
     with pytest.raises(ValueError):
         build_profile("casa venta desde UF 6000 hasta UF 5000", {}, facets())
+
+
+def test_match_breakdown_separates_preferences():
+    profile, _ = build_profile("departamento venta Las Condes, idealmente con terraza", {}, facets())
+    sample = {**ROWS["listing-1"], "features": {"terraza": False}}
+    metrics = request_match_metrics(profile, sample, include_breakdown=True)
+    assert metrics["match_required_confirmed"] == metrics["match_required_total"]
+    assert metrics["match_preferred_total"] == 1
+    assert metrics["match_preferred_confirmed"] == 0
+    assert metrics["match_percent"] < 100

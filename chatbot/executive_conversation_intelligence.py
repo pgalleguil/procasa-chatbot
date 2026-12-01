@@ -606,7 +606,7 @@ def _funnel_information_evidence(office_turns, customers, agents, dt):
 
 
 def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
-                               *, capture_start=None):
+                               *, capture_start=None, crm_contact_result=None):
     """Evidence-backed descriptive view; never grants contact authorization.
 
     Office and portal signals describe demand, not executive replies or completed
@@ -850,6 +850,9 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
     # Multiple pending actions can coexist. This is deliberately a shadow plan:
     # no output can authorize a WhatsApp dispatch, a visit or a CRM transition.
     actions = []
+    declared = crm_contact_result if isinstance(crm_contact_result, dict) else {}
+    declared_ref = declared.get("event_ref")
+    declared_effective = declared.get("result") in {"EFFECTIVE_CONTACT", "FOLLOW_UP_REQUESTED"} and bool(declared_ref)
     def propose(action, refs, *, topic=None, owner="EXECUTIVE", reminder=None, fallback=None):
         refs = list(dict.fromkeys(str(x) for x in refs if x))
         if not refs:
@@ -875,11 +878,14 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
             propose("REVISAR_NEGOCIACION", visit_refs, reminder=15)
         if situation == "CONSULTA_RESPONDIDA_POR_CHAT" and not unresolved_info and not pending_promise and visit_milestone != "SOLICITADA":
             propose("SEGUIMIENTO_CONTEXTUAL", [x["answer_ref"] for x in resolved_info])
-        if contact_state == "CONTACTADO_SIN_RESPUESTA" and not actions:
+        if contact_state == "CONTACTADO_SIN_RESPUESTA" and declared_effective:
+            propose("VERIFICAR_CONTACTO_DECLARADO", [declared_ref], reminder=15)
+        elif contact_state == "CONTACTADO_SIN_RESPUESTA" and not actions:
             propose("EVALUAR_ESCENARIO_1", [m.get("provider_message_id") for m in outgoing], owner="EXISTING_SILENCE_WORKER")
     return {
         "version": REPORTING_VERSION, "contact_state": contact_state,
         "action_candidates": actions, "action_policy": "SHADOW_ONLY",
+        "crm_contact_result": declared if declared_ref else None,
         "portal_demand_evidence": demand_evidence,
         "need_signal": kind, "visit_milestone": visit_milestone,
         "visit_evidence_refs": visit_refs, "accepted_silence_followups": silence_count,

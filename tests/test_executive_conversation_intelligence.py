@@ -486,3 +486,65 @@ def test_funnel_post_visit_negotiation_is_not_old_pending_visit():
     assert result["visit_milestone"] == "LLEGADA_OBSERVADA"
     assert result["post_visit_negotiation"] is True
     assert result["reporting_only"] is True
+
+
+def test_action_plan_preserves_office_visit_and_pending_documentation():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    office = [
+        {"actor_type": "bot", "role": "assistant", "message_id": "bot",
+         "timestamp": "2026-11-16T15:00:00+00:00",
+         "content": "¿Qué día o rango horario te acomoda para visitarla?"},
+        {"actor_type": "customer", "role": "user", "message_id": "visit",
+         "timestamp": "2026-11-16T15:01:00+00:00",
+         "content": "martes por la mañana"},
+    ]
+    ask = turn("customer", "Qué otros requisitos son", "ask")
+    promise = turn("human_agent", "Se los envío cuando llegue a mi casa", "promise")
+    promise["timestamp"] = "2026-11-16T16:22:00+00:00"
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), ask, promise], office, [], {})
+    actions = {x["action"]: x for x in result["action_candidates"]}
+    assert result["visit_milestone"] == "SOLICITADA"
+    assert actions["COORDINAR_VISITA"]["evidence_refs"] == ["visit"]
+    assert actions["RESPONDER_CONSULTA"]["topic"] == "DOCUMENTACION"
+    assert actions["RESPONDER_CONSULTA"]["reminder_business_minutes"] == 15
+    assert actions["RESPONDER_CONSULTA"]["fallback_review_business_minutes"] == 30
+    assert not any(x["execution_authorized"] for x in actions.values())
+
+
+def test_action_plan_manual_effective_contact_requires_verification():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello")], [], [], {},
+                                        crm_contact_result={"event_ref": "event", "result": "EFFECTIVE_CONTACT"})
+    assert result["contact_state"] == "CONTACTADO_SIN_RESPUESTA"
+    assert [x["action"] for x in result["action_candidates"]] == ["VERIFICAR_CONTACTO_DECLARADO"]
+
+
+def test_action_plan_preserves_separate_portal_budgets():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    portal = {"actor_type": "customer", "role": "user", "source_event_id": "event",
+              "timestamp": "2026-11-16T15:00:00+00:00",
+              "content": "[Proppit] - Tipo de operación: Venta - Casa - Presupuesto: $148.000.000 - $184.600.000 - Info relevante: 3-5 dormitorios - Departamento - Presupuesto: $95.000.000 / UF2.000 - Info relevante: 2-3 dormitorios - Ubicaciones: Santiago [Mensaje del cliente] Me gustaría recibir más información acerca de esta propiedad"}
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello")], [], [portal], {})
+    assert result["need_signal"] == "ASK_INFO"
+    demands = result["portal_demand_evidence"]
+    assert len(demands) == 2
+    assert demands[0]["property_type"] == "Casa"
+    assert "$184.600.000" in demands[0]["budget_text"]
+    assert demands[1]["property_type"] == "Departamento"
+    assert "$95.000.000" in demands[1]["budget_text"]
+    assert not any(d["verified_for_search"] for d in demands)
+
+
+def test_action_plan_opt_out_does_not_propose_new_customer_contact():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    stop = turn("customer", "No me escriban más", "stop")
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), stop], [], [], {})
+    assert result["commercial_situation"] == "BAJA_COMUNICACIONES"
+    assert [a["action"] for a in result["action_candidates"]] == ["NO_INSISTIR"]
+
+
+def test_temporary_rejection_not_overridden_by_stale_property_decline():
+    from chatbot.executive_conversation_intelligence import commercial_funnel_snapshot
+    customer = turn("customer", "Hola, por el momento no", "reply")
+    result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer], [], [], {"intent": "PROPERTY_DECLINED"})
+    assert result["commercial_situation"] == "CONTACTO_RECHAZADO"

@@ -507,7 +507,7 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     }
 
 
-REPORTING_VERSION = "commercial_funnel_v3"
+REPORTING_VERSION = "commercial_funnel_v4"
 
 
 # Topic-level evidence: a reply to one question does not resolve the others.
@@ -540,7 +540,7 @@ _FUNNEL_ANSWER = {
     "CONTRIBUCIONES": r"\bcontribuciones\b.{0,50}\d|\$\s*\d[\d.]*\s*(?:cada|por)\s+cuota",
     "GASTOS_COMUNES": r"\bgastos comunes\b.{0,30}\d",
     "DEUDA_HIPOTECARIA": r"\b(?:no tiene deuda|sin deuda hipotecaria|tiene deuda hipotecaria)\b",
-    "MOBILIARIO": r"\b(?:se puede arrendar sin muebles|se entrega sin muebles|no se puede arrendar sin muebles|usted (?:vera|puede elegir) que le sirve)\b",
+    "MOBILIARIO": r"\b(?:se puede arrendar sin muebles|se entrega sin muebles|no se puede arrendar sin muebles)\b",
     "DOCUMENTACION": r"\b(?:liquidaciones de sueldo|certificado de cotizaciones|contrato de trabajo|cedula de identidad)\b",
     "SUBSIDIO": r"\b(?:acepta|aceptamos|no acepta|no aceptamos)\b.{0,20}\bsubsidio\b",
     "FINANCIAMIENTO": r"\b(?:se puede complementar|no se puede complementar)\b",
@@ -566,7 +566,7 @@ def _funnel_information_evidence(office_turns, customers, agents, dt):
         if not ref or ambiguous(raw):
             continue
         explicit = "?" in raw or bool(re.search(
-            r"\b(?:en cuanto|cuanto|donde|cuales? (?:son|es)|quisiera saber|me gustaria saber|me confirma|me puedes|me puede|que otros requisitos|aceptan subsidio|tiene recepcion para|orientacion sobre)\b", value))
+            r"\b(?:en cuanto|cuanto|donde|cuales? (?:son|es)|quisiera saber|me gustaria saber|me confirma|me puedes|me puede|que otros requisitos|aceptan subsidio|tiene recepcion para|orientacion sobre|dame mas informacion|mandame mas info|enviame mas info|necesito fotos|mas fotos|pocas fotos)\b", value))
         if not explicit:
             continue
         for topic, pattern in _FUNNEL_TOPICS.items():
@@ -606,7 +606,7 @@ def _funnel_information_evidence(office_turns, customers, agents, dt):
 
 
 def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summary,
-                               *, capture_start=None):
+                               *, capture_start=None, crm_contact_result=None):
     """Evidence-backed descriptive view; never grants contact authorization.
 
     Office and portal signals describe demand, not executive replies or completed
@@ -647,6 +647,7 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         ref = m.get("provider_message_id") if source == "EXECUTIVE" else (m.get("message_id") or m.get("source_event_id"))
         if stamp and ref and kind != "NO_SIGNAL":
             observations.append((stamp, source, kind, str(ref)))
+    demand_evidence = []
     for source, turns in (("OFFICE", office_turns), ("PORTAL", portal_turns), ("EXECUTIVE", customers)):
         for m in turns or []:
             if m.get("actor_type") != "customer" or m.get("role") not in ("user", None):
@@ -656,6 +657,19 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
             if source == "PORTAL":
                 for op in re.findall(r"tipo de operacion\s*:\s*(alquiler|arriendo|venta|compra)\b", text):
                     portal_operations.add("ARRIENDO" if op in ("alquiler", "arriendo") else "VENTA")
+                # Preserve each portal demand independently, not a merged
+                # budget across incompatible property types or currencies.
+                for segment in re.split(r"\s+-\s+(?=(?:Departamento|Casa|Terreno/Parcela|Oficina|Local comercial)\s+-)", raw, flags=re.I)[1:]:
+                    typ, _, rest = segment.partition(" - ")
+                    budget = re.search(r"Presupuesto:\s*(.*?)(?=\s+-\s+(?:Info relevante|Ubicaciones|Tipo de operaci[oó]n|Presupuesto)\s*:|\s+\[Mensaje del cliente\]|$)", rest, re.I)
+                    features = re.search(r"Info relevante:\s*(.*?)(?=\s+-\s+Ubicaciones:|\s+\[Mensaje del cliente\]|$)", rest, re.I)
+                    ref = m.get("message_id") or m.get("source_event_id")
+                    if ref and budget:
+                        demand_evidence.append({"source": "PORTAL", "request_ref": str(ref),
+                            "property_type": typ.strip(), "budget_text": budget.group(1).strip()[:100],
+                            "features_text": features.group(1).strip()[:200] if features else None,
+                            "operation": next(iter(portal_operations)) if len(portal_operations) == 1 else None,
+                            "verified_for_search": False})
                 parts = raw.split("[Mensaje del cliente]", 1)
                 if len(parts) == 2:
                     raw = parts[1]
@@ -667,6 +681,19 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
                     continue
             kind = signal_intent(raw)
             if not ambiguous(raw):
+                # A direct correction of operation is not a global rejection.
+                if re.search(r"\b(?:busco arrendar|busco arriendo|busco alquilar)\b", text) and not re.search(r"\bno (?:busco|quiero) arrendar\b", text):
+                    kind = "SEARCH_UPDATED"
+                elif source == "PORTAL" and re.search(r"\b(?:me gustaria|quisiera|quiero|necesito) recibir mas informacion (?:acerca de|sobre|de) (?:esta|la) propiedad\b", text):
+                    kind = "ASK_INFO"
+                # Contextual office replies: only accept a day/time after a
+                # single explicit visit question in the preceding bot turn.
+                elif source == "OFFICE" and re.fullmatch(r"(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|manana)(?: por la (?:manana|tarde)| a las \d{1,2}(?:[.:]\d{2})?)", text):
+                    stamp = dt(m.get("timestamp"))
+                    prior = [o for o in office_turns if o.get("actor_type") == "bot" and dt(o.get("timestamp")) and stamp and dt(o["timestamp"]) < stamp]
+                    prev = max(prior, key=lambda o: dt(o["timestamp"]), default=None)
+                    if prev and stamp - dt(prev["timestamp"]) <= timedelta(minutes=30) and re.search(r"\b(?:que dia|rango horario|horario te acomoda)\b.{0,100}\bvisitarl[oa]\b", plain(prev.get("content"))):
+                        kind = "ASK_VISIT"
                 if re.search(r"\b(?:solo (?:estaba|estoy|ando) (?:mirando|cotizando)|no estare en condiciones de ahorrar|mas adelante quizas hablemos)\b", text):
                     kind = "SEARCH_DEFERRED"
                 elif re.fullmatch(r"(?:hola[,. ]+)?(?:no gracias|no, gracias|por el momento no)[.! ]*", text):
@@ -692,7 +719,7 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         kind = "OPT_OUT"
     elif current_intent in restricted:
         kind = current_intent
-    elif current_intent == "PROPERTY_DECLINED" and not (latest and latest[1] == "EXECUTIVE" and latest[2] in {"ASK_ALTERNATIVES", "SEARCH_UPDATED", "ASK_VISIT", "INTERESTED"}):
+    elif current_intent == "PROPERTY_DECLINED" and not (latest and latest[1] == "EXECUTIVE" and latest[2] in {"ASK_ALTERNATIVES", "SEARCH_UPDATED", "ASK_VISIT", "INTERESTED", "CONTACT_DECLINED", "SEARCH_DEFERRED"}):
         kind = current_intent
     else:
         kind = latest[2] if latest else (current_intent if current_intent != "NO_SIGNAL" else None)
@@ -820,8 +847,46 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         responsible = "REVISAR_EJECUTIVO"
     elif latest and latest[1] == "PORTAL" and outgoing and not responded and not mismatch and not pending_promise:
         responsible = "CLIENTE"
+    # Multiple pending actions can coexist. This is deliberately a shadow plan:
+    # no output can authorize a WhatsApp dispatch, a visit or a CRM transition.
+    actions = []
+    declared = crm_contact_result if isinstance(crm_contact_result, dict) else {}
+    declared_ref = declared.get("event_ref")
+    declared_effective = declared.get("result") in {"EFFECTIVE_CONTACT", "FOLLOW_UP_REQUESTED"} and bool(declared_ref)
+    def propose(action, refs, *, topic=None, owner="EXECUTIVE", reminder=None, fallback=None):
+        refs = list(dict.fromkeys(str(x) for x in refs if x))
+        if not refs:
+            return
+        actions.append({"action": action, "topic": topic, "owner": owner,
+            "evidence_refs": refs, "mode": "SHADOW_REVIEW", "execution_authorized": False,
+            "reminder_business_minutes": reminder, "fallback_review_business_minutes": fallback})
+    if kind in restricted or situation == "SEGUIMIENTO_AGOTADO":
+        propose("NO_INSISTIR", [latest[3]] if latest else [], owner="SYSTEM")
+    else:
+        for item in unresolved_info:
+            propose("RESPONDER_CONSULTA", [item["request_ref"]], topic=item["topic"],
+                    reminder=15, fallback=30 if item["topic"] == "DOCUMENTACION" else None)
+        if visit_milestone == "SOLICITADA":
+            propose("COORDINAR_VISITA", [x[3] for x in visit_evidence], reminder=15)
+        if mismatch or active_alternatives or (inventory_gap and pending_promise):
+            propose("BUSCAR_ALTERNATIVAS", [x[3] for x in observations if x[2] in {"ASK_ALTERNATIVES","SEARCH_UPDATED","ASK_CONTACT","CRITERIOS_PORTAL"}]
+                    + ([pending_promise.get("provider_message_id")] if pending_promise else []),
+                    owner="EXECUTIVE_AND_SEARCH")
+        if pending_promise:
+            propose("VERIFICAR_COMPROMISO", [pending_promise.get("provider_message_id")], reminder=15)
+        if post_visit_negotiation:
+            propose("REVISAR_NEGOCIACION", visit_refs, reminder=15)
+        if situation == "CONSULTA_RESPONDIDA_POR_CHAT" and not unresolved_info and not pending_promise and visit_milestone != "SOLICITADA":
+            propose("SEGUIMIENTO_CONTEXTUAL", [x["answer_ref"] for x in resolved_info])
+        if contact_state == "CONTACTADO_SIN_RESPUESTA" and declared_effective:
+            propose("VERIFICAR_CONTACTO_DECLARADO", [declared_ref], reminder=15)
+        elif contact_state == "CONTACTADO_SIN_RESPUESTA" and not actions:
+            propose("EVALUAR_ESCENARIO_1", [m.get("provider_message_id") for m in outgoing], owner="EXISTING_SILENCE_WORKER")
     return {
         "version": REPORTING_VERSION, "contact_state": contact_state,
+        "action_candidates": actions, "action_policy": "SHADOW_ONLY",
+        "crm_contact_result": declared if declared_ref else None,
+        "portal_demand_evidence": demand_evidence,
         "need_signal": kind, "visit_milestone": visit_milestone,
         "visit_evidence_refs": visit_refs, "accepted_silence_followups": silence_count,
         "portal_operation_mismatch": mismatch,

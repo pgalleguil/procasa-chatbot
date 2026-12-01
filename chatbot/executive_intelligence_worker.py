@@ -239,8 +239,16 @@ def _funnel_snapshot(db, doc, summary):
     health = db["crm_exec_whatsapp_capture_continuity"].find_one(
         {"_id": session, "owner_id": owner, "status": "connected"},
         {"connected_since": 1}) or {}
+    declared = db["crm_events"].find_one({
+        "lead_id": doc["_id"], "assignment_cycle_id": cycle,
+        "actor": owner, "actor_type": "human", "type": "CONTACT_RESULT",
+        "source": "crm_quick_action", "confirmed": True,
+    }, {"_id": 1, "result": 1}, sort=[("timestamp", -1)])
     return commercial_funnel_snapshot(executive, office, portal, summary,
-                                      capture_start=health.get("connected_since"))
+                                      capture_start=health.get("connected_since"),
+                                      crm_contact_result={"event_ref": str(declared["_id"]),
+                                                          "result": declared.get("result")}
+                                      if declared and declared.get("_id") else None)
 
 
 def backfill_commercial_funnel(db, *, limit=20):

@@ -21,7 +21,7 @@ except ImportError:  # direct script execution
     from classifier_rules import classify_yapo_listing, normalize_text, load_rule_sets
     from config import DATA_DIR
 
-CLASSIFIER_VERSION = "yapo-deterministic-v8-multiads-v1"
+CLASSIFIER_VERSION = "yapo-deterministic-v9-profile-history"
 PROMPT_VERSION = "deepseek-route-simulation-v1"
 UNKNOWN_CANDIDATES_PATH = DATA_DIR / "unknown_broker_candidates.json"
 DEEPSEEK_CACHE_PATH = DATA_DIR / "deepseek_classification_cache.jsonl"
@@ -39,6 +39,7 @@ def content_fingerprint(extracted: dict[str, Any]) -> str:
             "title", "description", "descripcion", "publicador_visible", "contact_name",
             "contact_logo_alt", "seller_jsonld_name", "listing_advertiser", "seller_type",
             "contact_badges_text", "publisher_profile_context", "publisher_more_ads",
+            "publisher_history", "comuna", "comuna_slug", "direccion_exacta",
         )
     }
     payload = json.dumps(content, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))

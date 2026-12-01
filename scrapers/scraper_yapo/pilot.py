@@ -1583,6 +1583,7 @@ def run_search(
     class_counts: dict[str, int] = {}
     availability_counts: dict[str, int] = {}
     summary["commercial_candidates"] = []
+    summary["canje_potential_candidates"] = []
     summary["owner_probable_candidates"] = []
     summary["manual_review_candidates"] = []
     summary["assignment_ready_candidates"] = []
@@ -1594,6 +1595,8 @@ def run_search(
         availability_counts[availability_state] = availability_counts.get(availability_state, 0) + 1
         if item.get("filter_status") != "PASA":
             continue
+        if state in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"} and availability_state == "ACTIVO":
+            summary["canje_potential_candidates"].append(item["listing_id"])
         if state in commercial_states:
             # Historical key: this is a REVIEW pool, not an assignment queue.
             summary["commercial_candidates"].append(item["listing_id"])
@@ -1612,6 +1615,8 @@ def run_search(
     summary["preliminary_classification_counts"] = class_counts
     summary["availability_status_counts"] = availability_counts
     summary["commercial_candidate_count"] = len(summary["commercial_candidates"])
+    summary["canje_potential_count"] = len(summary["canje_potential_candidates"])
+    summary["canje_candidate_semantics"] = "broker_records_retained_for_review_not_contact_or_assignment"
     summary["commercial_candidate_semantics"] = "owner_or_uncertain_for_review_not_assignment"
     summary["owner_probable_count"] = len(summary["owner_probable_candidates"])
     summary["manual_review_count"] = len(summary["manual_review_candidates"])

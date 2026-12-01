@@ -356,3 +356,41 @@ def test_uncertain_owner_signals_prioritize_review_without_confirming_ownership(
     result = classify_yapo_listing({"listing_id": "12345678", "description": "Casa en venta. Corredores abstenerse."})
     assert result["state"] == "INCIERTO"
     assert result["review_priority"] == "TENDENCIA_PROPIETARIO"
+
+def test_mongo_history_uses_read_only_projection_and_filters_stale_records(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    now = datetime.now(timezone.utc)
+    class Cursor(list):
+        def limit(self, value):
+            assert value == 10000
+            return self
+    class Collection:
+        def find(self, query, projection):
+            assert query["seller_profile_id"] == {"$in": ["12345"]}
+            assert query["html_validation_status"] == "OK"
+            assert "classification" not in projection
+            return Cursor([
+                {"seller_profile_id": "12345", "listing_id": "12345678",
+                 "title": "Casa", "comuna": "Maipú", "processed_at": now},
+                {"seller_profile_id": "12345", "listing_id": "12345679",
+                 "title": "Depto", "comuna": "Santiago", "processed_at": "2020-01-01T00:00:00+00:00"},
+                {"seller_profile_id": "99999", "listing_id": "12345680",
+                 "title": "Otro", "comuna": "Santiago", "processed_at": now},
+            ])
+    monkeypatch.setattr(MongoStore, "collection", lambda self: Collection())
+    result = MongoStore(SimpleNamespace()).publisher_history_batch(["12345"])
+    assert [row["listing_id"] for row in result["12345"]] == ["12345678"]
+
+
+def test_rail_republication_with_matching_metadata_is_not_multiple_properties():
+    ad = {
+        "listing_id": "12345678", "publicador_visible": "Persona Particular",
+        "title": "Casa con patio", "comuna": "Maipú",
+        "publisher_field_provenance": {"publicador_visible": {"status": "confirmed", "relationship": "publisher", "source": "listing"}},
+        "publisher_more_ads": {
+            "status": "extracted", "publisher_name": "Persona Particular",
+            "listing_ids": ["12345679"], "real_estate_listing_ids": ["12345679"],
+            "real_estate_listing_cards": [{"listing_id": "12345679", "title": "Casa con patio", "comuna": "Maipú"}],
+        },
+    }
+    assert classify_yapo_listing(ad)["state"] == "INCIERTO"

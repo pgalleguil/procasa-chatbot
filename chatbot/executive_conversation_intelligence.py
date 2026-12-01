@@ -661,7 +661,7 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
                 # budget across incompatible property types or currencies.
                 for segment in re.split(r"\s+-\s+(?=(?:Departamento|Casa|Terreno/Parcela|Oficina|Local comercial)\s+-)", raw, flags=re.I)[1:]:
                     typ, _, rest = segment.partition(" - ")
-                    budget = re.search(r"Presupuesto:\s*([^-\n]+(?:\s+-\s+(?:\$|UF)\s*[\d.,]+)?)", rest, re.I)
+                    budget = re.search(r"Presupuesto:\s*(.*?)(?=\s+-\s+(?:Info relevante|Ubicaciones|Tipo de operaci[oó]n|Presupuesto)\s*:|\s+\[Mensaje del cliente\]|$)", rest, re.I)
                     features = re.search(r"Info relevante:\s*(.*?)(?=\s+-\s+Ubicaciones:|\s+\[Mensaje del cliente\]|$)", rest, re.I)
                     ref = m.get("message_id") or m.get("source_event_id")
                     if ref and budget:

@@ -642,8 +642,9 @@ def _search_action_readiness(summary, observations, *, mismatch=False):
         missing.append("location")
     if not criteria.get("property_types") and not criteria.get("property_type"):
         missing.append("property_type")
-    budget = criteria.get("max_price_clp")
-    if not (isinstance(budget, (int, float)) and not isinstance(budget, bool) and 0 < budget < float("inf")):
+    budgets = [criteria.get("max_price_clp"), criteria.get("max_price_uf")]
+    if not any(isinstance(budget, (int, float)) and not isinstance(budget, bool)
+               and 0 < budget < float("inf") for budget in budgets):
         missing.append("budget")
     # A free-text location can be ambiguous; route to manual review rather
     # than silently assuming a commune.
@@ -667,6 +668,7 @@ def _search_action_readiness(summary, observations, *, mismatch=False):
         "status": ("READY_FOR_ADMIN_REVIEW" if ready else
                    "MANUAL_REVIEW" if mismatch or not explicit else "NEEDS_CLARIFICATION"),
         "criteria": criteria,
+        "criteria_evidence": {key: evidence[key] for key in criteria if key in evidence and supported(key)},
         "missing_fields": missing,
         "operation_from_original_listing": contextual_operation,
         "ambiguous_location": ambiguous_location,

@@ -21,7 +21,7 @@ except ImportError:  # direct script execution
     from classifier_rules import classify_yapo_listing, normalize_text, load_rule_sets
     from config import DATA_DIR
 
-CLASSIFIER_VERSION = "yapo-deterministic-v8"
+CLASSIFIER_VERSION = "yapo-deterministic-v8-multiads-v1"
 PROMPT_VERSION = "deepseek-route-simulation-v1"
 UNKNOWN_CANDIDATES_PATH = DATA_DIR / "unknown_broker_candidates.json"
 DEEPSEEK_CACHE_PATH = DATA_DIR / "deepseek_classification_cache.jsonl"
@@ -225,6 +225,8 @@ def classify_with_routing(
     reason = ""
     if state == "AD_REMOVED":
         route, reason = "removed", "Anuncio eliminado; sin clasificación comercial."
+    elif result.get("classification_filter") == "1_MULTIPLE_PUBLISHER_ADS":
+        route, reason = "deterministic_only", "Regla comercial de múltiples avisos; conserva evidencia y revisión para posibles canjes."
     elif state in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"} or (
         state == "DUEÑO_PROBABLE" and not result.get("contradictions")
     ):

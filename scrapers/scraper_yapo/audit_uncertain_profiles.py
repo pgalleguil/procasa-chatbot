@@ -207,10 +207,12 @@ def audit_profiles(
                 and merged_live.get("profile_status") == "OBSERVED"):
             # Reuse only completed live evidence from the explicitly supplied
             # prior audit. No portal request is made in this merge mode.
-            final_state = str(merged_live.get("after") or final_state)
+            operational_priority = result.get("classification_filter") == "1_MULTIPLE_PUBLISHER_ADS"
+            if not operational_priority:
+                final_state = str(merged_live.get("after") or final_state)
             merged_live_ids_applied.add(listing_id)
             live_evidence_used = True
-            result = {
+            result = result if operational_priority else {
                 **result,
                 "state": final_state,
                 "classification_state": final_state,
@@ -280,6 +282,8 @@ def audit_profiles(
             "search_seller_type": str(detail.get("seller_type") or ""),
             "listing_advertiser_type": str(detail.get("listing_advertiser_type") or ""),
             "classification_reason": str(result.get("reason") or ""),
+            "classification_filter": str(result.get("classification_filter") or ""),
+            "commercial_route": str(result.get("commercial_route") or ""),
             "offline_classification_reason": str(offline_result.get("reason") or ""),
             "owner_evidence_count": len(result.get("owner_evidence") or []),
             "broker_evidence_count": len(result.get("broker_evidence") or []),

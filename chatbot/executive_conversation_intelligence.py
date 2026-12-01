@@ -961,7 +961,14 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
                 summary, observations, mismatch=mismatch)
             from .search_intervention_policy import decide_intervention
             action["intervention"] = decide_intervention(
-                action["search_readiness"], scoped, office_turns,
+                action["search_readiness"],
+                scoped + [m for m in executive_turns if isinstance(m, dict)
+                          and m.get("actor_type") == "automation"
+                          and m.get("source") == "crm_search_clarification_api"
+                          and m.get("automatic") is True
+                          and m.get("provider_message_id")
+                          and m.get("provider_echo_message_id")],
+                office_turns,
                 visit_milestone=visit_milestone, negotiation=post_visit_negotiation,
                 restricted=kind in restricted, capture_start=cutoff)
 

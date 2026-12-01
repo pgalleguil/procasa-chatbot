@@ -957,6 +957,12 @@ def commercial_funnel_snapshot(executive_turns, office_turns, portal_turns, summ
         if action["action"] == "BUSCAR_ALTERNATIVAS":
             action["search_readiness"] = _search_action_readiness(
                 summary, observations, mismatch=mismatch)
+            from .search_intervention_policy import decide_intervention
+            action["intervention"] = decide_intervention(
+                action["search_readiness"], scoped, office_turns,
+                visit_milestone=visit_milestone, negotiation=post_visit_negotiation,
+                restricted=kind in restricted, capture_start=cutoff)
+
     return {
         "version": REPORTING_VERSION, "contact_state": contact_state,
         "action_candidates": actions, "action_policy": "SHADOW_ONLY",

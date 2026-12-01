@@ -113,7 +113,8 @@ def audit_profiles(
         detail = dict(row.get("details") or row)
         for field in ("listing_id", "seller_profile_id", "seller_profile_url",
                       "publicador_visible", "seller_type", "listing_advertiser_type",
-                      "publisher_profile_context", "publisher_more_ads"):
+                      "publisher_profile_context", "publisher_more_ads", "publisher_history",
+                      "title", "comuna", "comuna_slug", "direccion_exacta", "operation", "property_type"):
             if row.get(field) not in (None, "", {}, []):
                 detail[field] = row[field]
         html_path = Path(str(row.get("html_path") or row.get("html_source_path") or ""))
@@ -284,6 +285,7 @@ def audit_profiles(
             "classification_reason": str(result.get("reason") or ""),
             "classification_filter": str(result.get("classification_filter") or ""),
             "commercial_route": str(result.get("commercial_route") or ""),
+            "review_priority": str(result.get("review_priority") or ""),
             "offline_classification_reason": str(offline_result.get("reason") or ""),
             "owner_evidence_count": len(result.get("owner_evidence") or []),
             "broker_evidence_count": len(result.get("broker_evidence") or []),

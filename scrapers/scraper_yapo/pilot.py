@@ -760,6 +760,7 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "publisher_identity_candidates", "seller_type", "seller_profile_id", "seller_profile_url",
         "listing_advertiser", "listing_advertiser_type", "classification", "classification_evidence",
         "classification_state", "classification_reason", "classification_evidence_strength",
+        "classification_filter", "commercial_route", "review_priority", "publisher_history",
         "classification_requires_review", "classification_contradictions",
         "availability_status", "availability_checked_at", "availability_source",
         "availability_evidence", "availability_transport_error", "availability_check_blocked",
@@ -780,6 +781,9 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
             classification = record.get("classification") or {}
             row["classification_state"] = classification.get("state") or ""
             row["classification_reason"] = classification.get("reason") or ""
+            row["classification_filter"] = classification.get("classification_filter") or ""
+            row["commercial_route"] = classification.get("commercial_route") or ""
+            row["review_priority"] = classification.get("review_priority") or ""
             row["classification_evidence_strength"] = classification.get("evidence_strength") or ""
             row["classification_requires_review"] = bool(classification.get("requires_review"))
             row["classification_contradictions"] = classification.get("contradictions") or []
@@ -787,7 +791,7 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
                 "filter_validation", "classification", "classification_evidence", "extraction_issues",
                 "classification_contradictions", "assignment_block_reasons",
                 "gestion", "image_urls", "enlaces_fotos", "attributes", "raw_attributes", "details",
-                "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates",
+                "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates", "publisher_history",
                 "classification_debug", "region_evidence",
                 "availability_evidence", "quality_score_components", "quality_score_weights",
             ):
@@ -858,7 +862,8 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         "listing_advertiser", "listing_advertiser_type", "listing_advertiser_type_source",
         "publicador_visible", "publicador", "seller_name", "contact_name", "contact_logo_alt",
         "seller_jsonld_name", "contact_badges_text", "publisher_field_provenance",
-        "publisher_profile_context", "title", "description", "descripcion", "images", "image_urls",
+        "publisher_profile_context", "publisher_history", "title", "description", "descripcion", "images", "image_urls",
+        "comuna", "comuna_slug", "direccion_exacta", "operation", "property_type",
     )
     for index, record in enumerate(records_out):
         details = record.get("details")
@@ -878,6 +883,11 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         record = records_out[index]
         if isinstance(result, dict):
             record["classification"] = result
+            record["commercial_route"] = result.get("commercial_route") or ""
+            record["classification_filter"] = result.get("classification_filter") or ""
+            if str(result.get("state") or "").startswith("CORREDOR"):
+                record["assignment_ready"] = False
+                record["exclude_from_assignment"] = True
             record["classification_evidence"] = _add_uncertain_information_gap_evidence(result)
             record["classification_debug"] = {
                 "evidence_strength": result.get("evidence_strength"),
@@ -1572,6 +1582,24 @@ def run_search(
 
     commercial_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
     owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}
+    summary["publisher_history_metrics"] = {"status": "not_requested", "profiles": 0, "matched_profiles": 0}
+    profile_ids = sorted({str(row.get("seller_profile_id") or "") for row in records_out
+                          if str(row.get("seller_profile_id") or "").isdigit()
+                          and row.get("html_validation_status") == "OK"})
+    if search.live and config.mongo_uri and profile_ids:
+        try:
+            history = MongoStore(config).publisher_history_batch(profile_ids)
+            summary["publisher_history_metrics"] = {
+                "status": "read_only", "profiles": len(profile_ids),
+                "matched_profiles": sum(bool(value) for value in history.values()),
+            }
+            for item in records_out:
+                rows = history.get(str(item.get("seller_profile_id") or ""), [])
+                item["publisher_history"] = rows
+                if isinstance(item.get("details"), dict):
+                    item["details"]["publisher_history"] = rows
+        except Exception as exc:
+            summary["publisher_history_metrics"] = {"status": "unverified", "profiles": len(profile_ids), "error_type": type(exc).__name__}
     summary["publisher_profile_metrics"] = enrich_batch_publisher_profiles(
         records_out,
         config,

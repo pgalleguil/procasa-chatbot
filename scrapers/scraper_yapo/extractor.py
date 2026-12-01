@@ -106,6 +106,7 @@ def extract_yapo_publisher_more_ads(
         "listing_ids": [],
         "real_estate_listing_ids": [],
         "real_estate_listing_urls": [],
+        "real_estate_listing_cards": [],
         "distinct_listing_count": 0,
         "source": "yapo_detail_html:more_ads_heading",
     }
@@ -139,6 +140,7 @@ def extract_yapo_publisher_more_ads(
                 break
             listing_ids: list[str] = []
             property_urls: dict[str, str] = {}
+            property_cards: dict[str, dict[str, str]] = {}
             for anchor in ancestor.select("a[href]"):
                 href = str(anchor.get("href") or "").strip()
                 parsed = urlsplit(urljoin("https://www.yapo.cl/", href))
@@ -157,6 +159,18 @@ def extract_yapo_publisher_more_ads(
                     listing_ids.append(listing_id)
                 if re.fullmatch(r"/bienes-raices-(?:venta|alquiler)-[^/]+/(?:[^/]+/)?\d{6,}/?", path, re.I):
                     property_urls.setdefault(listing_id, f"https://{parsed.hostname}{path}")
+                    card = anchor.find_parent("article") or anchor.find_parent(class_="d3-ad-tile") or anchor.parent
+                    title_node = card.select_one(".d3-ad-tile__title, h3, h4") if card else None
+                    location_node = card.select_one(".d3-ad-tile__location, [data-testid*=location]") if card else None
+                    title = title_node.get_text(" ", strip=True) if title_node else anchor.get_text(" ", strip=True)
+                    if re.fullmatch(r"(?:aviso|anuncio)\s+\d+", title, re.I):
+                        title = ""
+                    previous = property_cards.get(listing_id, {})
+                    property_cards[listing_id] = {
+                        "listing_id": listing_id,
+                        "title": title or previous.get("title", ""),
+                        "comuna": location_node.get_text(" ", strip=True) if location_node else previous.get("comuna", ""),
+                    }
             if listing_ids:
                 return {
                     "status": "extracted",
@@ -166,6 +180,7 @@ def extract_yapo_publisher_more_ads(
                     "listing_ids": listing_ids,
                     "real_estate_listing_ids": list(property_urls),
                     "real_estate_listing_urls": list(property_urls.values()),
+                    "real_estate_listing_cards": list(property_cards.values()),
                     "distinct_listing_count": len(listing_ids),
                     "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
                 }

@@ -299,3 +299,60 @@ def test_title_description_owner_fallback_without_multiple_ads():
     assert result["state"] == "DUEÑO_PROBABLE"
     assert result["classification_filter"] == "3_TITLE_DESCRIPTION_AND_CONTEXT"
     assert result["commercial_route"] == "CAPTACION_POTENCIAL"
+
+def test_history_identifies_multiple_distinct_properties_without_live_profile():
+    ad = {
+        "listing_id": "12345678", "seller_profile_id": "12345",
+        "title": "Casa con patio", "comuna": "Maipú",
+        "publisher_history": [{
+            "listing_id": "12345679", "seller_profile_id": "12345",
+            "title": "Departamento céntrico", "comuna": "Santiago",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        }],
+    }
+    result = classify_yapo_listing(ad)
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert result["commercial_route"] == "CANJE_POTENCIAL"
+
+
+@pytest.mark.parametrize("case", ["same_property", "other_profile", "expired", "missing_timestamp"])
+def test_history_does_not_promote_unreliable_evidence(case):
+    ad = {
+        "listing_id": "12345678", "seller_profile_id": "12345",
+        "title": "Casa con patio", "comuna": "Maipú",
+        "publisher_history": [{
+            "listing_id": "12345679", "seller_profile_id": "12345",
+            "title": "Departamento céntrico", "comuna": "Santiago",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        }],
+    }
+    row = ad["publisher_history"][0]
+    if case == "same_property":
+        row.update(title=ad["title"], comuna=ad["comuna"])
+    elif case == "other_profile":
+        row["seller_profile_id"] = "99999"
+    elif case == "expired":
+        row["observed_at"] = "2020-01-01T00:00:00+00:00"
+    else:
+        row.pop("observed_at")
+    assert classify_yapo_listing(ad)["state"] == "INCIERTO"
+
+
+def test_batch_republication_does_not_trigger_multiple_ads():
+    from scrapers.scraper_yapo.classifier_rules import classify_yapo_batch
+    first = {"listing_id": "12345678", "seller_profile_id": "12345", "title": "Casa con patio", "comuna": "Maipú"}
+    second = {**first, "listing_id": "12345679"}
+    results = classify_yapo_batch([first, second])
+    assert all(row["state"] == "INCIERTO" for row in results)
+
+
+def test_rental_owner_declaration_is_supported():
+    result = classify_yapo_listing({"listing_id": "12345678", "description": "Arriendo mi departamento."})
+    assert result["state"] == "DUEÑO_PROBABLE"
+
+
+def test_uncertain_owner_signals_prioritize_review_without_confirming_ownership():
+    result = classify_yapo_listing({"listing_id": "12345678", "description": "Casa en venta. Corredores abstenerse."})
+    assert result["state"] == "INCIERTO"
+    assert result["review_priority"] == "TENDENCIA_PROPIETARIO"

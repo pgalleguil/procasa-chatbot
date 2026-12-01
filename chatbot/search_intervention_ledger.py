@@ -11,6 +11,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from .search_intervention_policy import _utc
+from .business_calendar import is_business_time
 
 COLLECTION = "crm_search_intervention_ledger"
 
@@ -33,9 +34,9 @@ def reserve_attempt(db, *, lead_id, cycle_id, decision, now=None):
         return None
     if kind == "CLARIFICATION_REVIEW":
         earliest, latest = _utc(decision.get("not_before")), _utc(decision.get("expires_at"))
-        if not earliest or not latest or not earliest <= now < latest:
+        if not earliest or not latest or not earliest <= now < latest or not is_business_time(now):
             return None
-        if not decision.get("draft_question"):
+        if not decision.get("draft_question") or not decision.get("question_topic") or not decision.get("latest_customer_ref"):
             return None
     # The future sender must hold its canonical lead/session lock and
     # independently re-check latest message, consent, human activity and
@@ -45,7 +46,7 @@ def reserve_attempt(db, *, lead_id, cycle_id, decision, now=None):
     try:
         coll.update_one({"_id": key}, {"$setOnInsert": {
             "lead_id": lead_id, "question_slots_used": 0,
-            "clarification_request_refs": [], "alert_signatures": [],
+            "clarification_request_refs": [], "clarification_topics": [], "alert_signatures": [],
             "created_at": now,
         }}, upsert=True)
     except DuplicateKeyError:
@@ -56,10 +57,19 @@ def reserve_attempt(db, *, lead_id, cycle_id, decision, now=None):
                "state": "RESERVED"}
     update = {"$set": {"inflight": attempt, "updated_at": now}}
     if kind == "CLARIFICATION_REVIEW":
-        query.update({"question_slots_used": {"$lt": 2},
-                      "clarification_request_refs": {"$ne": ref}})
+        reply_ref = decision["latest_customer_ref"]
+        topic = decision["question_topic"]
+        previous_ref = decision.get("previous_clarification_ref")
+        attempt.update({"question_topic": topic, "customer_anchor_ref": reply_ref})
+        query.update({"question_slots_used": 1 if previous_ref else 0,
+                      "clarification_request_refs": {"$ne": reply_ref},
+                      "clarification_topics": {"$ne": topic}})
+        if previous_ref:
+            query["last_accepted_clarification.provider_message_id"] = previous_ref
+            query["last_accepted_clarification.customer_anchor_ref"] = {"$ne": reply_ref}
         update["$inc"] = {"question_slots_used": 1}
-        update["$addToSet"] = {"clarification_request_refs": ref}
+        update["$addToSet"] = {"clarification_request_refs": reply_ref,
+                               "clarification_topics": topic}
     else:
         query["alert_signatures"] = {"$ne": signature}
         update["$addToSet"] = {"alert_signatures": signature}
@@ -79,8 +89,11 @@ def record_definitive_result(db, *, lead_id, reservation, accepted, provider_mes
     now = now or datetime.now(timezone.utc)
     attempt = {**reservation, "state": "ACCEPTED" if accepted else "REJECTED",
                "provider_message_id": provider_message_id, "finished_at": now}
+    values = {"updated_at": now}
+    if accepted and reservation.get("kind") == "CLARIFICATION_REVIEW":
+        values["last_accepted_clarification"] = attempt
     result = db[COLLECTION].update_one(
         {"_id": str(lead_id), "inflight": reservation},
         {"$unset": {"inflight": ""}, "$push": {"attempts": attempt},
-         "$set": {"updated_at": now}})
+         "$set": values})
     return result.modified_count == 1

@@ -104,6 +104,57 @@ class MongoStore:
             "rule": "count_alone_never_classifies",
         }
 
+    def publisher_history_batch(self, profile_ids: list[str], window_days: int = 90) -> dict[str, list[dict[str, Any]]]:
+        """Read-only, bounded history of exact Yapo IDs; do not reuse predicted labels as proof."""
+        ids = sorted({str(value).strip() for value in profile_ids if str(value).strip().isdigit()})
+        result: dict[str, list[dict[str, Any]]] = {value: [] for value in ids}
+        if not ids:
+            return result
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=max(1, min(window_days, 90)))
+        projection = {
+            "_id": 0, "seller_profile_id": 1, "listing_id": 1,
+            "title": 1, "comuna": 1, "comuna_slug": 1, "operation": 1,
+            "operacion": 1, "property_type": 1, "tipo_propiedad": 1,
+            "direccion_exacta": 1, "processed_at": 1, "html_validation_status": 1,
+            "source_portal": 1, "origen": 1,
+        }
+        for offset in range(0, len(ids), 100):
+            chunk = ids[offset:offset + 100]
+            cursor = self.collection().find({
+                "seller_profile_id": {"$in": chunk},
+                "$or": [{"source_portal": "yapo"}, {"origen": "yapo"}],
+                "html_validation_status": "OK",
+            }, projection).limit(10000)
+            for doc in cursor:
+                profile_id = str(doc.get("seller_profile_id") or "")
+                ad_id = str(doc.get("listing_id") or "")
+                if profile_id not in result or not ad_id.isdigit():
+                    continue
+                stamp = doc.get("processed_at")
+                try:
+                    observed = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                    if observed.tzinfo is None:
+                        observed = observed.replace(tzinfo=timezone.utc)
+                    observed = observed.astimezone(timezone.utc)
+                except (ValueError, TypeError):
+                    continue
+                if not cutoff <= observed <= now + timedelta(minutes=5):
+                    continue
+                rows = result[profile_id]
+                if len(rows) >= 100 or any(row["listing_id"] == ad_id for row in rows):
+                    continue
+                rows.append({
+                    "listing_id": ad_id, "seller_profile_id": profile_id,
+                    "title": str(doc.get("title") or ""),
+                    "comuna": str(doc.get("comuna_slug") or doc.get("comuna") or ""),
+                    "operation": str(doc.get("operation") or doc.get("operacion") or ""),
+                    "property_type": str(doc.get("property_type") or doc.get("tipo_propiedad") or ""),
+                    "direccion_exacta": str(doc.get("direccion_exacta") or ""),
+                    "observed_at": observed.isoformat(),
+                })
+        return result
+
     def _sanitize_payload(self, record: dict[str, Any]) -> dict[str, Any]:
         payload = dict(record)
         payload.pop("html", None)

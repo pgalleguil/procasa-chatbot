@@ -3114,7 +3114,22 @@ def _sla_cycle_link_locked_response(status_code: int, state_code: str | None = N
         LOCKED_LEAD_MESSAGE,
         SLA_EXPIRED_PENDING_REASSIGNMENT,
     )
+    from chatbot.crm_sla_cycle_links import MANAGEMENT_CLOSED_LINK_CODE
+
     state_code = state_code or LEAD_REASSIGNED_SLA_LOCKED
+    if state_code == MANAGEMENT_CLOSED_LINK_CODE and status_code == 200:
+        return HTMLResponse(
+            "<main><h1>Gestión guardada correctamente</h1>"
+            "<p>La gestión de este lead ya fue registrada y el ciclo de asignación "
+            "está cerrado. No necesitas volver a guardarla.</p>"
+            "<p>Regresa al listado del CRM para continuar con tus gestiones.</p></main>",
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-CRM-Access-State": MANAGEMENT_CLOSED_LINK_CODE,
+            },
+        )
     message = (
         EXPIRED_PENDING_MESSAGE
         if state_code == SLA_EXPIRED_PENDING_REASSIGNMENT

@@ -159,3 +159,39 @@ def test_stale_owner_mirror_is_blocked(sla_secret):
     with pytest.raises(SlaCycleLinkError) as exc:
         validate_sla_cycle_link(db, _token(lead_id), authenticated_user_id="owner-1")
     assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize("temperature", ["COLD", "NORMAL", "HOT"])
+def test_management_closed_link_reports_completion_not_reassignment(sla_secret, temperature):
+    from chatbot.crm_sla_cycle_links import MANAGEMENT_CLOSED_LINK_CODE
+    db, lead_id = _fixture()
+    now = datetime.now(timezone.utc)
+    db["crm_assignment_cycles"].update_one(
+        {"assignment_cycle_id": "cycle-1"},
+        {"$set": {
+            "cycle_status": "closed", "unassigned_at": now,
+            "closed_at": now, "closed_reason": "management_result_closed",
+            "last_management_result": "INVALID_NUMBER",
+            "first_valid_management_at": now,
+            "temperature_at_assignment": temperature,
+        }},
+    )
+    with pytest.raises(SlaCycleLinkError) as exc:
+        validate_sla_cycle_link(db, _token(lead_id), authenticated_user_id="owner-1")
+    assert exc.value.code == MANAGEMENT_CLOSED_LINK_CODE
+    assert exc.value.status_code == 200
+
+    # An unrelated user is never informed of the management outcome.
+    with pytest.raises(SlaCycleLinkError) as denied:
+        validate_sla_cycle_link(db, _token(lead_id), authenticated_user_id="owner-2")
+    assert denied.value.status_code == 403
+
+    # A new owner/cycle invalidates even a previously completed link.
+    db["leads"].update_one(
+        {"_id": lead_id},
+        {"$set": {"lifecycle.current_assignment_cycle_id": "cycle-2"}},
+    )
+    with pytest.raises(SlaCycleLinkError) as stale:
+        validate_sla_cycle_link(db, _token(lead_id), authenticated_user_id="owner-1")
+    assert stale.value.code == INVALID_LINK_CODE
+    assert stale.value.status_code == 409

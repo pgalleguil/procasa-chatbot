@@ -30,6 +30,7 @@ SHORT_LINK_VERSION = 1
 SHORT_ID_BYTES = 12
 SHORT_ID_LENGTH = 16
 INVALID_LINK_CODE = "LEAD_REASSIGNED_SLA_LOCKED"
+MANAGEMENT_CLOSED_LINK_CODE = "LEAD_MANAGEMENT_COMPLETED"
 SLA_EXPIRED_PENDING_REASSIGNMENT = "SLA_EXPIRED_PENDING_REASSIGNMENT"
 
 
@@ -282,8 +283,6 @@ def validate_sla_cycle_link(
     })
     if not cycle:
         _fail(409)
-    if cycle.get("cycle_status") != "active" or cycle.get("unassigned_at") is not None:
-        _fail(409)
     if not _same_id(cycle.get("lead_id"), lead.get("_id")):
         _fail(409)
     if str(cycle.get("assigned_to_user_id") or "").strip() != recipient_id:
@@ -301,6 +300,21 @@ def validate_sla_cycle_link(
         lead.get("assigned_to_user_id"),
     )
     if any(value not in (None, "") and str(value).strip() != recipient_id for value in owner_values):
+        _fail(409)
+
+    # Recognize a completed management only after verifying recipient, lead,
+    # cycle identity, current pointer and owner mirrors. Never grant detail
+    # access to a closed cycle or reveal completion to a reassigned owner.
+    if cycle.get("cycle_status") != "active" or cycle.get("unassigned_at") is not None:
+        if (
+            cycle.get("cycle_status") == "closed"
+            and cycle.get("closed_reason") == "management_result_closed"
+            and cycle.get("closed_at") is not None
+            and cycle.get("unassigned_at") is not None
+            and cycle.get("last_management_result")
+            and cycle.get("first_valid_management_at") is not None
+        ):
+            raise SlaCycleLinkError(MANAGEMENT_CLOSED_LINK_CODE, 200)
         _fail(409)
 
     # A deadline is historical SLA/KPI state only.  The signed link remains

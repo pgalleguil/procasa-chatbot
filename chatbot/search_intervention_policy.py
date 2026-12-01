@@ -28,7 +28,7 @@ def _ack(body):
 def _explicit_search(body):
     # "Busco para carnicería" or "este cumple" is a property-specific
     # qualification, not authority to initiate another search.
-    if re.search(r"\b(?:esta|este|esa|ese) (?:propiedad|casa|departamento|depto|local)\b.{0,80}\b(?:cumple|sirve|interesa)\b", body):
+    if re.search(r"\b(?:esta|este|esa|ese)(?: (?:propiedad|casa|departamento|depto|local))?\b.{0,40}\b(?:cumple|sirve|interesa)\b", body):
         return False
     return bool(re.search(
         r"\b(?:otras? (?:opciones|alternativas|propiedades|casas|departamentos|locales)|"

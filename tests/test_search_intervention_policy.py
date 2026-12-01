@@ -123,3 +123,23 @@ def test_select_question_by_missing_topic_not_old_draft():
     result = decide_intervention(ready, [turn(1, "customer", "Busco una casa")], [], capture_start=BASE)
     assert result["question_topic"] == "location"
     assert "presupuesto" not in result["draft_question"]
+
+
+def test_second_question_requires_verified_echo_and_answer_to_first():
+    rows = [turn(1, "customer", "Busco una casa"),
+            {**turn(2, "automation", "¿Hasta qué presupuesto te gustaría que busquemos?"),
+             "source": "crm_search_clarification_api", "automatic": True,
+             "provider_echo_message_id": "echo2"},
+            turn(3, "customer", "Hasta 97 millones")]
+    ready = readiness()
+    ready["criteria"]["max_price_clp"] = 97000000
+    ready["criteria_evidence"] = {"max_price_clp": {"provider_message_id": "m3"}}
+    ready["missing_fields"] = ["location"]
+    result = decide_intervention(ready, rows, [], capture_start=BASE)
+    assert result["decision"] == "CLARIFICATION_REVIEW"
+    assert result["previous_clarification_ref"] == "m2"
+    assert result["latest_customer_ref"] == "m3"
+    assert result["question_topic"] == "location"
+    assert decide_intervention(ready, rows[:-1], [], capture_start=BASE)["decision"] == "HOLD"
+    rows[1].pop("provider_echo_message_id")
+    assert decide_intervention(ready, rows, [], capture_start=BASE)["decision"] == "HOLD"

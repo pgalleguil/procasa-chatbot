@@ -98,12 +98,14 @@ def _question_memory(turns, criteria, evidence, request):
     start = request[0] - timedelta(hours=24)
     for turn in turns:
         stamp, source, actor, ref, body, raw = turn
-        if stamp < start or actor not in {"human_agent", "bot", "automation"}:
+        if stamp < start or actor not in {"human_agent", "bot", "automation", "search_clarification"}:
             continue
         if not _human_question(body, raw):
             continue
         topics = [key for key, pattern in _TOPIC_PATTERNS.items() if re.search(pattern, body)]
         if not topics:
+            if stamp < request[0]:
+                continue  # A prior generic greeting/visit offer is not a search question.
             topics = ["unclassified"]
         for topic in topics:
             answers = []
@@ -152,6 +154,14 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
             if actor not in {"customer", "human_agent", "bot", "automation"}:
                 continue
             raw = str(m.get("content") or "")
+            # Only a verified echo of this specific automation may support
+            # a second clarification. All other automation blocks intervention.
+            if (source == "EXECUTIVE" and actor == "automation"
+                    and m.get("source") == "crm_search_clarification_api"
+                    and m.get("automatic") is True
+                    and m.get("provider_message_id")
+                    and m.get("provider_echo_message_id")):
+                actor = "search_clarification"
             turns.append((stamp, source, actor, ref, plain(raw), raw))
     turns.sort(key=lambda t: t[0])
     requests = [t for t in turns if t[2] == "customer" and t[3] in refs and _explicit_search(t[4])]
@@ -167,7 +177,7 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
            re.search(r"https?://", t[5]) and
            re.search(r"\b(?:otra|otras|alternativa|opcion|opciones)\b", t[4]) for t in after):
         return {**decision, "reason": "alternatives_already_offered"}
-    outbound = [t for t in after if t[2] in {"human_agent", "bot", "automation"}]
+    outbound = [t for t in after if t[2] in {"human_agent", "bot", "automation", "search_clarification"}]
     unresolved_questions = [item for item in memory.values()
                             if item["status"] == "PENDING"]
     if unresolved_questions:
@@ -185,8 +195,21 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
         return {**decision, "reason": "capture_continuity_unverified"}
     if request[1] != "EXECUTIVE":
         return {**decision, "reason": "office_request_needs_handoff_review"}
+    prior_question = None
     if outbound:
-        return {**decision, "reason": "human_or_bot_management_after_request"}
+        if any(t[2] != "search_clarification" for t in outbound):
+            return {**decision, "reason": "human_or_bot_management_after_request"}
+        prior_question = outbound[-1]
+        resolved = [item for item in memory.values()
+                    if item["question_ref"] == prior_question[3]
+                    and item["status"] == "ANSWERED"]
+        if not resolved:
+            return {**decision, "reason": "clarification_reply_unverified"}
+        # Only the actual evidenced reply may advance the sequence; a
+        # later unrelated message is not a new authorization.
+        reply_refs = {item["answer_ref"] for item in resolved}
+        if turns[-1][3] not in reply_refs:
+            return {**decision, "reason": "clarification_reply_not_latest"}
     missing = readiness.get("missing_fields")
     if missing is None:
         # Legacy callers lack structured fields; only a review candidate.
@@ -212,5 +235,6 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
             "reason": "essential_criteria_missing",
             "draft_question": question, "question_topic": topic,
             "latest_customer_ref": anchor[3],
+            "previous_clarification_ref": prior_question[3] if prior_question else None,
             "not_before": due.isoformat(),
             "expires_at": add_business_minutes(anchor[0], 600).isoformat()}

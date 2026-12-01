@@ -244,7 +244,7 @@ def test_profile_audit_compares_all_states_and_merges_only_verified_live_rows():
         merged_live_summary={"profile_metrics": {"profile_requests_attempted": 2, "profile_requests_skipped_after_block": 48}},
     )
     assert summary["classification_counts_before"]["INCIERTO"] == 1
-    assert summary["classification_counts_after"]["CORREDOR_PROBABLE"] == 1
+    assert summary["classification_counts_after"]["CORREDOR_SEGURO"] == 1
     assert summary["changed_record_count"] == 1
     assert summary["merge_live_evidence_rows"] == 1
     assert summary["profile_metrics"]["profile_requests_skipped_after_block"] == 48

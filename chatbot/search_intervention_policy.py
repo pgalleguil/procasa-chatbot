@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from .executive_semantics import plain
+from .business_calendar import add_business_minutes, next_business_slot_utc, is_business_time
 
 
 def _utc(value):
@@ -61,6 +62,66 @@ def _material_signature(criteria):
     return hashlib.sha256(json.dumps(canonical(criteria), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+
+# Topic recognition is deliberately conservative. An unparsed response
+# does not resolve a question or authorize another one.
+_TOPIC_PATTERNS = {
+    "budget": r"\b(?:presupuesto|cuanto(?:s)? (?:puedes|puede|quieres|quiere|pensado|pagarias|pagaria)|hasta cuanto|tope|monto|invertir|precio maximo|valor maximo)\b",
+    "location": r"\b(?:comuna|comunas|sector|sectores|barrio|zona|ubicacion|donde)\b",
+    "property_type": r"\b(?:tipo de propiedad|casa o departamento|departamento o casa|que propiedad)\b",
+    "operation": r"\b(?:comprar o arrendar|arrendar o comprar|compra o arriendo|venta o arriendo)\b",
+    "bedrooms": r"\b(?:dormitorios?|piezas?|habitaciones?)\b",
+    "requirements": r"\b(?:caracteristicas|requisitos|indispensable|imprescindible|necesidades)\b",
+}
+_TOPIC_FIELDS = {
+    "budget": ("max_price_clp", "max_price_uf"),
+    "location": ("comunas",),
+    "property_type": ("property_type", "property_types"),
+    "operation": ("operation",),
+    "bedrooms": ("bedrooms", "min_bedrooms", "max_bedrooms"),
+}
+_TOPIC_QUESTIONS = {
+    "budget": "¿Hasta qué presupuesto te gustaría que busquemos?",
+    "location": "¿En qué comuna o sector te gustaría que busquemos?",
+    "property_type": "¿Qué tipo de propiedad estás buscando?",
+    "operation": "¿Estás buscando comprar o arrendar?",
+}
+
+
+def _question_memory(turns, criteria, evidence, request):
+    """Track asked, answered and uncertain topics using canonical references.
+
+    Only an evidence-linked, later customer answer resolves a topic. No
+    arbitrary text, thanks, or unrelated response can resolve it.
+    """
+    memory = {}
+    start = request[0] - timedelta(hours=24)
+    for turn in turns:
+        stamp, source, actor, ref, body, raw = turn
+        if stamp < start or actor not in {"human_agent", "bot", "automation"}:
+            continue
+        if not _human_question(body, raw):
+            continue
+        topics = [key for key, pattern in _TOPIC_PATTERNS.items() if re.search(pattern, body)]
+        if not topics:
+            topics = ["unclassified"]
+        for topic in topics:
+            answers = []
+            for field in _TOPIC_FIELDS.get(topic, ()):
+                item = evidence.get(field) or {}
+                answer_ref = str(item.get("provider_message_id") or item.get("message_id") or "")
+                if field not in criteria or not answer_ref:
+                    continue
+                answers.extend(t for t in turns if t[2] == "customer"
+                               and t[3] == answer_ref and t[0] > stamp)
+            answer = max(answers, key=lambda t: t[0], default=None)
+            memory[topic] = {"question_ref": ref, "source": source,
+                             "asked_at": stamp.isoformat(),
+                             "status": "ANSWERED" if answer else "PENDING",
+                             "answer_ref": answer[3] if answer else None}
+    return memory
+
+
 def decide_intervention(readiness, executive_turns, office_turns, *,
                         visit_milestone=None, negotiation=False,
                         restricted=False, capture_start=None):
@@ -100,23 +161,22 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
     decision["request_ref"] = request[3]
     decision["request_at"] = request[0].isoformat()
     after = [t for t in turns if t[0] > request[0]]
+    memory = _question_memory(turns, criteria, readiness.get("criteria_evidence") or {}, request)
+    decision["question_memory"] = memory
     if any(t[2] in {"human_agent", "bot"} and
            re.search(r"https?://", t[5]) and
            re.search(r"\b(?:otra|otras|alternativa|opcion|opciones)\b", t[4]) for t in after):
         return {**decision, "reason": "alternatives_already_offered"}
-    # A later question from either sales channel must be answered by a
-    # substantive customer message, not an acknowledgment.
     outbound = [t for t in after if t[2] in {"human_agent", "bot", "automation"}]
-    for question in reversed(outbound):
-        if _human_question(question[4], question[5]):
-            if not any(t[2] == "customer" and t[0] > question[0] and not _ack(t[4])
-                       for t in after):
-                return {**decision, "reason": "existing_question_unanswered"}
-            break
+    unresolved_questions = [item for item in memory.values()
+                            if item["status"] == "PENDING"]
+    if unresolved_questions:
+        return {**decision, "reason": "existing_question_unanswered"}
     if readiness.get("status") == "READY_FOR_ADMIN_REVIEW":
         # A promise to search is a reason for internal assistance, not
         # another customer-facing message. Do not duplicate fulfilled work.
-        if outbound and not all(_promise_search(t[4]) or _ack(t[4]) for t in outbound):
+        answered_refs = {item["question_ref"] for item in memory.values() if item["status"] == "ANSWERED"}
+        if outbound and not all(_promise_search(t[4]) or _ack(t[4]) or t[3] in answered_refs for t in outbound):
             return {**decision, "reason": "human_management_after_request"}
         return {**decision, "decision": "ADMIN_ALERT_REVIEW", "reason": "actionable_search"}
     if readiness.get("status") != "NEEDS_CLARIFICATION":
@@ -127,11 +187,30 @@ def decide_intervention(readiness, executive_turns, office_turns, *,
         return {**decision, "reason": "office_request_needs_handoff_review"}
     if outbound:
         return {**decision, "reason": "human_or_bot_management_after_request"}
-    if not readiness.get("draft_questions"):
+    missing = readiness.get("missing_fields")
+    if missing is None:
+        # Legacy callers lack structured fields; only a review candidate.
+        drafts = readiness.get("draft_questions") or []
+        question = drafts[0] if drafts else None
+        topic = None
+    else:
+        topic = next((key for key in ("operation", "property_type", "location", "budget")
+                      if key in missing and key not in memory
+                      and not any(field in criteria for field in _TOPIC_FIELDS[key])), None)
+        question = _TOPIC_QUESTIONS.get(topic)
+    if not question:
         return {**decision, "reason": "no_useful_question"}
-    # One question per candidate. Recompute only after a substantive reply.
+    # 15 Chilean business minutes from the last captured turn, not the
+    # original request. A conversation still active resets the waiting time.
+    anchor = turns[-1]
+    if anchor[2] != "customer" or _ack(anchor[4]):
+        return {**decision, "reason": "no_substantive_latest_customer_turn"}
+    due = add_business_minutes(anchor[0], 15)
+    if not is_business_time(due):
+        due = next_business_slot_utc(due)
     return {**decision, "decision": "CLARIFICATION_REVIEW",
             "reason": "essential_criteria_missing",
-            "draft_question": readiness["draft_questions"][0],
-            "not_before": (request[0] + timedelta(minutes=30)).isoformat(),
-            "expires_at": (request[0] + timedelta(hours=24)).isoformat()}
+            "draft_question": question, "question_topic": topic,
+            "latest_customer_ref": anchor[3],
+            "not_before": due.isoformat(),
+            "expires_at": add_business_minutes(anchor[0], 600).isoformat()}

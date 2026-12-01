@@ -695,6 +695,7 @@ def _spatial_claim(feature: str) -> tuple[str, bool] | None:
         "cercanía a universidad": "cercanía a una universidad",
         "cercanía a plaza": "cercanía a una plaza",
         "cercanía a parque": "cercanía a un parque o área verde",
+        "cercanía a mall": "cercanía a un centro comercial",
         "cercanía a supermercado": "cercanía a un supermercado",
         "cercanía a servicios de salud": "cercanía a servicios de salud",
         "cercanía a discotecas": "cercanía a lugares de vida nocturna",
@@ -1502,7 +1503,8 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
             region = body.filters.get("region") or parsed.get("region")
             if region:
                 profile["region"] = public_text(region)[:100]
-            profile["preferred_features"] = list(parsed.get("preferred_features", []))
+            # build_profile already applies the user-confirmed preferences;
+            # do not overwrite their edits with the original draft.
             profile["_result_limit"] = body.limit
             runtime.demand.update_request_profile(request_id, profile, result_limit=body.limit)
         except (ValueError, TypeError) as exc:

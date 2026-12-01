@@ -37,6 +37,7 @@ _SPATIAL_TARGETS = (
     ("cercanía a universidad", r"(?:universidades?|campus)", {"near_university", "university nearby"}),
     ("cercanía a plaza", r"plazas?", {"near_plaza", "plaza cercana"}),
     ("cercanía a parque", r"(?:parques?|areas?\s+verdes?)", {"near_park", "near_green_area", "park nearby"}),
+    ("cercanía a mall", r"(?:malls?|centros?\s+comerciales?)", {"near_mall", "near_shopping_center"}),
     ("cercanía a supermercado", r"supermercados?", {"near_supermarket", "supermarket nearby"}),
     ("cercanía a servicios de salud", r"(?:hospitales?|clinicas?|consultorios?|farmacias?|centros?\s+medicos?)", {"near_health_service", "near_hospital", "near_pharmacy"}),
     ("cercanía a discotecas", r"(?:discotecas?|clubs?\s+nocturnos?|pubs?|bares?)", {"near_nightlife", "near_discotheque", "nightlife nearby"}),
@@ -113,6 +114,11 @@ FEATURE_TERMS = {
     "quincho": ("quincho", "quinchos"),
     "pieza de servicio": ("pieza de servicio", "dormitorio de servicio", "habitacion de servicio"),
     "walk in closet": ("walk in closet", "walk-in closet", "walkincloset"),
+    "sol de mañana": ("sol de mañana", "sol en la mañana", "sol por la mañana", "sol matinal", "sol de la mañana", "sol de manana", "sol en la manana", "sol por la manana", "sol de la manana"),
+    "sol de tarde": ("sol de tarde", "sol en la tarde", "sol por la tarde", "sol de la tarde", "sol vespertino"),
+    "buena iluminación natural": ("buena iluminación natural", "mucha luz natural", "luminoso", "luminosa", "muy iluminado", "muy iluminada", "iluminacion natural"),
+    "jardín soleado": ("jardín soleado", "jardín con sol", "sol en el jardín", "sol en jardín", "jardín recibe sol", "jardin soleado"),
+    "vista despejada": ("vista despejada", "vistas despejadas", "vista sin obstrucciones"),
 }
 
 def _feature_aliases(term):
@@ -396,7 +402,9 @@ def parse_spatial_query_features(query):
     """
     text = fold(query)
     required, excluded, preferred = [], [], []
-    soft = _SPATIAL_SOFT.search(text)
+    def soft_at(position):
+        clause = re.split(r"[;.!?]|\b(?:pero|sin embargo|aunque)\b", text[:position])[-1]
+        return bool(_SPATIAL_SOFT.search(clause))
     for base, target_pattern, _aliases in _SPATIAL_TARGETS:
         for match in re.finditer(r"(?<!\w)(?:" + target_pattern + r")(?!\w)", text):
             relation = _spatial_relation(text, match.start(), match.end())
@@ -409,7 +417,7 @@ def parse_spatial_query_features(query):
                     term = base + ": " + name
             if relation == "far":
                 target = excluded
-            elif soft and soft.start() <= match.start():
+            elif soft_at(match.start()):
                 target = preferred
             else:
                 target = required
@@ -419,10 +427,12 @@ def parse_spatial_query_features(query):
         r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?)\b",
         r"\b(?:sin|lejos\s+del?)\s+ruido\b",
         r"\bsin\s+(?:fiestas?|bulla)\b",
+        r"\b(?:mucho\s+silencio|haya\s+silencio|con\s+silencio|poco\s+ruido|que\s+no\s+haya\s+ruido|no\s+sea\s+ruidos[oa])\b",
     )
     quiet_match = next((match for pattern in quiet_patterns if (match := re.search(pattern, text))), None)
     if quiet_match:
-        target = preferred if soft and soft.start() <= quiet_match.start() else required
+        prefix = re.split(r"[,;.!?]|\bpero\b", text[:quiet_match.start()])[-1]
+        target = excluded if re.search(r"\b(?:no|sin)\s+(?:es\s+|sea\s+)?$", prefix) else preferred if soft_at(quiet_match.start()) else required
         if "sector tranquilo" not in target:
             target.append("sector tranquilo")
     view_match = _VIEW_CLAIM.search(text)
@@ -430,7 +440,7 @@ def parse_spatial_query_features(query):
         prefix = text[max(0, view_match.start() - 45):view_match.start()]
         if re.search(r"\b(?:sin|no|evitar|evitando|excluir|excluyendo)\b(?:\s+[\w]+){0,3}\s*$", prefix):
             target = excluded
-        elif soft and soft.start() <= view_match.start():
+        elif soft_at(view_match.start()):
             target = preferred
         else:
             target = required
@@ -623,7 +633,10 @@ def _view_feature_evidence(row):
 def _spatial_text_evidence(text, spec):
     normalized = fold(text)
     if spec["kind"] == "quiet":
-        positive = bool(re.search(r"\b(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?|sin\s+ruido|no\s+hay\s+ruido|no\s+(?:es\s+)?ruidos[oa])\b", normalized))
+        positive = bool(re.search(r"\b(?:sector|barrio|zona|entorno|calle|ambiente)\s+(?:muy\s+)?(?:tranquil[oa]s?|silencios[oa]s?|calmad[oa]s?)\b|\b(?:sin\s+ruido|no\s+hay\s+ruido|no\s+(?:es\s+)?ruidos[oa]|poco\s+ruido|aislacion\s+acustica)\b", normalized))
+        # An acoustic insulation claim is not proof that the neighborhood is quiet.
+        if re.search(r"\baislacion\s+acustica\b", normalized) and not re.search(r"\b(?:tranquil[oa]s?|silencios[oa]s?|sin\s+ruido|poco\s+ruido)\b", normalized):
+            positive = False
         negative = False
         for match in re.finditer(r"\b(?:ruidos[oa]s?|bullicios[oa]s?|ruido\s+constante|mucho\s+ruido|con\s+ruido|con\s+bulla)\b", normalized):
             prefix = normalized[max(0, match.start() - 25):match.start()]
@@ -681,7 +694,8 @@ def _spatial_feature_evidence(row, spec):
                     evidence = _spatial_text_evidence(item, spec)
                     if evidence is not None:
                         values.append(evidence)
-    text_evidence = _spatial_text_evidence(property_text(row), spec)
+    text = " ".join(public_text(row.get(key)) for key in ("title", "description", "search_text"))
+    text_evidence = _spatial_text_evidence(text, spec)
     if text_evidence is not None:
         values.append(text_evidence)
     known = set(values)
@@ -1009,7 +1023,16 @@ class LocalPropertyIndex:
         now = now or datetime.now(timezone.utc)
         ranking_query = ranking_query_text(profile)
         terms = set(lexical_tokens(ranking_query))
-        query_vector = self.embedder.encode([ranking_query])[0] if self.vectors is not None and terms else None
+        # Complex needs can be diluted in a single vector. Retrieve on the
+        # whole query plus up to four positive semantic facets in one batch.
+        # These scores only order candidates already admitted by hard filters.
+        facets = []
+        if terms:
+            for term in (profile.get("required_features", []) + profile.get("preferred_features", [])):
+                if term not in facets and len(facets) < 4:
+                    facets.append(term)
+        query_vectors = self.embedder.encode([ranking_query, *facets]) if self.vectors is not None and terms else None
+        query_vector = query_vectors[0] if query_vectors is not None else None
         eligible = []
         rejected = Counter()
         for i, row in enumerate(self.rows):
@@ -1022,6 +1045,11 @@ class LocalPropertyIndex:
             if query_vector is not None:
                 # CLI provides unit-normalized vectors.
                 dense = float(self.vectors[i] @ query_vector)
+                if facets:
+                    facet_scores = [float(self.vectors[i] @ vector) for vector in query_vectors[1:]]
+                    if any(not math.isfinite(score) for score in facet_scores):
+                        raise ValueError("nonfinite facet similarity")
+                    dense = .70 * dense + .30 * (sum(facet_scores) / len(facet_scores))
                 if not math.isfinite(dense):
                     raise ValueError("nonfinite embedding similarity")
             eligible.append((i, state, reasons, lexical, dense))
@@ -1043,7 +1071,12 @@ class LocalPropertyIndex:
                                           for term in profile.get("excluded_features", []))
             preferred_evidence_count = sum(_feature_evidence(row, term) is True
                                            for term in profile.get("preferred_features", []))
+            # Text-only sea-view claims are discovery evidence, not verified
+            # visual evidence. Prefer them to listings without such a claim.
+            suggestive_count = int(state == "review" and _VIEW_FEATURE in profile.get("required_features", [])
+                                   and _listing_view_evidence(row) is True)
             groups[state].append({"listing_key": row["listing_key"], "source_type": row.get("source_type"),
+                "suggestive_evidence_count": suggestive_count,
                 "preferred_evidence_count": preferred_evidence_count,
                 "source_group": property_source_group(row),
                 "feature_evidence_count": feature_evidence_count,
@@ -1076,7 +1109,7 @@ class LocalPropertyIndex:
                 profile.get("source_order", SOURCE_PRIORITY_ORDER))}
             group.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                       -x["feature_evidence_count"],
-                                      -x["preferred_evidence_count"],
+                                      -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
                                       -x["score"],
                                       x["price_clp"] if number(x["price_clp"]) else math.inf,
                                       x["listing_key"]))
@@ -1100,13 +1133,13 @@ class LocalPropertyIndex:
                     item["reranker_score"] = float(score)
                 head.sort(key=lambda x: (source_order.get(x["source_group"], len(source_order)),
                                          -x["feature_evidence_count"],
-                                         -x["preferred_evidence_count"],
+                                         -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
                                          -x["reranker_score"], -x["score"], x["listing_key"]))
                 reranked_keys = {item["listing_key"] for item in head}
                 remaining = [item for item in group if item["listing_key"] not in reranked_keys]
                 group[:] = sorted(head + remaining, key=lambda x: (
                     source_order.get(x["source_group"], len(source_order)),
-                    -x["feature_evidence_count"], -x["preferred_evidence_count"],
+                    -x["feature_evidence_count"], -x["preferred_evidence_count"], -x["suggestive_evidence_count"],
                     "reranker_score" not in x))
         return {"mode": "hybrid" if query_vector is not None else "lexical",
                 "reranked": self.reranker is not None and bool(terms),

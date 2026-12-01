@@ -658,3 +658,14 @@ def test_match_breakdown_separates_preferences():
     assert metrics["match_preferred_total"] == 1
     assert metrics["match_preferred_confirmed"] == 0
     assert metrics["match_percent"] < 100
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("casa venta cerca del metro y del mall, con sol de mañana", ["cercanía al metro", "cercanía a mall", "sol de mañana"]),
+    ("casa venta cerca de colegios y centros comerciales, que haya silencio", ["cercanía a colegio", "cercanía a mall", "sector tranquilo"]),
+    ("departamento venta vista al mar", ["vista al mar/playa"]),
+    ("casa venta con jardín soleado", ["jardín soleado"]),
+])
+def test_semantic_request_examples_are_explicitly_retained(query, expected):
+    parsed = parse_natural_query(query, facets())
+    assert set(expected) <= set(parsed.get("required_features", []))

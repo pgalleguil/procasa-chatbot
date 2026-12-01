@@ -544,3 +544,53 @@ def test_reranking_considers_candidates_from_second_visible_source():
 def test_dense_and_rerank_receive_expanded_inmobiliary_shorthand():
     from chatbot.local_property_search import ranking_query_text
     assert ranking_query_text({"query": "dpto 2D 2B"}) == "departamento 2 dormitorios 2 baños"
+
+
+@pytest.mark.parametrize(("term", "description", "state"), [
+    ("cercanía a mall", "A pasos del centro comercial", "compatible"),
+    ("cercanía a mall", "Mall en la comuna", "review"),
+    ("cercanía a mall", "Lejos del mall", "excluded"),
+    ("sol de mañana", "Recibe sol por la mañana", "compatible"),
+    ("sol de mañana", "Orientación oriente", "review"),
+    ("sol de mañana", "Sin sol de mañana", "excluded"),
+    ("jardín soleado", "Jardín soleado", "compatible"),
+    ("jardín soleado", "Jardín y living luminoso", "review"),
+    ("sector tranquilo", "Barrio silencioso", "compatible"),
+    ("sector tranquilo", "Edificio con aislación acústica", "review"),
+    ("sector tranquilo", "Zona muy ruidosa", "excluded"),
+])
+def test_semantic_listing_evidence_is_not_invented(term, description, state):
+    result = LocalPropertyIndex([row("a", description=description)]).search(
+        {**PROFILE, "required_features": [term]}, now=NOW)
+    assert bool(result["compatible"]) == (state == "compatible")
+    assert bool(result["review"]) == (state == "review")
+    assert bool(result["excluded"]) == (state == "excluded")
+
+
+def test_sea_view_text_discovery_stays_pending_and_ranks_above_no_claim():
+    rows = [row("no-claim", description="A pasos de la playa"),
+            row("claim", description="Vista panorámica al mar")]
+    result = LocalPropertyIndex(rows).search(
+        {**PROFILE, "required_features": ["vista al mar/playa"]}, now=NOW)
+    assert result["compatible_count"] == 0
+    assert [item["listing_key"] for item in result["review"]] == ["claim", "no-claim"]
+
+
+def test_dense_facets_are_batched_and_cannot_override_filters():
+    class Vector:
+        def __matmul__(self, other):
+            return .9
+    class Embedder:
+        def __init__(self):
+            self.calls = []
+        def encode(self, texts):
+            self.calls.append(list(texts))
+            return [Vector() for _ in texts]
+    encoder = Embedder()
+    rows = [row("good", description="Cerca del mall, barrio tranquilo"),
+            row("bad", price_clp=200_000_000, description="Cerca del mall, barrio tranquilo")]
+    result = LocalPropertyIndex(rows, encoder).search(
+        {**PROFILE, "required_features": ["cercanía a mall", "sector tranquilo"]}, now=NOW)
+    assert encoder.calls[-1][1:] == ["cercanía a mall", "sector tranquilo"]
+    assert result["compatible_count"] == 1
+    assert result["excluded"] == {"OVER_BUDGET": 1}

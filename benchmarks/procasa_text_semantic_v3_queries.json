@@ -1,0 +1,366 @@
+{
+  "version": 1,
+  "description": "Consultas sintéticas; juicios de relevancia pendientes sobre fichas reales. No son resultados.",
+  "cases": [
+    {
+      "id": "metro_sol-1",
+      "family": "metro_sol",
+      "split": "development",
+      "query": "Departamento en venta cerca del metro y con sol de mañana"
+    },
+    {
+      "id": "metro_sol-2",
+      "family": "metro_sol",
+      "split": "development",
+      "query": "Busco depto para comprar a pasos del metro, que reciba sol por la mañana"
+    },
+    {
+      "id": "metro_sol-3",
+      "family": "metro_sol",
+      "split": "development",
+      "query": "Departamento venta próximo al metro y sol matinal"
+    },
+    {
+      "id": "metro_sol-4",
+      "family": "metro_sol",
+      "split": "evaluation",
+      "query": "Depto venta cerca del metro pero sin sol de tarde"
+    },
+    {
+      "id": "metro_sol-5",
+      "family": "metro_sol",
+      "split": "evaluation",
+      "query": "Departamento venta idealmente con sol de mañana, cerca del metro"
+    },
+    {
+      "id": "metro_sol-6",
+      "family": "metro_sol",
+      "split": "evaluation",
+      "query": "Departamento venta a 5 minutos caminando del metro, con orientación oriente"
+    },
+    {
+      "id": "mar-1",
+      "family": "mar",
+      "split": "development",
+      "query": "Departamento venta con vista al mar"
+    },
+    {
+      "id": "mar-2",
+      "family": "mar",
+      "split": "development",
+      "query": "Quiero comprar un departamento desde cuya terraza se vea el océano"
+    },
+    {
+      "id": "mar-3",
+      "family": "mar",
+      "split": "development",
+      "query": "Depto venta con vista panorámica hacia la playa"
+    },
+    {
+      "id": "mar-4",
+      "family": "mar",
+      "split": "evaluation",
+      "query": "Departamento venta cerca de la playa pero sin vista al mar"
+    },
+    {
+      "id": "mar-5",
+      "family": "mar",
+      "split": "evaluation",
+      "query": "Departamento venta con vista despejada, no necesariamente al mar"
+    },
+    {
+      "id": "mar-6",
+      "family": "mar",
+      "split": "evaluation",
+      "query": "Departamento venta idealmente con vista al mar"
+    },
+    {
+      "id": "colegio_mall-1",
+      "family": "colegio_mall",
+      "split": "development",
+      "query": "Casa venta cerca de colegios y mall"
+    },
+    {
+      "id": "colegio_mall-2",
+      "family": "colegio_mall",
+      "split": "development",
+      "query": "Busco casa en venta a pasos de un colegio y de un centro comercial"
+    },
+    {
+      "id": "colegio_mall-3",
+      "family": "colegio_mall",
+      "split": "development",
+      "query": "Casa arriendo cerca del Colegio San Ignacio y del mall"
+    },
+    {
+      "id": "colegio_mall-4",
+      "family": "colegio_mall",
+      "split": "evaluation",
+      "query": "Casa venta cerca de un colegio, pero lejos de discotecas"
+    },
+    {
+      "id": "colegio_mall-5",
+      "family": "colegio_mall",
+      "split": "evaluation",
+      "query": "Casa venta cerca de escuelas, supermercados y centros comerciales"
+    },
+    {
+      "id": "colegio_mall-6",
+      "family": "colegio_mall",
+      "split": "evaluation",
+      "query": "Casa arriendo con colegio cerca e idealmente un mall"
+    },
+    {
+      "id": "silencio-1",
+      "family": "silencio",
+      "split": "development",
+      "query": "Casa venta en un barrio silencioso"
+    },
+    {
+      "id": "silencio-2",
+      "family": "silencio",
+      "split": "development",
+      "query": "Departamento venta donde haya silencio"
+    },
+    {
+      "id": "silencio-3",
+      "family": "silencio",
+      "split": "development",
+      "query": "Busco casa venta en zona tranquila, sin ruido"
+    },
+    {
+      "id": "silencio-4",
+      "family": "silencio",
+      "split": "evaluation",
+      "query": "Departamento arriendo no ruidoso, lejos de discotecas"
+    },
+    {
+      "id": "silencio-5",
+      "family": "silencio",
+      "split": "evaluation",
+      "query": "Casa venta en barrio residencial"
+    },
+    {
+      "id": "silencio-6",
+      "family": "silencio",
+      "split": "evaluation",
+      "query": "Departamento venta idealmente tranquilo, pero cerca del metro"
+    },
+    {
+      "id": "jardin-1",
+      "family": "jardin",
+      "split": "development",
+      "query": "Casa venta con jardín soleado"
+    },
+    {
+      "id": "jardin-2",
+      "family": "jardin",
+      "split": "development",
+      "query": "Casa venta con sol en el jardín"
+    },
+    {
+      "id": "jardin-3",
+      "family": "jardin",
+      "split": "development",
+      "query": "Casa venta con patio y jardín, sol de mañana"
+    },
+    {
+      "id": "jardin-4",
+      "family": "jardin",
+      "split": "evaluation",
+      "query": "Casa venta con jardín y living luminoso"
+    },
+    {
+      "id": "jardin-5",
+      "family": "jardin",
+      "split": "evaluation",
+      "query": "Casa arriendo sin jardín, con terraza"
+    },
+    {
+      "id": "jardin-6",
+      "family": "jardin",
+      "split": "evaluation",
+      "query": "Casa venta idealmente con jardín soleado"
+    },
+    {
+      "id": "cocina-1",
+      "family": "cocina",
+      "split": "development",
+      "query": "Departamento venta con cocina americana y logia"
+    },
+    {
+      "id": "cocina-2",
+      "family": "cocina",
+      "split": "development",
+      "query": "Depto venta cocina integrada al living"
+    },
+    {
+      "id": "cocina-3",
+      "family": "cocina",
+      "split": "development",
+      "query": "Casa venta cocina cerrada e independiente"
+    },
+    {
+      "id": "cocina-4",
+      "family": "cocina",
+      "split": "evaluation",
+      "query": "Casa venta sin cocina americana"
+    },
+    {
+      "id": "cocina-5",
+      "family": "cocina",
+      "split": "evaluation",
+      "query": "Departamento venta con espacio para teletrabajo y cocina abierta"
+    },
+    {
+      "id": "cocina-6",
+      "family": "cocina",
+      "split": "evaluation",
+      "query": "Casa venta pieza de servicio y walk-in closet"
+    },
+    {
+      "id": "combinadas-1",
+      "family": "combinadas",
+      "split": "development",
+      "query": "Departamento venta Ñuñoa 2D 2B hasta UF 6000 cerca del metro y silencioso"
+    },
+    {
+      "id": "combinadas-2",
+      "family": "combinadas",
+      "split": "development",
+      "query": "Casa venta Maipú hasta 150 MM con jardín soleado cerca de colegio"
+    },
+    {
+      "id": "combinadas-3",
+      "family": "combinadas",
+      "split": "development",
+      "query": "Casa arriendo Las Condes hasta $1200000 cerca de colegio y mall"
+    },
+    {
+      "id": "combinadas-4",
+      "family": "combinadas",
+      "split": "evaluation",
+      "query": "Departamento venta Viña del Mar hasta UF 5000 con vista al mar"
+    },
+    {
+      "id": "combinadas-5",
+      "family": "combinadas",
+      "split": "evaluation",
+      "query": "Departamento venta hasta 97 millones con terraza y cocina integrada"
+    },
+    {
+      "id": "combinadas-6",
+      "family": "combinadas",
+      "split": "evaluation",
+      "query": "Casa venta 3 dormitorios, sin piscina y con terraza"
+    },
+    {
+      "id": "adversarias-1",
+      "family": "adversarias",
+      "split": "development",
+      "query": "Departamento venta hasta 3 dormitorios, hasta 150 MM"
+    },
+    {
+      "id": "adversarias-2",
+      "family": "adversarias",
+      "split": "development",
+      "query": "Casa venta hasta 80 m2 útiles, hasta 120 millones"
+    },
+    {
+      "id": "adversarias-3",
+      "family": "adversarias",
+      "split": "development",
+      "query": "Casa venta sin estacionamiento ni bodega"
+    },
+    {
+      "id": "adversarias-4",
+      "family": "adversarias",
+      "split": "evaluation",
+      "query": "Departamento venta con vista al mar, no basta estar cerca de la playa"
+    },
+    {
+      "id": "adversarias-5",
+      "family": "adversarias",
+      "split": "evaluation",
+      "query": "Casa venta cerca del metro pero lejos de bares"
+    },
+    {
+      "id": "adversarias-6",
+      "family": "adversarias",
+      "split": "evaluation",
+      "query": "Casa venta idealmente terraza, con patio"
+    },
+    {
+      "id": "parafrasis-1",
+      "family": "parafrasis",
+      "split": "development",
+      "query": "Casa venta en un entorno calmado con mucho silencio"
+    },
+    {
+      "id": "parafrasis-2",
+      "family": "parafrasis",
+      "split": "development",
+      "query": "Departamento venta con mucha luz natural y cerca del metro"
+    },
+    {
+      "id": "parafrasis-3",
+      "family": "parafrasis",
+      "split": "development",
+      "query": "Casa venta con jardín que recibe sol"
+    },
+    {
+      "id": "parafrasis-4",
+      "family": "parafrasis",
+      "split": "evaluation",
+      "query": "Departamento venta a pocas cuadras de un centro comercial"
+    },
+    {
+      "id": "parafrasis-5",
+      "family": "parafrasis",
+      "split": "evaluation",
+      "query": "Casa venta próxima a establecimientos educacionales"
+    },
+    {
+      "id": "parafrasis-6",
+      "family": "parafrasis",
+      "split": "evaluation",
+      "query": "Departamento venta con visual hacia el océano"
+    },
+    {
+      "id": "control-1",
+      "family": "control",
+      "split": "development",
+      "query": "Casa venta Maipú hasta $100000000 3 dormitorios"
+    },
+    {
+      "id": "control-2",
+      "family": "control",
+      "split": "development",
+      "query": "Departamento arriendo Ñuñoa hasta $600000 2 dormitorios"
+    },
+    {
+      "id": "control-3",
+      "family": "control",
+      "split": "development",
+      "query": "Casa venta 100 m2 totales y 70 m2 útiles"
+    },
+    {
+      "id": "control-4",
+      "family": "control",
+      "split": "evaluation",
+      "query": "Departamento venta hasta UF 6000, exactamente 2 baños"
+    },
+    {
+      "id": "control-5",
+      "family": "control",
+      "split": "evaluation",
+      "query": "Casa venta con piscina, sin bodega"
+    },
+    {
+      "id": "control-6",
+      "family": "control",
+      "split": "evaluation",
+      "query": "Departamento venta idealmente con estacionamiento"
+    }
+  ]
+}

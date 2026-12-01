@@ -548,3 +548,43 @@ def test_temporary_rejection_not_overridden_by_stale_property_decline():
     customer = turn("customer", "Hola, por el momento no", "reply")
     result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer], [], [], {"intent": "PROPERTY_DECLINED"})
     assert result["commercial_situation"] == "CONTACTO_RECHAZADO"
+
+
+def test_v5_search_ready_uses_only_evidenced_criteria():
+    from chatbot.executive_conversation_intelligence import _search_action_readiness
+    summary = {"search": {"operation": "VENTA", "comunas": ["Maipú"],
+                           "property_types": ["CASA"], "max_price_clp": 97000000,
+                           "bedrooms": 4},
+               "field_evidence": {"DEMAND": {
+                   "operation": {"source": "original_listing"},
+                   **{key: {"status": "confirmed", "provider_message_id": key}
+                      for key in ("comunas", "property_types", "max_price_clp")}
+               }}}
+    result = _search_action_readiness(summary, [(None, "EXECUTIVE", "SEARCH_UPDATED", "m1")])
+    assert result["status"] == "READY_FOR_ADMIN_REVIEW"
+    assert result["criteria"]["max_price_clp"] == 97000000
+    assert "bedrooms" not in result["criteria"]
+    assert result["operation_from_original_listing"]
+    assert result["draft_questions"] == []
+    assert result["execution_authorized"] is False
+
+
+def test_v5_search_incomplete_prioritizes_at_most_two_questions():
+    from chatbot.executive_conversation_intelligence import _search_action_readiness
+    result = _search_action_readiness({}, [(None, "OFFICE", "ASK_ALTERNATIVES", "m1")])
+    assert result["status"] == "NEEDS_CLARIFICATION"
+    assert len(result["draft_questions"]) == 2
+    assert set(result["missing_fields"]) == {"operation", "location", "property_type", "budget"}
+    assert result["execution_authorized"] is False
+
+
+def test_v5_portal_only_or_operation_conflict_does_not_draft_outreach():
+    from chatbot.executive_conversation_intelligence import _search_action_readiness
+    for obs, mismatch in [
+        ([(None, "PORTAL", "CRITERIOS_PORTAL", "p1")], False),
+        ([(None, "EXECUTIVE", "SEARCH_UPDATED", "m1")], True),
+    ]:
+        result = _search_action_readiness({}, obs, mismatch=mismatch)
+        assert result["status"] == "MANUAL_REVIEW"
+        assert result["draft_questions"] == []
+        assert result["execution_authorized"] is False

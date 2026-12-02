@@ -97,3 +97,29 @@ def test_uaf_catalog_uses_latest_public_release_without_rut_values():
     assert "al_30.06.2026.xlsx" in metadata["sources"]["uaf"]
     assert metadata["uaf_business_names_added"]==197
     assert not any(re.search(r"\b\d{7,}-[\dkK]\b", str(name)) for name in catalog["brands"])
+
+
+@pytest.mark.parametrize("rail_at_root", [True, False])
+def test_attributed_seven_ads_with_empty_communes_survive_flattening(rail_at_root):
+    # Regression for a real failure shape, with synthetic identifiers and name.
+    # The existing card titles include location text but structured comuna is empty.
+    current_id = "90000000"
+    ids = [str(90000000 + i) for i in range(1, 8)]
+    rail = {"status": "extracted", "publisher_name": "Persona de Prueba",
+            "publisher_profile_id": "90000001", "heading_text": "Más anuncios de Persona de Prueba",
+            "listing_ids": ids, "real_estate_listing_ids": ids,
+            "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
+            "real_estate_listing_cards": [{"listing_id": i, "title": "Departamento Santiago", "comuna": ""} for i in ids]}
+    row = ad(listing_id=current_id, seller_profile_id="90000001",
+             publicador_visible="Persona de Prueba", comuna="Maipú",
+             description="Honorarios de corretaje: 2% más impuestos.")
+    row["details"] = {"publisher_more_ads": rail}
+    if rail_at_root:
+        row["publisher_more_ads"] = rail
+    else:
+        row["publisher_more_ads"] = {"status": "extracted", "real_estate_listing_count": 7}
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden for attributed ads"))[0]
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == MULTIPLE
+    assert result["deepseek_call_executed"] is False
+    assert result["distinct_property_metadata_incomplete"] is True

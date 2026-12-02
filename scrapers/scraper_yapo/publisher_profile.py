@@ -362,6 +362,7 @@ def enrich_batch_publisher_profiles(
     config: Any,
     *,
     batch_id: str,
+    skip_known_identity: bool = False,
 ) -> dict[str, Any]:
     """Cache one profile lookup per exact ID and attach the observed scope to each listing."""
     groups: dict[str, list[int]] = defaultdict(list)
@@ -384,7 +385,13 @@ def enrich_batch_publisher_profiles(
         )
         return (-audit_priority, -uncertain, -len(indexes), profile_id)
 
-    ordered = sorted(groups, key=profile_priority)
+    resolved_identity = set()
+    if skip_known_identity:
+        from .operational_classifier import identity_gate
+        for profile_id, indexes in groups.items():
+            if all(identity_gate({**(records[i].get("details") or {}), **{k: v for k, v in records[i].items() if k != "details" and v not in (None, "", [], {})}}) for i in indexes):
+                resolved_identity.add(profile_id)
+    ordered = sorted(set(groups) - resolved_identity, key=profile_priority)
     cache: dict[str, dict[str, Any]] = {}
     looked_up = 0
     attempted = 0
@@ -460,6 +467,7 @@ def enrich_batch_publisher_profiles(
                 record["details"]["publisher_profile_context"] = dict(record["publisher_profile_context"])
     return {
         "distinct_seller_profile_ids": len(groups),
+        "profiles_skipped_decisive_identity": len(resolved_identity),
         "profile_requests_attempted": attempted,
         "profile_requests_failed": failed,
         "profile_requests_skipped_after_block": skipped_after_block,

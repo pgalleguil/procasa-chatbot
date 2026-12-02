@@ -110,7 +110,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         payload["operational_collection_hold"] = True
         payload["manual_review_required"] = True
         payload["mongo_write_executed"] = False
-        payload = store._sanitize_payload(payload)
+        # Keep verified local evidence in staging; compact only once inside
+        # upsert_listing. Premature compaction removed html_path, which the
+        # partial persistence gate requires, and discarded seller rail IDs.
         store._yapo_identity_query(payload)
         staged_payloads.append(payload)
         counts["staged_candidates"] += 1

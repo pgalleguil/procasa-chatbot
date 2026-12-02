@@ -92,6 +92,7 @@ function render(s){
   const phase=order.indexOf(s.stage);
   Array.from($("stages").children).forEach((el,i)=>{el.className=i===phase?"active":i<phase?"past":"";});
   let done=null,total=null;
+  if(s.stage==="discovery"&&s.scope_total){done=Number(s.scope_page||0);total=s.scope_total;}
   if(s.stage==="details"){done=Number(s.done||0);total=s.total;}
   if(s.stage==="classification"){done=Number(s.classification_done||0);total=s.classification_total;}
   if(s.stage==="storage"){done=Number(s.writes||0);total=s.storage_total;}
@@ -100,7 +101,7 @@ function render(s){
   if(total>0&&done!==null){
     const pct=Math.min(100,Math.max(0,100*done/total));
     $("progress").value=pct;show("percent",pct.toFixed(1)+"%");
-    show("progressNote",fmt(done)+" / "+fmt(total)+(!active&&s.status!=="complete"?" fichas procesadas antes de finalizar":" de esta etapa"));
+    show("progressNote",fmt(done)+" / "+fmt(total)+(s.stage==="discovery"?" páginas del alcance "+s.scope_index+" / "+s.scope_count:!active&&s.status!=="complete"?" fichas procesadas antes de finalizar":" de esta etapa"));
   }else if(active){$("progress").removeAttribute("value");show("percent","—");
     show("progressNote",s.stage==="discovery"?"Paginación en curso; total aún no confirmado.":"Etapa en curso; duración variable.");
   }else{$("progress").value=0;show("percent","—");show("progressNote",s.status==="incomplete"?"La ejecución quedó incompleta. Consulta las cifras verificadas.":"Sin una etapa activa.");}
@@ -108,7 +109,8 @@ function render(s){
   let rate=active&&s.stage==="details"&&s.stage_elapsed>=10&&done>=3?done/s.stage_elapsed:0;
   show("speed",rate?(rate*60).toFixed(1):"—");
   show("eta",rate&&total>done?duration((total-done)/rate):"—");
-  for(const key of ["pages","found","done","writes","inserted","matched"])show(key,fmt(s[key]));
+  for(const key of ["pages","found","done","writes","inserted","matched","proxy_requests"])show(key,fmt(s[key]));
+  show("pending",s.pending===undefined?"—":fmt(s.pending));
   if(s.total!==undefined)show("done",fmt(s.done)+" / "+fmt(s.total));
   $("classes").replaceChildren();
   for(const [key,label] of Object.entries(classes)){

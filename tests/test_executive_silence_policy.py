@@ -1085,10 +1085,21 @@ def test_verified_followup_copy_adds_trusted_metadata_and_closes_third(monkeypat
              text=body, executive_name="Mariela Arriagada")
              for i, body in enumerate(bodies, 1)]
     assert len(set(texts)) == 3
-    assert all("Su contacto en PROCASA: Mariela Arriagada." in t for t in texts)
-    assert all(t.endswith("https://www.procasa.cl/6280") for t in texts)
+    assert texts[:2] == list(bodies[:2])
+    assert texts[2].startswith(bodies[2])
+    assert all("Su contacto en PROCASA" not in t and "Mariela Arriagada" not in t for t in texts)
+    assert all("https://" not in t and "procasa.cl" not in t for t in texts)
     assert "no insistiremos" not in texts[0] and "no insistiremos" not in texts[1]
     assert "no insistiremos" in texts[2]
+    import pytest
+    for bad in (
+        "¿Sigue buscando? Su contacto en PROCASA: Mariela Arriagada.",
+        "Mariela Arriagada, ¿sigue buscando departamento?",
+        "¿Sigue buscando? https://www.procasa.cl/6280",
+    ):
+        with pytest.raises(ValueError):
+            llm.finalize_followup_copy(None, lead, anchor, attempt=1,
+                text=bad, executive_name="Mariela Arriagada")
     assert llm.finalize_followup_copy(None, lead, anchor, attempt=1,
              text=bodies[0], executive_name=None) is None
     assert llm.finalize_followup_copy(None, lead,

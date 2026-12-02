@@ -87,6 +87,11 @@ def _legacy_assignment_eligibility(doc: dict[str, Any]) -> tuple[bool, list[str]
     cls = doc.get("classification") or {}
     gestion = doc.get("gestion") or {}
     reasons: list[str] = []
+    if str(doc.get("source_portal") or doc.get("origen") or "").lower() == "yapo":
+        if doc.get("operational_collection_hold") is True:
+            reasons.append("yapo_operational_collection_hold")
+        if str(doc.get("availability_status") or "").upper() == "DESACTIVADO":
+            reasons.append("yapo_listing_deactivated")
     state = normalize_classification_state(cls.get("state") or cls.get("final_state"))
     hard_broker_signal = detect_hard_broker_signal(doc, extracted=doc)
     toctoc_id_type = _toctoc_id_type(doc)

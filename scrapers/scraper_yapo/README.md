@@ -119,3 +119,19 @@ python run_owner_hunt.py run-full --start-url "https://www.yapo.cl/..." --until-
 python run_owner_hunt.py export --batch-id owner_hunt_20260708_001
 python verify_clean_owner_hunt.py
 ```
+
+
+## Panel web local (Windows)
+
+- Hacer doble clic en `scrapers/scraper_yapo/Abrir_Scraper_Yapo.cmd`.
+- El lanzador utiliza el entorno definido en `YAPO_PYTHON`, luego .venv/venv del repositorio, luego Python del PATH. Debe ser el entorno ya instalado para el scraper.
+- Para crear un acceso directo en el escritorio: `powershell -NoProfile -File scrapers/scraper_yapo/Instalar_Acceso_Directo.ps1`.
+- Se abre `http://127.0.0.1:8766/`. No se expone en red ni requiere instalar FastAPI, Node, Tkinter o desplegar en Render.
+- Dejar el servidor local abierto mientras se ejecuta. Una sola búsqueda por servidor. No ejecutar simultáneamente el CLI/Tkinter de otro proceso.
+- Validación sin escritura seleccionada por defecto. Desmarcar únicamente después de validar la integración, confirmar acceso autorizado y comprender que las fichas se guardan bajo retención de revisión.
+- Comunas separadas por comas; rangos opcionales de dormitorios, baños, estacionamientos, superficie construida y total; términos de inclusión (todos) y exclusión (cualquiera). No se infiere superficie construida desde superficie útil. Datos faltantes quedan pendientes.
+- Dormitorios utiliza URL nativa solo en los rangos compatibles; los demás filtros avanzados se verifican en detalle, sin fabricar parámetros de Yapo.
+- El progreso utiliza eventos reales de páginas, fichas, perfiles, clasificación y persistencia. El ETA se calcula durante extracción cuando existe muestra de ritmo; no se inventa un total global para fases de duración variable.
+- Detener solicita parada cooperativa en el próximo evento seguro; se conservan checkpoints, aunque una detención manual puede ocurrir antes de la persistencia. No se reintenta automáticamente un bloqueo del portal.
+- El historial permite reanudar lotes con manifiesto compatible. Los HTML y reportes individuales permanecen locales; el HTML de `web_ui` es código fuente de la aplicación, no HTML descargado de Yapo.
+- Validar con `python -m pytest scrapers/scraper_yapo/tests/test_web_local.py` y la suite completa. Comprobar en Windows con el entorno real, sin lanzar nuevas consultas si el acceso sigue bloqueado.

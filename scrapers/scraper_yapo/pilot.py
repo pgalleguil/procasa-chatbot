@@ -493,6 +493,13 @@ def validate_listing_filters(
             }
             reasons.append(f"{name}_out_of_range")
 
+    try:
+        from .detail_filters import check_detail_filters
+    except ImportError:
+        from detail_filters import check_detail_filters
+    extra = check_detail_filters(getattr(search, "detail_filters", {}), extracted, _lookup_numeric)
+    checks.update(extra)
+    reasons.extend(key + "_" + value["status"] for key, value in extra.items() if value["status"] != "pasa")
     statuses = {item["status"] for item in checks.values()}
     if "fuera_de_filtro" in statuses:
         result = "FUERA_DE_FILTRO"
@@ -1111,10 +1118,15 @@ def run_search(
             if phase == "preliminary":
                 notify_progress({
                     "phase": "processing",
+                    "stage": "details",
                     "pages_visited": summary.get("pages_visited", 0),
+                    "pages": summary.get("pages_visited", 0),
                     "properties_discovered": summary.get("ads_discovered_unique", 0),
+                    "found": summary.get("ads_discovered_unique", 0),
                     "processed": len(records_out),
+                    "done": len(records_out),
                     "total": summary.get("records_selected_for_processing", 0),
+                    "proxy_requests": summary.get("proxy_requests", 0),
                     "errors": len(summary.get("errors_or_blocks") or []),
                 })
         except Exception as exc:
@@ -1160,6 +1172,7 @@ def run_search(
             progress_callback=progress_callback,
             should_stop=should_stop,
             **({"force_refresh": True} if fresh_detail_only else {}),
+            **({"progress_callback": progress_callback} if progress_callback else {}),
         )
     except Exception as exc:
         discovered = []
@@ -1385,10 +1398,15 @@ def run_search(
     summary["records_selected_for_processing"] = len(new_records)
     notify_progress({
         "phase": "selected",
+        "stage": "details",
         "pages_visited": summary.get("pages_visited", 0),
+        "pages": summary.get("pages_visited", 0),
         "properties_discovered": len(unique),
+        "found": len(unique),
         "processed": 0,
+        "done": 0,
         "total": len(new_records),
+        "proxy_requests": summary.get("proxy_requests", 0),
         "errors": len(summary.get("errors_or_blocks") or []),
     })
 
@@ -1819,6 +1837,8 @@ def run_search(
     commercial_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
     owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}
     summary["publisher_history_metrics"] = {"status": "not_requested", "profiles": 0, "matched_profiles": 0}
+    if progress_callback:
+        progress_callback({"stage": "profiles", "proxy_requests": summary["proxy_requests"]})
     profile_ids = sorted({str(row.get("seller_profile_id") or "") for row in records_out
                           if str(row.get("seller_profile_id") or "").isdigit()
                           and row.get("html_validation_status") == "OK"})
@@ -1853,6 +1873,8 @@ def run_search(
     if profile_metrics.get("stopped_on_profile_block"):
         summary["portal_blocked_count"] += 1
         summary["stopped_on_portal_block"] = True
+    if progress_callback:
+        progress_callback({"stage": "classification", "classification_total": len(records_out), "classification_done": 0})
     _reclassify_batch_by_exact_profile(records_out)
     for item in records_out:
         emit_staging_checkpoint(item, "final")

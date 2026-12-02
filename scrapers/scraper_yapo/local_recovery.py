@@ -63,10 +63,13 @@ def read_checkpoint(path: Path) -> list[dict[str, Any]]:
 
 def scope_key(search) -> dict[str, Any]:
     scope = search.to_dict()
-    return {k: scope.get(k) for k in ("region_slug", "communes", "operation", "property_type",
+    result = {k: scope.get(k) for k in ("region_slug", "communes", "operation", "property_type",
                                      "price_min", "price_max", "price_currency",
                                      "bedrooms_min", "bedrooms_max", "bathrooms_min", "bathrooms_max",
                                      "surface_min_m2", "surface_max_m2")}
+    if scope.get("detail_filters"):
+        result["detail_filters"] = scope["detail_filters"]
+    return result
 
 
 def reuse_verified_record(row: dict[str, Any], saved: dict[str, Any], search, config):

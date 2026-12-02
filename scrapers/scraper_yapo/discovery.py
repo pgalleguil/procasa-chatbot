@@ -696,7 +696,7 @@ def discover_listing_urls(
     if not start_urls:
         start_urls = build_default_start_urls(config)
 
-    for start_url in start_urls:
+    for scope_index, start_url in enumerate(start_urls, 1):
         current_url = _normalize_url(start_url)
         if urlparse(current_url).hostname not in {"www.yapo.cl", "yapo.cl"}:
             report["pagination_complete"] = False
@@ -836,6 +836,17 @@ def discover_listing_urls(
                 page_new += 1
             report["pages"].append({"page_number": page_number, "url": current_url, "status": "complete" if page_records else "empty", "listing_count": len(page_records), "duplicate_count": duplicate_count, "new_count": page_new, "anchors_total": anchors_total, "filter_validation": filter_validation, "html_path": str(download.html_path), "selection_truncated": bool(report["selection_truncated"])})
             emit_page_progress(str(report["pages"][-1]["status"]))
+            if progress_callback:
+                _, known_total, _ = _pagination_metadata(BeautifulSoup(download.html, "html.parser"), download.html)
+                progress_callback({
+                    "phase": "discovery", "stage": "discovery",
+                    "pages": len(report["pages"]), "pages_visited": len(report["pages"]),
+                    "found": len(discovered), "properties_discovered": len(discovered),
+                    "proxy_requests": report["proxy_requests"],
+                    "scope_index": scope_index, "scope_count": len(start_urls),
+                    "scope_page": page_number,
+                    "scope_total": known_total if known_total and known_total >= page_number else None,
+                })
             next_url, terminal_verified, evidence = _pagination_state(download.html, current_url)
             report["pages"][-1]["pagination_evidence"] = evidence
             if next_url:

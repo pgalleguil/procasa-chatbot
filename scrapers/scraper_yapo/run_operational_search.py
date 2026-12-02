@@ -63,14 +63,27 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     staged_payloads: list[dict[str, Any]] = []
     written_listing_ids: list[str] = []
 
+    detail_done = 0
+    classification_counts: dict[str, int] = {}
+    def progress(event):
+        if progress_callback:
+            progress_callback(event)
+
     def checkpoint(record: dict[str, Any], phase: str) -> None:
+        nonlocal detail_done
         # Persist local recovery evidence before touching Mongo. Do not write
         # preliminary classification: the batch correlation is not finished.
         with journal.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
         if phase != "final":
+            detail_done += 1
+            progress({"phase": "processing", "stage": "details", "done": detail_done,
+                      "total": summary.get("records_selected_for_processing", 0)})
             return
         counts["final_records"] += 1
+        state = (record.get("classification") or {}).get("state") or "PENDIENTE"
+        classification_counts[state] = classification_counts.get(state, 0) + 1
+        progress({"stage": "classification", "classification_done": counts["final_records"], "classes": dict(classification_counts)})
         classification = record.get("classification") or {}
         if classification.get("state") == "AD_REMOVED" or record.get("scrape_stage") == "ad_removed":
             if record.get("html_validation_status") == "LISTING_REMOVED" and not record.get("needs_rescrape"):
@@ -106,9 +119,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
-            progress_callback=progress_callback,
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
             **({"resume_records": recovered} if resume else {}),
+            **({"progress_callback": progress} if progress_callback else {}),
         )
     except Exception as exc:
         summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
@@ -166,6 +179,7 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             "incomplete_batch_verified_records_only" if partial_write_allowed
             else "incomplete_or_unverified_batch_no_writes"
         )
+    progress({"stage": "storage", "storage_total": len(staged_payloads) if not dry_run else 0, "writes": 0, "inserted": 0, "matched": 0})
     if (ready_for_persistence or partial_write_allowed) and not dry_run:
         for payload in staged_payloads:
             try:
@@ -196,20 +210,15 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                 counts["matched"] += int(result.get("matched_count") or 0)
                 counts["modified"] += int(result.get("modified_count") or 0)
                 written_listing_ids.append(str(payload.get("listing_id") or ""))
-                if progress_callback is not None:
-                    try:
-                        progress_callback({
-                            "phase": "persistence",
-                            "mongo_saved": counts["writes"],
-                            "mongo_inserted": counts["inserted"],
-                            "mongo_matched": counts["matched"],
-                            "mongo_modified": counts["modified"],
-                            "processed": counts["final_records"],
-                            "total": expected,
-                            "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
-                        })
-                    except Exception:
-                        pass
+                progress({
+                    "phase": "persistence", "stage": "storage",
+                    "mongo_saved": counts["writes"], "writes": counts["writes"],
+                    "mongo_inserted": counts["inserted"], "inserted": counts["inserted"],
+                    "mongo_matched": counts["matched"], "matched": counts["matched"],
+                    "mongo_modified": counts["modified"], "modified": counts["modified"],
+                    "processed": counts["final_records"], "total": expected,
+                    "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+                })
             except Exception as exc:
                 counts["write_errors"] += 1
                 errors.append({"listing_id": str(payload.get("listing_id") or ""), "error_type": type(exc).__name__})
@@ -264,6 +273,16 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     )
     path = out / f"yapo_operational_{batch}_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    end_stage = "stopped" if summary.get("stopped_by_user") else "finished"
+    progress({"stage": end_stage, "complete": summary["operational_complete"],
+              "blocked": bool(summary.get("stopped_on_portal_block")),
+              "block_reason": summary.get("portal_block_reason") or "",
+              "pages": summary.get("pages_visited", 0), "found": expected,
+              "writes": counts["writes"], "inserted": counts["inserted"],
+              "matched": counts["matched"],
+              "pending": counts["pending"] + counts["unaccounted"],
+              "outside": counts["outside_filter"], "removed": counts["removed"],
+              "classes": classification_counts, "dry_run": dry_run})
     return summary
 
 
@@ -281,16 +300,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
     parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
     parser.add_argument("--stop-file", default="", help="Archivo local de cancelación cooperativa.")
+    parser.add_argument("--dormitorios-min")
+    parser.add_argument("--dormitorios-max")
+    parser.add_argument("--detail-filters-json", default="{}")
+    parser.add_argument("--progress-json", action="store_true")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
         property_type=args.tipo, price_min=args.precio_min, price_max=args.precio_max,
         price_currency=args.moneda, output_dir=args.output_dir, batch_id=args.batch_id, live=True,
+        bedrooms_min=args.dormitorios_min, bedrooms_max=args.dormitorios_max,
+        detail_filters=json.loads(args.detail_filters_json),
     )
     if args.resume and not args.batch_id:
         parser.error("--resume requiere --batch-id del lote anterior")
     def progress(event: dict[str, Any]) -> None:
-        print(json.dumps({"event": "yapo_progress", **event}, ensure_ascii=False), flush=True)
+        if not args.progress_json:
+            return
+        clean = dict(event)
+        if not clean.get("stage"):
+            clean["stage"] = {
+                "discovery": "discovery", "processing": "details", "selected": "details",
+                "persistence": "storage", "classification": "classification",
+            }.get(str(clean.get("phase") or ""), "details")
+        clean.setdefault("pages", clean.get("pages_visited", 0))
+        clean.setdefault("found", clean.get("properties_discovered", 0))
+        clean.setdefault("done", clean.get("processed", 0))
+        clean.setdefault("writes", clean.get("mongo_saved", 0))
+        clean.setdefault("inserted", clean.get("mongo_inserted", 0))
+        clean.setdefault("matched", clean.get("mongo_matched", 0))
+        if "classification_counts" in clean and "classes" not in clean:
+            clean["classes"] = clean["classification_counts"]
+        print("YAPO_PROGRESS " + json.dumps(clean, ensure_ascii=False), flush=True)
     summary = run_operational_search(
         search, AppConfig(), dry_run=args.dry_run, resume=args.resume,
         stop_file=Path(args.stop_file) if args.stop_file else None,

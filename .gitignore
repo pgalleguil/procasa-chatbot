@@ -119,3 +119,17 @@ scrapers/scraper_yapo/data/*
 scrapers/scraper_yapo/tests/*
 !scrapers/scraper_yapo/tests/test_classification_pipeline.py
 !tests/test_commercial_intake_property_context.py
+
+# Yapo runtime data — LOCAL ONLY (never publish scraped HTML or individual records)
+/scrapers/scraper_yapo/html_dumps/
+/scrapers/scraper_yapo/reports/
+/scrapers/scraper_yapo/local_runtime/
+**/yapo_operational_*_checkpoint.jsonl
+**/yapo_search_*_records.json
+**/yapo_search_*_records.csv
+**/yapo_operational_*_manifest.json
+**/yapo_offline_*_records.json
+**/yapo_offline_*_review.csv
+# Source tests, not runtime artifacts
+!scrapers/scraper_yapo/tests/test_operational_search.py
+!scrapers/scraper_yapo/tests/test_local_recovery.py

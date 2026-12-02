@@ -142,7 +142,7 @@ def _amount(value, currency):
 
 
 def _price(doc, property_data, operation):
-    """Both currencies, preserving the published amount and labeling references."""
+    """Both currencies, preserving the published amount and available stored equivalents."""
     if operation not in ("Venta", "Arriendo"):
         return "No informado"
     ops = property_data.get("tipo_operacion") or {}
@@ -162,12 +162,8 @@ def _price(doc, property_data, operation):
         price = published.get(currency)
         if not price:
             price = _amount(data.get(key), currency)
-            if price:
-                price += " (ref)"
-            elif not published and not data:
+            if not price and not published and not data:
                 price = _amount(prospect.get(key) or doc.get(key), currency)
-                if price:
-                    price += " (ref lead)"
         if price:
             amounts.append(price)
     return " | ".join(amounts) or "No informado"

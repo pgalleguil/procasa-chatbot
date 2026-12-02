@@ -493,6 +493,10 @@ def validate_listing_filters(
             }
             reasons.append(f"{name}_out_of_range")
 
+    from .detail_filters import check_detail_filters
+    extra = check_detail_filters(search.detail_filters, extracted, _lookup_numeric)
+    checks.update(extra)
+    reasons.extend(key + "_" + value["status"] for key, value in extra.items() if value["status"] != "pasa")
     statuses = {item["status"] for item in checks.values()}
     if "fuera_de_filtro" in statuses:
         result = "FUERA_DE_FILTRO"

@@ -91,6 +91,9 @@ def record_office_visit(db, *, claimed, generation_id):
     alert = {"opportunity_id": oid, "source": "office_chatbot",
              "conversation_id": lead["conversation_id"], "status": "waiting_property",
              "source_provider_ids": [str(x["provider_id"]) for x in snapshots],
+             "request_received_at": max((x.get("received_at") for x in snapshots
+                                         if isinstance(x.get("received_at"), datetime)),
+                                        default=datetime.now(timezone.utc)),
              "queued_at": datetime.now(timezone.utc)}
     result = db["leads"].update_one(
         {**lead_filter, "_id": lead["_id"], FIELD + ".opportunity_id": {"$ne": oid}},
@@ -113,6 +116,10 @@ def bind_office_visits(db, *, lead, event):
     if (not conversation or not cycle or not owner or code != _property_code(lead)
             or str(event.get("assignment_cycle_id") or "") != cycle):
         return
+    provider_id = str(event.get("source_inbound_provider_id") or "")
+    received = event.get("received_at")
+    if not provider_id or not isinstance(received, datetime):
+        return
     # Current intake may be the later message that supplies a previously
     # missing property; keep the request in the same conversation.
     db["leads"].update_one(
@@ -127,20 +134,24 @@ def bind_office_visits(db, *, lead, event):
                   FIELD + ".$[visit].owner_id": owner}},
         array_filters=[{"visit.source": "office_chatbot",
                         "visit.conversation_id": conversation,
-                        "visit.status": "waiting_property"}],
+                        "visit.status": "waiting_property", "$or": [
+                            {"visit.source_provider_ids": provider_id},
+                            {"visit.request_received_at": {"$lte": received}},
+                        ]}],
     )
 
 
 def _reserve_shared(db, doc):
-    """One notification per conversation/property across office/executive.
+    """One notification per canonical lead/property across office/executive.
 
     Reservation before provider I/O survives crashes and concurrent workers.
     """
     code = _property_code(doc)
-    conversation = str(doc.get("conversation_id") or "")
-    if not code or not conversation:
+    if not code:
         return False
-    identity = sha256(f"{doc['_id']}:{conversation}:{code}".encode()).hexdigest()
+    # A manual/email lead may have no office conversation id. Canonical lead
+    # id is the shared identity across both ingress paths.
+    identity = sha256(f"{doc['_id']}:{code}".encode()).hexdigest()
     try:
         db["crm_visit_admin_delivery_keys"].insert_one(
             {"_id": identity, "lead_id": doc["_id"], "property_code": code,

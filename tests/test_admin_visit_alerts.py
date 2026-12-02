@@ -231,14 +231,12 @@ def test_cross_channel_deduplication_is_shared_even_without_conversation():
     db = MagicMock()
     doc = lead()
     keys = db["crm_visit_admin_delivery_keys"]
-    keys.update_one.return_value.modified_count = 0
-    keys.update_one.return_value.upserted_id = "key"
     assert alerts._reserve_shared(db, doc, OID)
-    first = keys.update_one.call_args.args[0]["_id"]
+    first = keys.insert_one.call_args.args[0]["_id"]
     doc["conversation_id"] = "conv"
-    keys.update_one.side_effect = DuplicateKeyError("duplicate")
+    keys.insert_one.side_effect = DuplicateKeyError("duplicate")
     assert not alerts._reserve_shared(db, doc, OID)
-    assert keys.update_one.call_args.args[0]["_id"] == first
+    assert keys.insert_one.call_args.args[0]["_id"] == first
 
 
 @pytest.mark.asyncio

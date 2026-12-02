@@ -28,7 +28,8 @@ BATCH = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 SAFE_EVENT = {"stage", "pages", "found", "total", "done", "proxy_requests",
               "classification_total", "classification_done", "classes", "storage_total",
               "writes", "inserted", "matched", "modified", "complete", "blocked",
-              "block_reason", "pending", "outside", "removed", "dry_run"}
+              "block_reason", "pending", "outside", "removed", "dry_run",
+              "scope_index", "scope_count", "scope_page", "scope_total"}
 
 
 def parse_request(body):

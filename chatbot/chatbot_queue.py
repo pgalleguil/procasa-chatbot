@@ -850,6 +850,14 @@ async def process_one_batch(db, *, worker_id, llm, sender, now=None):
         text = claimed["combined_text"]
         regenerations += 1
 
+    # Administrative visit notification is independent of bot/provider delivery.
+    try:
+        from .admin_visit_alerts import record_office_visit
+        await asyncio.to_thread(record_office_visit, db, claimed=claimed,
+                                generation_id=generation_id)
+    except Exception as exc:
+        logger.warning("ADMIN_VISIT_ALERT office_queue_error=%s", type(exc).__name__)
+
     # Commercial work is a separate durable state machine. It observes the
     # verified inbound snapshot, but cannot reuse or block chatbot delivery.
     try:

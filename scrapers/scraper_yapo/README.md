@@ -2,6 +2,22 @@
 
 Este proyecto reconstruye el flujo owner-hunt de Yapo.cl dentro de la carpeta raíz `scraper/`.
 
+## Búsqueda operativa exhaustiva
+
+El punto de entrada para una búsqueda filtrada completa es `run_operational_search.py` (no el piloto de 300 avisos). Ejecutar desde la raíz del repositorio:
+
+```powershell
+python -m scrapers.scraper_yapo.run_operational_search --comuna Maipu --operacion venta --tipo casa --moneda UF --precio-min 3000 --precio-max 6000 --dry-run
+```
+
+Para una búsqueda en pesos, utilizar `--moneda CLP --precio-min 120000000 --precio-max 240000000`. El modo operativo no admite límites de páginas ni avisos; procesa también los registros ya presentes en Mongo. Requiere las variables `MONGO_URI`, `MONGO_DB=URLS`, `CAPTACION_COLLECTION_NAME=propiedades_captacion` y el transporte autorizado configurado. No incluir credenciales ni resultados individuales en GitHub.
+
+Primero validar la suite y el dry-run. Al retirar `--dry-run`, se escriben las fichas válidas en la colección existente usando upsert, con retención de revisión para evitar distribución automática. Las gestiones y clasificaciones manuales permanecen protegidas. La clasificación final conserva los tres filtros acordados: otros anuncios del publicador, identidad comercial, título/descripción. No se ejecuta revelado de teléfonos.
+
+La fecha de publicación exacta se almacena con origen, texto original, estado y evidencia. No se sustituye por la fecha de scraping ni se inventa cuando no está disponible. Los resultados inválidos y retirados se conservan en el checkpoint local, sin sobrescribir fichas útiles. Los perfiles tienen presupuesto acotado; ante bloqueos o paginación no verificable, se informa ejecución incompleta.
+
+Consultar el resumen `yapo_operational_<batch>_summary.json` y el checkpoint JSONL local. El código de salida 0 exige cobertura exhaustiva y persistencia conciliada; 2 indica ejecución incompleta. El comando no distribuye, asigna ni envía mensajes. Las escrituras se realizan después de la correlación de perfiles del lote; si la ejecución se interrumpe antes de esa fase quedan los checkpoints locales y debe repetirse de forma idempotente.
+
 ## Flujo activo
 
 - `run_owner_hunt.py`: CLI principal.

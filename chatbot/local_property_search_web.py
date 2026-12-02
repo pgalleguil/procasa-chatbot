@@ -109,6 +109,62 @@ def _photo_urls(row: dict[str, Any]) -> list[str]:
     return urls
 
 
+# Snapshot freshness is distinct from the age of an individual Prop360 edit.
+# A successful sync is the only proof that the local inventory was refreshed.
+DEFAULT_CATALOG_MAX_AGE_HOURS = 24
+DEFAULT_PORTAL_MAX_AGE_HOURS = 24
+
+
+def _age_hours(value, now):
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        age = (now - dt).total_seconds() / 3600
+        return age if math.isfinite(age) and age >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _freshness_limit(value, default):
+    try:
+        limit = float(value)
+        return limit if math.isfinite(limit) and 0 < limit <= 168 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _catalog_snapshot_freshness(engine, now=None):
+    now = now or datetime.now(timezone.utc)
+    args = getattr(engine, "args", None)
+    report = getattr(engine, "catalog_report", {}) or {}
+    limit = _freshness_limit(getattr(args, "catalog_max_age_hours", DEFAULT_CATALOG_MAX_AGE_HOURS),
+                             DEFAULT_CATALOG_MAX_AGE_HOURS)
+    age = _age_hours(report.get("last_successful_sync_at"), now)
+    state = "UNKNOWN" if age is None else "FRESH" if age <= limit else "STALE"
+    return {"state": state, "age_hours": age, "max_age_hours": limit,
+            "last_successful_sync_at": report.get("last_successful_sync_at"),
+            "enforced": bool(getattr(args, "operational_search", False))}
+
+
+def _current_external_verification(verification, *, now, ttl_hours):
+    # A portal hit establishes publication/price evidence, not confirmation
+    # from its owner. Old, future-dated or failed checks cannot promote a row.
+    result = dict(verification)
+    age = _age_hours(result.get("checked_at"), now)
+    valid = (result.get("status") in {"CURRENT", "LINK_MODIFIED"}
+             and result.get("identity_verified") is True
+             and age is not None and age <= ttl_hours)
+    result["verification_fresh"] = valid
+    if not valid:
+        result["identity_verified"] = False
+        result["price_status"] = "PRICE_PENDING"
+        if result.get("status") in {"CURRENT", "LINK_MODIFIED"}:
+            result["status"] = "PENDING"
+            result["detail"] = "Verificación anterior vencida o sin fecha válida"
+    return result
+
+
 def _resolved_review_reasons(candidate: dict, verification: dict, price_verified: bool) -> list[str]:
     """Clear only evidence gaps that the live portal check actually resolves."""
     reasons = list(candidate.get("review_reasons") or [])
@@ -129,7 +185,8 @@ def _commercially_verified(candidate: dict, verification: dict, price_verified: 
                     and candidate.get("source_update_fresh") is True
                     and price_verified and budget_ok is True
                     and not _resolved_review_reasons(candidate, verification, price_verified))
-    return bool(verification.get("identity_verified") and price_verified and budget_ok
+    return bool(verification.get("status") in {"CURRENT", "LINK_MODIFIED"}
+                and verification.get("identity_verified") is True and price_verified and budget_ok is True
                 and not _resolved_review_reasons(candidate, verification, price_verified))
 
 
@@ -578,7 +635,7 @@ def explain_cards(result: dict[str, Any], rows: dict[str, dict[str, Any]], profi
         "as_of": result["as_of"],
     }
     for key, value in result.items():
-        if key.startswith("verification_") or key in {"candidates_checked", "candidate_pool", "candidate_pool_exhausted",
+        if key.startswith("verification_") or key in {"catalog_snapshot", "candidates_checked", "candidate_pool", "candidate_pool_exhausted",
                                                        "review_candidates_count", "results_truncated",
                                                        "removed_count", "blocked_count", "connection_error_count",
                                                        "portal_error_count", "price_rejected_count", "link_modified_count"}:
@@ -959,6 +1016,9 @@ class SearchRuntime:
     def _search(self, profile: dict[str, Any], limit: int, progress):
         if not self.status["ready"]:
             raise ValueError("El buscador todavía está cargando.")
+        search_now = datetime.now(timezone.utc)
+        snapshot = _catalog_snapshot_freshness(self.engine, search_now)
+        portal_ttl = _freshness_limit(getattr(self.engine.args, "reverify_hours", DEFAULT_PORTAL_MAX_AGE_HOURS), DEFAULT_PORTAL_MAX_AGE_HOURS)
         candidate_pool = min(500, max(50, limit * 5))
         engine_result = self.engine.search_many([profile], candidate_pool)[0]
         candidates = engine_result["results"]
@@ -977,6 +1037,8 @@ class SearchRuntime:
             # is informational and must not delay or gate PROCASA recommendations.
             verification = (self.verifier.cached_status(original) if is_procasa
                             else self.verifier.verify(original))
+            if not is_procasa:
+                verification = _current_external_verification(verification, now=datetime.now(timezone.utc), ttl_hours=portal_ttl)
             verification_by_key[key] = verification
             checked += 1
             counts[verification["status"]] += 1
@@ -1001,6 +1063,13 @@ class SearchRuntime:
             candidate["current_price_value"] = verification.get("price_value")
             candidate["current_price_currency"] = verification.get("price_currency")
             row_for_display = dict(original)
+            candidate["availability_basis"] = ("PROP360" if is_procasa else "PUBLICATION_ONLY")
+            candidate["owner_availability_confirmed"] = None
+            if is_procasa and snapshot["enforced"] and snapshot["state"] != "FRESH":
+                candidate["source_update_fresh"] = False
+                row_for_display["source_update_fresh"] = False
+                candidate["review_reasons"] = list(candidate.get("review_reasons") or []) + [
+                    "CATALOG_SNAPSHOT_STALE" if snapshot["state"] == "STALE" else "CATALOG_SNAPSHOT_UNKNOWN"]
             if verification.get("identity_verified") and not is_procasa:
                 candidate["url"] = verification.get("final_url") or candidate.get("url")
                 candidate["photos"] = verification.get("photos") or []
@@ -1022,7 +1091,7 @@ class SearchRuntime:
             budget_ok, budget_reason = price_in_profile_range(row_for_display, profile)
             if is_procasa:
                 price_verified = (original.get("price_valid") is True
-                                  and original.get("source_update_fresh") is True
+                                  and row_for_display.get("source_update_fresh") is True
                                   and budget_ok is True)
                 candidate["price_status"] = ("PRICE_VALID_PER_PROP360" if price_verified
                                               else original.get("price_status") or "PRICE_PENDING")
@@ -1056,6 +1125,7 @@ class SearchRuntime:
                 break
         visible_results = active[:limit] + pending[:max(0, limit - len(active))]
         result = {**engine_result, "results": visible_results,
+                  "catalog_snapshot": snapshot,
                   "compatible_count": len(active), "review_count": min(len(pending), max(0, limit - len(active))),
                   "review_candidates_count": len(pending),
                   "results_truncated": (len(active) + len(pending) > len(visible_results)
@@ -1111,6 +1181,14 @@ class SearchRuntime:
         needs_external = result["compatible_count"] < self.minimum_alternatives
         result["coverage_reused"] = False
         result["yapo_job"] = None
+        snapshot = result.get("catalog_snapshot") or {}
+        internal_selected = bool(selected & {"procasa_sucre", "procasa_other", "procasa_unknown_office"})
+        if (not force_yapo and internal_selected and snapshot.get("enforced")
+                and snapshot.get("state") != "FRESH"):
+            result["yapo_message"] = ("Primero sincroniza Prop360: una cartera vencida no demuestra falta "
+                                      "de inventario ni justifica iniciar captación automáticamente.")
+            result["inventory_gap_verified"] = False
+            return result
         if not external_selected or not needs_external:
             return result
         coverage = None if force_yapo else self.demand.reusable_coverage(profile)
@@ -1415,14 +1493,8 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
         catalog_report = getattr(runtime.engine, "catalog_report", {}) or {}
         engine_args = getattr(runtime.engine, "args", None)
         catalog_sync = catalog_report.get("last_successful_sync_at")
-        catalog_age_hours = None
-        if catalog_sync:
-            try:
-                parsed_sync = datetime.fromisoformat(str(catalog_sync).replace("Z", "+00:00"))
-                if parsed_sync.tzinfo is not None:
-                    catalog_age_hours = round(max(0, (datetime.now(timezone.utc) - parsed_sync.astimezone(timezone.utc)).total_seconds()) / 3600, 1)
-            except ValueError:
-                pass
+        snapshot = _catalog_snapshot_freshness(runtime.engine)
+        catalog_age_hours = round(snapshot["age_hours"], 1) if snapshot["age_hours"] is not None else None
         with runtime.lock:
             return {**runtime.status,
                     "active_jobs": sum(j["status"] in {"queued", "running"} for j in runtime.jobs.values()),
@@ -1439,7 +1511,8 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
                                 "source": catalog_report.get("source"),
                                 "properties": catalog_report.get("properties"),
                                 "last_successful_sync_at": catalog_sync,
-                                "age_hours": catalog_age_hours,
+                                "age_hours": catalog_age_hours, "freshness_state": snapshot["state"],
+                                "max_age_hours": snapshot["max_age_hours"], "freshness_enforced": snapshot["enforced"],
                                 "source_max_age_days": getattr(engine_args, "procasa_source_max_age_days", 180)},
                     "uf_conversion": runtime.uf_conversion,
                     "yapo_certification": (runtime.yapo_adapter.certification() if runtime.yapo_adapter else {"certified": False, "reason": "Adaptador no configurado"}),
@@ -1693,9 +1766,10 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
             "source_group_label", "source_portal", "ad_status", "last_verified_at", "price_status",
             "price_verified", "price_clp", "price_uf", "price_currency", "attributes_display",
             "features_display", "ajuste", "estado", "historical", "prior_management_reference",
-            "motivos", "url", "alternate_urls", "description"], extrasaction="ignore")
+            "motivos", "url", "alternate_urls", "description", "availability_basis", "search_as_of"], extrasaction="ignore")
         writer.writeheader()
         for row in rows:
+            row = {**row, "search_as_of": result.get("as_of")}
             writer.writerow({key: _csv_cell("; ".join(row.get("motivos") or []) if key == "motivos"
                              else "; ".join(row.get("alternate_urls") or []) if key == "alternate_urls" else row.get(key))
                              for key in writer.fieldnames})

@@ -52,7 +52,10 @@
     $("#catalog-info").textContent = `${state.facets.rows.toLocaleString("es-CL")} fichas · ${catalog.source || "origen local no informado"} · ${syncDate}${ageText}`;
     $("#catalog-info").title = catalog.path || "";
     const warning = $("#catalog-warning");
-    if (status.catalog_sync_warning) {
+    if (catalog.freshness_enforced && catalog.freshness_state !== "FRESH") {
+      warning.textContent = `Cartera pendiente de sincronizar (${syncDate}${ageText}). Las coincidencias internas se muestran para revisión, no como propiedades disponibles. Actualiza Prop360 antes de ofrecerlas.`;
+      warning.classList.remove("hidden");
+    } else if (status.catalog_sync_warning) {
       warning.textContent = `La cartera no se actualizó desde Prop360 al iniciar. ${status.catalog_sync_warning} Se están mostrando ${syncDate}${ageText}.`;
       warning.classList.remove("hidden");
     } else {
@@ -313,7 +316,8 @@
     const title = el("h3", "property-title", card.title || card.property_type || "Propiedad sin título");
     const isProcasa = String(card.source_type || "").toLowerCase() === "procasa";
     const badgeTone = card.commercially_verified ? "compatible" : card.ad_status === "BLOCKED" && !isProcasa ? "blocked" : "review";
-    const badgeText = card.grupo === "review" && card.ajuste === "Datos obligatorios pendientes" ? "Requisitos por confirmar" : verificationLabel(card);
+    const staleCatalog = (card.review_reasons || []).some(reason => ["CATALOG_SNAPSHOT_STALE", "CATALOG_SNAPSHOT_UNKNOWN"].includes(reason));
+    const badgeText = staleCatalog ? "Sincronización pendiente" : card.grupo === "review" && card.ajuste === "Datos obligatorios pendientes" ? "Requisitos por confirmar" : verificationLabel(card);
     const badge = el("span", `status-badge ${badgeTone}`, badgeText);
     const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "select-property"; checkbox.checked = state.selected.has(card.listing_key); checkbox.setAttribute("aria-label", `Seleccionar ${title.textContent}`);
     checkbox.addEventListener("change", () => { checkbox.checked ? state.selected.add(card.listing_key) : state.selected.delete(card.listing_key); updateSelection(); });
@@ -326,6 +330,7 @@
     const match=ProcasaResultView.evidence(card);
     if(match){ const box=el("div","match-box"), line=el("div","match-line"); line.append(el("strong","match-value",`${match.percent}%`),el("span","",`${match.confirmed}/${match.total} criterios respaldados`)); const track=el("progress","match-progress"); track.max=100; track.value=match.percent; track.setAttribute("aria-label",`Coincidencia ${match.percent} por ciento`); box.append(line,track); if(card.match_required_total!=null) box.append(el("small","match-breakdown",`Obligatorios ${card.match_required_confirmed}/${card.match_required_total}${card.match_preferred_total ? ` · Preferencias ${card.match_preferred_confirmed}/${card.match_preferred_total}` : ""}`)); content.append(box); }
     if (card.source_updated_at) addMeta(meta, `Prop360 actualizado: ${new Date(card.source_updated_at).toLocaleDateString("es-CL")}`);
+    if (card.availability_basis === "PUBLICATION_ONLY") addMeta(meta, "Anuncio público · confirmar disponibilidad con anunciante");
     if (card.last_verified_at) addMeta(meta, `Página pública revisada: ${new Date(card.last_verified_at).toLocaleString("es-CL")}`);
     content.append(meta);
     if (card.description) content.append(el("p", "property-description", card.description));
@@ -389,7 +394,7 @@
     $("#tab-all-count").textContent = result.results.length.toLocaleString("es-CL");
     $("#tab-compatible-count").textContent = result.compatible_count.toLocaleString("es-CL"); $("#tab-review-count").textContent = result.review_count.toLocaleString("es-CL");
     const totalReview = Number(result.review_candidates_count ?? result.review_count ?? 0);
-    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : result.compatible_count ? `${result.compatible_count.toLocaleString("es-CL")} confirmadas · ${totalReview.toLocaleString("es-CL")} por revisar` : totalReview ? `0 confirmadas · ${totalReview.toLocaleString("es-CL")} candidatas por revisar` : "No hay candidatas para estos filtros";
+    $("#results-title").textContent = result.archive_only ? "Catálogo histórico · consulta separada" : result.compatible_count ? `${result.compatible_count.toLocaleString("es-CL")} compatibles según evidencia · ${totalReview.toLocaleString("es-CL")} por revisar` : totalReview ? `0 compatibles verificadas · ${totalReview.toLocaleString("es-CL")} candidatas por revisar` : "No hay candidatas para estos filtros";
     const methods = result.mode === "hybrid" ? "BGE-M3 + BM25" : "BM25"; const reranked = result.reranked ? " · reordenadas por Cross-Encoder" : "";
     const pending = result.review_count ? ` · ${result.review_count} pendientes visibles` : "";
     const outcomes = [`${result.candidates_checked || 0} candidatos evaluados`, `${result.removed_count || 0} anuncios eliminados confirmados`, `${result.blocked_count || 0} accesos bloqueados`, `${result.connection_error_count || 0} errores de conexión`, `${result.price_rejected_count || 0} precios comprobados sobre presupuesto`].join(" · ");
@@ -398,6 +403,12 @@
     const evidenceSummary = result.results.some(card => Number(card.match_total) > 0) ? ` · evidencia completa en ficha: ${fullEvidence}/${result.results.length} visibles` : "";
     $("#results-subtitle").textContent = result.archive_only ? `${result.review_count} registros históricos · sin confirmar disponibilidad · búsqueda léxica local` : `${outcomes}${pending}${more}${evidenceSummary} · ${methods}${reranked} · ${result.elapsed_ms} ms`;
     $("#result-footnote").textContent = result.archive_only ? "Estas fichas se conservan para consulta histórica y no constituyen alternativas comerciales vigentes. Verifica publicación, precio y referencias antes de cualquier gestión." : "La cobertura cuenta requisitos explícitos respaldados por la ficha; no es una probabilidad. La cercanía descrita en el anuncio no equivale a distancia verificada por coordenadas.";
+    if (result.catalog_snapshot?.enforced && result.catalog_snapshot.state !== "FRESH") {
+      $("#result-footnote").textContent += " Cartera interna sin sincronización vigente al efectuar esta búsqueda: no ofrecer sin actualizar Prop360.";
+    }
+    if (result.results.some(card => card.availability_basis === "PUBLICATION_ONLY")) {
+      $("#result-footnote").textContent += " En anuncios externos se comprueba publicación y precio, no disponibilidad confirmada por su anunciante.";
+    }
     const visible=visibleResults(); for(const card of visible) list.append(cardElement(card));
     list.classList.toggle("grid-layout",state.view==="grid"); list.classList.toggle("hidden",state.view==="map"); $("#map-view").classList.toggle("hidden",state.view!=="map");
     $("#visible-summary").textContent=`${visible.length} de ${result.results.length} fichas recuperadas · compatibles primero · filtros de pantalla`; $("#select-visible").disabled=!visible.length;

@@ -1,7 +1,7 @@
 from argparse import Namespace
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -380,7 +380,7 @@ def test_prepare_catalog_maps_documented_property_media_and_location_fields_with
 def test_api_local_search_history_export_static_assets_and_origin_guard(tmp_path, monkeypatch):
     from chatbot.local_property_verifier import LocalAnnouncementVerifier
     monkeypatch.setattr(LocalAnnouncementVerifier, "verify", lambda self, row: {
-        "status": "CURRENT", "checked_at": "2026-11-27T00:00:00+00:00", "identity_verified": True,
+        "status": "CURRENT", "checked_at": datetime.now(timezone.utc).isoformat(), "identity_verified": True,
         "price_status": "PRICE_MATCH", "price_value": 5800, "price_currency": "UF",
         "final_url": row["canonical_url"], "photos": ["https://images.example.cl/1.jpg"],
         "source_portal": "Yapo", "detail": "fixture: anuncio coincidente",
@@ -669,3 +669,90 @@ def test_match_breakdown_separates_preferences():
 def test_semantic_request_examples_are_explicitly_retained(query, expected):
     parsed = parse_natural_query(query, facets())
     assert set(expected) <= set(parsed.get("required_features", []))
+
+
+def test_operational_catalog_requires_recent_successful_sync():
+    from chatbot.local_property_search_web import _catalog_snapshot_freshness
+    now = datetime(2026, 12, 1, 15, tzinfo=timezone.utc)
+    engine = FakeEngine()
+    engine.args.operational_search = True
+    engine.catalog_report = {"last_successful_sync_at": (now - timedelta(hours=96.7)).isoformat()}
+    result = _catalog_snapshot_freshness(engine, now)
+    assert result["enforced"] is True
+    assert result["state"] == "STALE"
+    assert result["age_hours"] == pytest.approx(96.7)
+    engine.catalog_report["last_successful_sync_at"] = (now - timedelta(hours=1)).isoformat()
+    assert _catalog_snapshot_freshness(engine, now)["state"] == "FRESH"
+    for invalid in (None, "invalid", "2026-12-01T14:00:00", (now + timedelta(hours=1)).isoformat()):
+        engine.catalog_report["last_successful_sync_at"] = invalid
+        assert _catalog_snapshot_freshness(engine, now)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("status,age,expected", [
+    ("CURRENT", 1, True), ("LINK_MODIFIED", 2, True),
+    ("CURRENT", 25, False), ("CURRENT", -1, False),
+    ("BLOCKED", 1, False), ("CONNECTION_ERROR", 1, False),
+    ("REMOVED", 1, False),
+])
+def test_external_verification_cannot_promote_stale_or_failed_check(status, age, expected):
+    from chatbot.local_property_search_web import _current_external_verification, _commercially_verified
+    now = datetime(2026, 12, 1, 15, tzinfo=timezone.utc)
+    original = {"status": status, "identity_verified": True, "price_status": "PRICE_MATCH",
+                "checked_at": (now - timedelta(hours=age)).isoformat()}
+    checked = _current_external_verification(original, now=now, ttl_hours=24)
+    assert checked["verification_fresh"] is expected
+    assert checked["identity_verified"] is expected
+    assert original["identity_verified"] is True
+    assert _commercially_verified({"source_type": "EXTERNAL",
+                                   "review_reasons": ["EXTERNAL_HUMAN_VERIFICATION"]},
+                                  checked, True, True) is expected
+
+
+def test_stale_internal_catalog_never_offered_even_if_prop360_marked_available():
+    from chatbot.local_property_search_web import _commercially_verified
+    candidate = {"source_type": "PROCASA", "internal_available": True,
+                 "internal_availability_state": "AVAILABLE_PER_PROP360",
+                 "source_update_fresh": False, "review_reasons": ["CATALOG_SNAPSHOT_STALE"]}
+    verification = {"status": "CURRENT", "identity_verified": True}
+    assert _commercially_verified(candidate, verification, True, True) is False
+    assert "no ofrecer" in classify_result(candidate, False)["estado"]
+
+
+@pytest.mark.parametrize("age,expected", [(1, "compatible"), (96.7, "review"), (None, "review")])
+def test_web_search_downgrades_stale_procasa_catalog_without_changing_match(age, expected, tmp_path, monkeypatch):
+    from chatbot.local_property_search_web import SearchRuntime
+    from chatbot.local_property_verifier import LocalAnnouncementVerifier
+    now = datetime.now(timezone.utc)
+    row = {**ROWS["listing-1"], "source_type": "PROCASA", "source_portal": "PROCASA",
+           "procasa_office": "Sucre", "price_currency": "CLP", "price_uf": None,
+           "price_valid": True, "internal_available": True, "source_update_fresh": True,
+           "internal_availability_state": "AVAILABLE_PER_PROP360", "operational_state": "ACTIVE"}
+    engine = FakeEngine()
+    engine.rows = {row["listing_key"]: row}
+    engine.args.operational_search = True
+    engine.catalog_report = {"last_successful_sync_at": (now - timedelta(hours=age)).isoformat() if age is not None else None}
+    def search_many(profiles, limit):
+        raw = LocalPropertyIndex([row]).search(profiles[0], limit=limit)
+        return [{**raw, "results": result_rows(raw, engine.rows), "elapsed_ms": 1,
+                 "catalog_sha256": "fixture", "as_of": now.isoformat()}]
+    engine.search_many = search_many
+    monkeypatch.setattr(LocalAnnouncementVerifier, "cached_status", lambda self, row: {
+        "status": "BLOCKED", "source_portal": "PROCASA", "detail": "fixture: portal público bloqueado"})
+    runtime = SearchRuntime(engine, tmp_path / "history.sqlite")
+    runtime.status["ready"] = True
+    profile = {"query": "departamento venta Las Condes", "operation": "venta",
+               "comunas": ["Las Condes"], "property_types": ["DEPARTAMENTO"],
+               "max_price_clp": 300_000_000}
+    try:
+        result = runtime._search(profile, 5, lambda *args: None)
+        assert len(result["results"]) == 1
+        card = result["results"][0]
+        assert card["grupo"] == expected
+        assert card["commercially_verified"] is (expected == "compatible")
+        assert card["availability_basis"] == "PROP360"
+        assert card["ad_status"] == "BLOCKED"
+        if expected == "review":
+            assert any(reason.startswith("CATALOG_SNAPSHOT_") for reason in card["review_reasons"])
+            assert card["source_update_fresh"] is False
+    finally:
+        runtime.executor.shutdown(wait=True)

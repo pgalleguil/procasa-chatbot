@@ -31,6 +31,8 @@ REASONS = {"PRICE_UNKNOWN":"Precio ausente", "PRICE_UNVERIFIED":"Precio no valid
            "LAST_AVAILABILITY_VERIFIED_AT_STALE":"Disponibilidad sin verificación reciente",
            "AVAILABILITY_SOURCE_STALE":"Disponibilidad Prop360 con fecha antigua",
            "AVAILABILITY_SOURCE_DATE_UNKNOWN":"Prop360 no informa fecha de actualización",
+           "CATALOG_SNAPSHOT_STALE":"Catálogo local vencido; sincronizar Prop360 antes de ofrecer",
+           "CATALOG_SNAPSHOT_UNKNOWN":"Sin fecha de sincronización válida; confirmar disponibilidad antes de ofrecer",
            "UNKNOWN_REQUIRED_FEATURE_CERCANIA_AL_METRO":"La ficha no confirma cercanía al metro"}
 FEATURE_LABELS = {
     "piscina":"Piscina", "patio":"Patio", "has_patio":"Patio", "terraza":"Terraza",
@@ -123,7 +125,9 @@ def classify_result(item, verified):
     fit = "Precio por verificar" if price_pending else (
         "Datos obligatorios pendientes" if incomplete else "Cumple filtros registrados")
     if str(item.get("source_type") or "").casefold() == "procasa":
-        if item.get("internal_available") and item.get("source_update_fresh"):
+        if any(r in {"CATALOG_SNAPSHOT_STALE", "CATALOG_SNAPSHOT_UNKNOWN"} for r in reasons):
+            status = "Catálogo pendiente de sincronizar — no ofrecer aún"
+        elif item.get("internal_available") and item.get("source_update_fresh"):
             status = "Disponible según cartera PROCASA (Prop360)"
         elif item.get("internal_availability_state") == "AVAILABLE_PER_PROP360":
             status = "Prop360 la marca disponible; actualización pendiente de revisar"

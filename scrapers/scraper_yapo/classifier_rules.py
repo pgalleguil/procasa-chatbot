@@ -711,7 +711,21 @@ def _publisher_more_ads_evidence(extracted: dict[str, Any]) -> list[dict[str, An
     if not isinstance(section, dict) or section.get("status") != "extracted":
         return []
     publisher_name = str(section.get("publisher_name") or "").strip()
-    matched_field = _confirmed_publisher_name_match(extracted, publisher_name)
+    # A seller rail is a first-party, explicitly named page section.
+    # The personal-signature matcher requires at least two words and
+    # incorrectly rejects exact single-token brands and account names.
+    # Match the whole normalized value, not a substring or fuzzy surname.
+    # Keep the stricter signature rule unchanged for description evidence.
+    matched_field = ""
+    rail_name = normalize_text(publisher_name).strip()
+    if rail_name:
+        for field in ("publicador_visible", "contact_name", "seller_jsonld_name", "seller_name"):
+            value = str(extracted.get(field) or "").strip()
+            if not value or not _publisher_field_is_confirmed(extracted, field):
+                continue
+            if normalize_text(value).strip() == rail_name:
+                matched_field = field
+                break
     if not matched_field:
         return []
     profile_id = str(section.get("publisher_profile_id") or "").strip()

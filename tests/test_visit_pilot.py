@@ -128,3 +128,24 @@ def test_pilot_original_and_signed_pdf_have_no_commercial_obligation():
     assert "ANEXO DE FIRMA" in extract(signed)
     assert "No genera obligaciones comerciales" in extract(signed)
     assert SecurityContracts.hash_document(signed) != SecurityContracts.hash_document(original)
+
+
+def test_office_scope_never_preloads_client_email(monkeypatch, config):
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CHANNEL", "office")
+    assert p.scope() is None  # a third party cannot use the office pilot
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", p.ADMIN_PHONE)
+    cfg = p.scope()
+    assert cfg["channel"] == "office"
+    r = row(cfg, _id=p.ADMIN_PHONE, values={"phone": p.ADMIN_PHONE})
+    assert "email" not in r["values"]
+    first = turn(r, "Me gustaría visitar la propiedad", 1)
+    assert first["kind"] == "client_message"
+    assert all(x in first["message"] for x in ("nombre completo", "RUT", "correo electrónico", "días y horarios"))
+    assert EMAIL not in first["message"]
+    assert p.ADMIN_PHONE not in first["message"]
+    assert turn(r, "Mi nombre completo es Cliente Prueba", 2) is None
+    assert turn(r, "Mi RUT es 99.999.999-9", 3) is None
+    assert turn(r, "Los sábados por la mañana", 4) is None
+    assert "email" not in r["values"]
+    assert r["state"] == "collecting"
+    assert turn(r, "Mi correo es qa@example.test", 5) == {"kind":"issue_order"}

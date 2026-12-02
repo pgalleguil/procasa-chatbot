@@ -343,10 +343,12 @@ def test_one_profile_ad_does_not_prove_owner():
 def test_verified_seller_rail_is_sufficient_without_profile_page():
     ad = {
         "listing_id": "12345678", "publicador_visible": "Persona Particular",
+        "title": "Casa con patio", "comuna": "Maipú",
         "publisher_field_provenance": {"publicador_visible": {"status": "confirmed", "relationship": "publisher", "source": "listing"}},
         "publisher_more_ads": {
             "status": "extracted", "publisher_name": "Persona Particular",
             "listing_ids": ["12345679"], "real_estate_listing_ids": ["12345679"],
+            "real_estate_listing_cards": [{"listing_id": "12345679", "title": "Departamento céntrico", "comuna": "Santiago"}],
         },
     }
     result = classify_yapo_listing(ad)
@@ -456,3 +458,12 @@ def test_rail_republication_with_matching_metadata_is_not_multiple_properties():
         },
     }
     assert classify_yapo_listing(ad)["state"] == "INCIERTO"
+
+
+def test_missing_card_metadata_is_not_evidence_of_distinct_property():
+    from scrapers.scraper_yapo.classifier_rules import _confirmed_distinct_property, classify_yapo_batch
+    assert not _confirmed_distinct_property({"title": "Casa", "comuna": "Maipú"}, {})
+    a = {"listing_id": "12345678", "seller_profile_id": "12345", "description": "Soy el propietario."}
+    b = {"listing_id": "12345679", "seller_profile_id": "12345"}
+    results = classify_yapo_batch([a, b])
+    assert all(result.get("classification_filter") != "1_MULTIPLE_PUBLISHER_ADS" for result in results)

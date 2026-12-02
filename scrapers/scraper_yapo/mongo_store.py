@@ -500,6 +500,71 @@ class MongoStore:
             for doc in self.collection().find(query, {"listing_id": 1, "_id": 0})
         }
 
+    def verify_operational_readback(self, expected_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Check the stored decision, not merely existence of a listing ID.
+
+        Manual decisions are deliberately retained and reported separately.
+        A preserved override or inconsistent CRM-facing state is not a successful
+        automatic classification reconciliation.
+        """
+        expected = {str(row.get("listing_id") or ""): row for row in expected_rows}
+        alternatives = list(expected)
+        alternatives.extend(int(value) for value in expected if value.isdigit())
+        actual = {}
+        duplicates = set()
+        if expected:
+            query = {"$and": [
+                {"listing_id": {"$in": alternatives}}, self._yapo_portal_query()
+            ]}
+            projection = {"listing_id": 1, "batch_id": 1, "classification": 1,
+                          "classification_filter": 1, "commercial_route": 1,
+                          "operational_collection_hold": 1, "assignment_ready": 1,
+                          "exclude_from_assignment": 1, "manual_review": 1}
+            for row in self.collection().find(query, projection):
+                ident = str(row.get("listing_id") or "")
+                if ident in actual:
+                    duplicates.add(ident)
+                actual[ident] = row
+        mismatches = []
+        manual_preserved = []
+        confirmed = 0
+        canonical = {"CORREDOR_SEGURO": "BROKER_CONFIRMED", "CORREDOR_PROBABLE": "BROKER_PROBABLE",
+                     "DUEÑO_PROBABLE": "OWNER_PROBABLE", "DUEÑO_SEGURO": "OWNER_CONFIRMED",
+                     "INCIERTO": "UNCERTAIN"}
+        for ident, row in expected.items():
+            observed = actual.get(ident)
+            desired = row.get("classification") or {}
+            if not observed or ident in duplicates:
+                mismatches.append({"listing_id": ident, "reason": "duplicate" if ident in duplicates else "missing"})
+                continue
+            cls = observed.get("classification") or {}
+            if self._human_confirmed_classification(cls, observed):
+                manual_preserved.append(ident)
+                continue
+            fields = []
+            for field in ("state", "classification_filter", "classifier_version"):
+                if not desired.get(field) or cls.get(field) != desired.get(field):
+                    fields.append("classification." + field)
+            if observed.get("classification_filter") != desired.get("classification_filter"):
+                fields.append("classification_filter")
+            if cls.get("effective_state") != desired.get("state"):
+                fields.append("classification.effective_state")
+            if cls.get("final") != canonical.get(desired.get("state")):
+                fields.append("classification.final")
+            if observed.get("commercial_route") != desired.get("commercial_route"):
+                fields.append("commercial_route")
+            if observed.get("batch_id") != row.get("batch_id"):
+                fields.append("batch_id")
+            if observed.get("operational_collection_hold") is not True or observed.get("assignment_ready") is not False or observed.get("exclude_from_assignment") is not True:
+                fields.append("assignment_hold")
+            if fields:
+                mismatches.append({"listing_id": ident, "fields": fields})
+            else:
+                confirmed += 1
+        return {"status": "confirmed" if not mismatches and not manual_preserved else "mismatch",
+                "requested": len(expected), "confirmed": confirmed,
+                "mismatches": mismatches, "manual_preserved": manual_preserved}
+
     @staticmethod
     def normalize_listing_url(url: str) -> str:
         value = str(url or "").strip()

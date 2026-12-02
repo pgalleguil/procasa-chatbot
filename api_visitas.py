@@ -193,15 +193,24 @@ async def start_visit_pilot(request: Request):
     if not isinstance(data, dict) or set(data) - {"owner_outcome"}:
         raise HTTPException(400, "Solo se admite el resultado simulado del propietario")
     try:
-        if os.getenv("PROCASA_EXEC_AUDIT_ENABLED", "0") != "1" or os.getenv("PROCASA_EXEC_AUDIT_WRITE_ENABLED", "0") != "1":
-            raise ValueError("pilot_webhook_capture_disabled")
-        from chatbot.document_executive_delivery import resolve_document_sender
+        from chatbot.document_executive_delivery import resolve_document_sender, office_session
         from chatbot.visit_pilot_effects import private_drive
         db = get_db()
         actor = await _run_blocking(visit_pilot.authorized_actor, db, config)
-        session = await _run_blocking(resolve_document_sender, db, {"created_by": username, "status": "created"}, username)
-        if not actor or str(session.get("user_id")) != config["actor_id"] or session.get("capture_enabled") is not True:
-            raise ValueError("pilot_session_not_ready")
+        if not actor:
+            raise ValueError("pilot_actor_not_ready")
+        if config["channel"] == "office":
+            if not Config.WASENDER_WEBHOOK_SECRET:
+                raise ValueError("pilot_office_webhook_unsigned")
+            session = await _run_blocking(office_session, db)
+            if not session or session.get("user_id") != "office":
+                raise ValueError("pilot_office_not_ready")
+        else:
+            if os.getenv("PROCASA_EXEC_AUDIT_ENABLED", "0") != "1" or os.getenv("PROCASA_EXEC_AUDIT_WRITE_ENABLED", "0") != "1":
+                raise ValueError("pilot_webhook_capture_disabled")
+            session = await _run_blocking(resolve_document_sender, db, {"created_by": username, "status": "created"}, username)
+            if str(session.get("user_id")) != config["actor_id"] or session.get("capture_enabled") is not True:
+                raise ValueError("pilot_session_not_ready")
         prop = await _enrich_with_property_data({"property_code": config["property_code"]})
         if prop.get("_property_found") is not True:
             raise ValueError("pilot_property_not_found")

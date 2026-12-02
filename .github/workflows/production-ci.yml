@@ -150,6 +150,7 @@ jobs:
               tests/test_visit_automation_policy.py
               tests/test_visit_automation_messages.py
               tests/test_visit_automation_conversations.py
+              tests/test_visit_automation_evidence.py
               tests/test_manual_cycle_owner_mirror.py
               tests/test_repair_manual_cycle_mirrors.py
               tests/test_repair_legacy_executive_mirrors.py

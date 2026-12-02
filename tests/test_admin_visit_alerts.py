@@ -118,7 +118,8 @@ def test_published_currency_and_operation_are_preserved():
         "precio_arriendo": {"moneda_publicada": "UF", "precio_publicado": 35.5},
     }}
     msg = alerts._message(doc, OID, listing)
-    assert "Precio: $175000000 | UF 4261,5 (ref)" in msg
+    assert "Precio: $175000000 | UF 4261,5" in msg.splitlines()
+    assert "(ref" not in msg
     assert "Venta | Casa | Chillán" in msg
     assert "UF 35,5" not in msg
     doc["operacion"] = "A"
@@ -129,7 +130,7 @@ def test_published_currency_and_operation_are_preserved():
 def test_missing_listing_and_invalid_phone_are_explicit():
     doc = lead()
     doc["prospecto"]["precio_uf"] = 4261.5
-    assert "Precio: UF 4261,5 (ref lead)" in alerts._message(doc, OID)
+    assert "Precio: UF 4261,5" in alerts._message(doc, OID).splitlines()
     doc["phone"] = "invalid"
     doc["codigo"] = "https://untrusted.example/"
     msg = alerts._message(doc, OID, {"codigo": "other", "tipo_operacion": {

@@ -81,6 +81,10 @@ def publication_candidates(soup: Any, product: dict[str, Any]) -> list[dict[str,
             candidates.append({"raw": raw.strip(), "source": source})
     for key in ("datePosted", "datePublished"):
         add(product.get(key), "listing_jsonld:" + key)
+    offers = product.get("offers")
+    if isinstance(offers, dict):
+        for key in ("datePosted", "datePublished"):
+            add(offers.get(key), "listing_jsonld:offers:" + key)
     for node in soup.select('meta[property="article:published_time"], meta[itemprop="datePosted"], meta[itemprop="datePublished"], time[itemprop="datePosted"], time[itemprop="datePublished"]'):
         add(node.get("content") or node.get("datetime") or node.get_text(" ", strip=True), "explicit_publication_metadata")
     # Labels must identify publication, not an arbitrary date in description.
@@ -89,6 +93,18 @@ def publication_candidates(soup: Any, product: dict[str, Any]) -> list[dict[str,
         if not value or len(value) > 110:
             continue
         match = re.match(r"^(?:publicad[oa](?:\s+el)?|fecha\s+de\s+publicaci[oó]n)\s*[:\-]?\s*(.*)$", value, re.I)
-        if match and match.group(1).strip():
+        if not match:
+            continue
+        if match.group(1).strip():
             add(node.get("datetime") or match.group(1), "explicit_publication_label")
+        elif node.name == "dt":
+            sibling = node.find_next_sibling("dd")
+            if sibling:
+                add(sibling.get_text(" ", strip=True), "explicit_publication_label_pair")
+        else:
+            sibling = node.find_next_sibling()
+            if sibling and sibling.name in {"time", "span", "p"}:
+                raw = sibling.get("datetime") or sibling.get_text(" ", strip=True)
+                if _exact_date(raw):
+                    add(raw, "explicit_publication_label_pair")
     return candidates

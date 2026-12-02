@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 FLAG = "PROCASA_ADMIN_VISIT_ALERTS_ENABLED"
 FIELD = "commercial_intelligence.visit_admin_alerts"
 PENDING = FIELD + ".status"
+SEND_INTERVAL_SECONDS = 5
 
 
 def enabled():
@@ -441,6 +442,7 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
         lookups["jorge"] = supervisor_lookup or _jorge_recipient
     sender = send or send_whatsapp_message_detailed
     outcomes = []
+    attempted_send = False
     for lead_id, oid in await asyncio.to_thread(_pending, db, limit):
         recipients = {}
         for key, lookup in lookups.items():
@@ -475,6 +477,9 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
                         continue
                     result_status, result_id = "delivery_unknown", None
                     try:
+                        if attempted_send:
+                            await asyncio.sleep(SEND_INTERVAL_SECONDS)
+                        attempted_send = True
                         result = await sender(recipient, message)
                         result_id = result.get("provider_message_id")
                         result_status = (

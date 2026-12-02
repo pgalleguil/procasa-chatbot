@@ -288,3 +288,46 @@ def test_publication_date_explicit_label_and_not_updated():
     soup = BeautifulSoup('<dl><dt>Publicado</dt><dd>28/11/2024</dd><dt>Actualizado</dt><dd>30/11/2024</dd></dl>', 'html.parser')
     result = normalize_publication_date(publication_candidates(soup, {"dateModified": "2024-11-30"}))
     assert result["fecha_publicacion"] == "2024-11-28"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_partial_verified_records_are_retained_without_marking_batch_complete(monkeypatch, tmp_path, dry_run):
+    from scrapers.scraper_yapo import proxy_manager
+    config = SimpleNamespace(mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion")
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    writes = []
+    class Store:
+        def __init__(self, config):
+            pass
+        def _sanitize_payload(self, payload):
+            return payload
+        def _yapo_identity_query(self, payload):
+            return {}
+        def upsert_listing(self, payload):
+            writes.append(payload)
+            return {"upserted_id": "new"}
+    monkeypatch.setattr(operational, "MongoStore", Store)
+    def partial_search(search, config, **kwargs):
+        row = {"listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+               "html_validation_status": "OK", "classification": {"state": "INCIERTO"},
+               "filter_status": "PASA", "availability_status": "ACTIVO",
+               "availability_checked_at": "2026-12-01T15:00:00Z", "quality_score": 90,
+               "title": "Casa", "description": "Descripción", "comuna": "Maipú",
+               "html_path": "saved.html"}
+        kwargs["record_callback"](row, "final")
+        kwargs["record_callback"]({**row, "listing_id": "12345679",
+                                  "availability_status": "NO_VERIFICADO"}, "final")
+        return {"pagination_complete": True, "listing_selection_complete": True,
+                "search_filters_verified": True, "mongo_dedup_verified": True,
+                "detail_processing_complete": False, "records_selected_for_processing": 2,
+                "ads_discovered_unique": 2, "stopped_on_portal_block": True,
+                "uf_conversion_fresh": True, "uf_refresh_status": "SII_OFFICIAL",
+                "qa_verdict": "FAILED_QA"}
+    monkeypatch.setattr(operational, "run_search", partial_search)
+    result = operational.run_operational_search(_search(tmp_path), config, dry_run=dry_run)
+    assert not result["operational_complete"]
+    assert not result["persistence_gate"]["ready"]
+    assert result["persistence_gate"]["partial_write_allowed"]
+    assert len(writes) == (0 if dry_run else 1)
+    assert all(row["manual_review_required"] and row["operational_batch_incomplete"] for row in writes)

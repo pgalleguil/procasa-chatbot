@@ -27,6 +27,15 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     proxy = ProxyManager.from_config(config)
     if not proxy.has_proxies() or proxy.provider != "flashproxy":
         raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    # Keep runtime artifacts outside the source checkout by default on Windows.
+    # Explicit external paths remain supported, including the historical cache.
+    import os
+    from .config import HTML_DUMPS_DIR, REPORTS_DIR
+    local_root = Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "PROCASA" / "Yapo"
+    if hasattr(config, "html_dumps_dir") and Path(config.html_dumps_dir) == HTML_DUMPS_DIR:
+        config.html_dumps_dir = local_root / "html_dumps"
+    if hasattr(config, "reports_dir") and Path(config.reports_dir) == REPORTS_DIR:
+        config.reports_dir = local_root / "reports"
     batch = search.batch_id or config.generate_batch_id()
     out = Path(search.output_dir or config.reports_dir / "operational_search")
     out.mkdir(parents=True, exist_ok=True)

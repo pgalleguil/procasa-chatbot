@@ -31,19 +31,22 @@ def scope():
     email = os.getenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "").strip().lower()
     code = os.getenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "").strip()
     drive_parent = os.getenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "").strip()
-    if (phone == ADMIN_PHONE or not valid_client_field("phone", phone)
+    channel = os.getenv("PROCASA_VISIT_PILOT_CHANNEL", "executive").strip()
+    if channel not in {"office", "executive"}:
+        return None
+    if ((channel == "office") != (phone == ADMIN_PHONE) or not valid_client_field("phone", phone)
             or not valid_client_field("email", email)
             or not re.fullmatch(r"[0-9]{1,15}", code)
             or not re.fullmatch(r"[A-Za-z0-9_-]{10,128}", drive_parent)):
         return None
-    return {"phone": phone, "email": email, "property_code": code, "actor_id": ADMIN_ID, "drive_parent": drive_parent}
+    return {"phone": phone, "email": email, "property_code": code, "actor_id": ADMIN_ID, "drive_parent": drive_parent, "channel": channel}
 
 
 def authorized_actor(db, config):
     from bson import ObjectId
     user = db["usuarios"].find_one({"_id": ObjectId(config["actor_id"]),
         "is_active": True, "rol": "agente", "telefono": ADMIN_PHONE})
-    if not user or not user.get("username") or not (user.get("wasender") or {}).get("session_id"):
+    if not user or not user.get("username") or (config["channel"] == "executive" and not (user.get("wasender") or {}).get("session_id")):
         return None
     return user
 
@@ -58,13 +61,19 @@ def open_case(db, *, username, owner_outcome="available", now=None):
     # Do not reuse a phone with an existing commercial record or owner identity.
     # A separate test lead is intentionally not created in the canonical CRM.
     variants = [config["phone"], config["phone"][1:], config["phone"][3:]]
-    if db["leads"].find_one({"$or": [
+    lead_query = {"$or": [
         {"phone": {"$in": variants}}, {"telefono": {"$in": variants}},
         {"prospecto.telefono": {"$in": variants}}, {"prospecto.phone": {"$in": variants}},
         {"phone_normalized": {"$in": variants}},
-    ]}, {"_id": 1}):
+    ]}
+    if config["channel"] == "office":
+        lead_query["lifecycle.current_assignment_cycle_id"] = {"$exists": True, "$nin": [None, ""]}
+    if db["leads"].find_one(lead_query, {"_id": 1}):
         raise ValueError("pilot_phone_has_commercial_record")
-    if db["usuarios"].find_one({"$or": [{"telefono": {"$in": variants}}, {"phone": {"$in": variants}}]}, {"_id": 1}):
+    staff_query = {"$or": [{"telefono": {"$in": variants}}, {"phone": {"$in": variants}}]}
+    if config["channel"] == "office":
+        staff_query["_id"] = {"$ne": actor["_id"]}
+    if db["usuarios"].find_one(staff_query, {"_id": 1}):
         raise ValueError("pilot_phone_is_staff")
     if db["universo_cartera_prop360"].find_one({"$or": [
         {"datos_propietario.telefono": {"$in": variants}}, {"datos_propietario.fono_1": {"$in": variants}},
@@ -74,7 +83,7 @@ def open_case(db, *, username, owner_outcome="available", now=None):
         raise ValueError("pilot_phone_is_owner")
     now = now or datetime.now(timezone.utc)
     doc = {"_id": config["phone"], "case_id": uuid4().hex, **config,
-        "username": username, "session_id": str(actor["wasender"]["session_id"]),
+        "username": username, "session_id": "office" if config["channel"] == "office" else str(actor["wasender"]["session_id"]),
         "state": "waiting_intent", "owner_outcome": owner_outcome,
         "opened_at": now, "expires_at": now + timedelta(hours=2), "revision": 0,
         "values": {"phone": config["phone"]}, "outstanding_fields": [],
@@ -107,6 +116,10 @@ def capture_inbound(db, *, session, phone, parsed, now=None):
     """Called only after signature, provider phone and active session verification."""
     config = scope()
     if not config or phone != config["phone"] or str(session.get("user_id")) != ADMIN_ID:
+        return False
+    if config["channel"] == "office" and str(session.get("session_id")) != "office":
+        return False
+    if config["channel"] == "executive" and str(session.get("session_id")) == "office":
         return False
     now = now or datetime.now(timezone.utc)
     row = db[COLLECTION].find_one({"_id": phone, "session_id": str(session.get("session_id")),

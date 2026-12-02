@@ -75,6 +75,8 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def verify_operational_readback(self, rows):
+            return {"status": "confirmed", "requested": len(rows), "confirmed": len(rows), "mismatches": [], "manual_preserved": []}
         def existing_listing_ids(self, ids):
             written_ids = {str(row["listing_id"]) for row in writes}
             return written_ids & {str(value) for value in ids}
@@ -122,6 +124,8 @@ def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def verify_operational_readback(self, rows):
+            return {"status": "confirmed", "requested": len(rows), "confirmed": len(rows), "mismatches": [], "manual_preserved": []}
         def existing_listing_ids(self, ids):
             written_ids = {str(row["listing_id"]) for row in writes}
             return written_ids & {str(value) for value in ids}
@@ -160,6 +164,8 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def verify_operational_readback(self, rows):
+            return {"status": "confirmed", "requested": len(rows), "confirmed": len(rows), "mismatches": [], "manual_preserved": []}
         def existing_listing_ids(self, ids):
             written_ids = {str(row["listing_id"]) for row in writes}
             return written_ids & {str(value) for value in ids}
@@ -203,6 +209,8 @@ def test_write_readback_mismatch_prevents_operational_completion(monkeypatch, tm
         def upsert_listing(self, payload):
             writes.append(payload)
             return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
+        def verify_operational_readback(self, rows):
+            return {"status": "confirmed", "requested": len(rows), "confirmed": len(rows), "mismatches": [], "manual_preserved": []}
         def existing_listing_ids(self, ids):
             return set()
 
@@ -393,6 +401,8 @@ def test_partial_verified_records_are_retained_without_marking_batch_complete(mo
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def verify_operational_readback(self, rows):
+            return {"status": "confirmed", "requested": len(rows), "confirmed": len(rows), "mismatches": [], "manual_preserved": []}
         def existing_listing_ids(self, ids):
             written_ids = {str(row["listing_id"]) for row in writes}
             return written_ids & {str(value) for value in ids}
@@ -454,3 +464,30 @@ def test_operational_forwards_progress_and_cooperative_stop(monkeypatch, tmp_pat
     assert events[0] == {"phase": "discovery", "pages_visited": 1}
     assert events[-1]["phase"] == "persistence"
     assert events[-1]["mongo_saved"] == 0
+
+
+def test_readback_rejects_old_classifier_and_inconsistent_effective_state():
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    wanted = {"listing_id": "90000100", "batch_id": "batch",
+              "classification": {"state": "CORREDOR_SEGURO", "classification_filter": "2_MULTIPLE_PUBLISHER_ADS",
+                                 "classifier_version": "yapo-operational-v11-identity-first", "commercial_route": "CANJE_POTENCIAL"}}
+    observed = {"listing_id": "90000100", "batch_id": "batch", "classification_filter": "2_MULTIPLE_PUBLISHER_ADS",
+                "commercial_route": "CANJE_POTENCIAL", "operational_collection_hold": True, "assignment_ready": False,
+                "exclude_from_assignment": True,
+                "classification": {**wanted["classification"], "final": "BROKER_CONFIRMED", "effective_state": "CORREDOR_SEGURO"}}
+    class Collection:
+        def find(self, query, projection):
+            return [observed]
+    class Database:
+        def __getitem__(self, name):
+            return Collection()
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    store = MongoStore(SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion"), client=Client())
+    assert store.verify_operational_readback([wanted])["status"] == "confirmed"
+    observed["classification"]["classifier_version"] = "yapo-deterministic-v10"
+    observed["classification"]["effective_state"] = "INCIERTO"
+    report = store.verify_operational_readback([wanted])
+    assert report["status"] == "mismatch"
+    assert set(report["mismatches"][0]["fields"]) >= {"classification.classifier_version", "classification.effective_state"}

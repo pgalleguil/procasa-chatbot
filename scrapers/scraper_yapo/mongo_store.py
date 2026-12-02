@@ -174,7 +174,8 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        classification.setdefault("classifier_version", "yapo-deterministic-v6")
+        from .classification_pipeline import CLASSIFIER_VERSION
+        classification.setdefault("classifier_version", CLASSIFIER_VERSION)
         classification.setdefault("deepseek_status", "disabled")
         classification.setdefault("deepseek_call_executed", False)
         canonical_state = {
@@ -232,6 +233,15 @@ class MongoStore:
             reasons.add("yapo_owner_probability_state_conflict")
             classification["assignment_block_reasons"] = sorted(reasons)
             payload["classification"] = classification
+        if payload.get("operational_collection_hold") is True:
+            payload["assignment_ready"] = False
+            payload["exclude_from_assignment"] = True
+            reasons = sorted(set([*(payload["classification"].get("assignment_block_reasons") or []),
+                                  "yapo_operational_collection_hold"]))
+            payload["assignment_block_reasons"] = reasons
+            payload["classification"]["assignment_ready"] = False
+            payload["classification"]["exclude_from_assignment"] = True
+            payload["classification"]["assignment_block_reasons"] = reasons
         return payload
 
     @staticmethod
@@ -295,8 +305,8 @@ class MongoStore:
                     "review_priority", "classification_evidence", "classification_debug",
                     "assignment_ready", "exclude_from_assignment", "assignment_block_reasons",
                 })
-            if record.get("operational_collection_hold"):
-                # Preserve an existing human decision; new documents are held.
+            if record.get("operational_collection_hold") and self._human_confirmed_classification(existing.get("classification")):
+                # Preserve an existing human decision and its review flags.
                 protected.update({"manual_review_required", "operational_collection_hold"})
             if existing.get("fecha_publicacion") and not payload.get("fecha_publicacion"):
                 protected.update({

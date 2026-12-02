@@ -23,6 +23,11 @@ TEXT = "3_TITLE_DESCRIPTION_IA"
 TERMS = {"propiedad", "propiedades", "inmobiliaria", "inmobiliarias",
          "inmobiliario", "inmobiliarios", "corredor", "corredora", "corredores",
          "corretaje", "broker", "brokers", "casa", "casas", "realty"}
+# Distinctive real-estate markers remain informative when glued to a
+# commercial brand (e.g. MarcaPropiedades). Do not use broad substrings
+# such as "casa" or "propiedad" inside arbitrary personal names.
+COMPOUND_TERMS = {"propiedades", "inmobiliaria", "inmobiliarias",
+                  "inmobiliario", "inmobiliarios", "corretaje", "realestate"}
 OWNER_CODES = {"OWNER_FIRST_PERSON_EXPLICIT", "OWNER_FIRST_PERSON_POSSESSION"}
 BROKER_CODES = {"EXPLICIT_COMMERCIAL_IDENTITY", "COMMISSION_OR_BROKERAGE_FEES", "COMMERCIAL_DESCRIPTION"}
 
@@ -46,7 +51,9 @@ def identity_gate(extracted):
         normalized = normalize_text(value)
         tokens = set(normalized.split())
         match = sorted(tokens & TERMS)
-        if match or "real estate" in normalized:
+        compact = "".join(normalized.split())
+        compound = sorted(term for term in COMPOUND_TERMS if term in compact)
+        if match or compound or "real estate" in normalized:
             return {"reason": "Nombre del publicador con denominación inmobiliaria.",
                     "evidence": [field + ":" + str(value)], "source": "publisher_commercial_name"}
     return None

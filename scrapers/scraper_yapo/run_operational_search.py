@@ -121,20 +121,11 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         if dry_run:
             counts["dry_run_candidates"] += 1
 
-    from .operational_classifier import TextAdjudicator
-    if use_ai:
-        config.deepseek_enabled = True
-        if ai_max_calls is not None:
-            config.deepseek_max_calls_per_session = int(ai_max_calls)
-        if ai_max_budget_usd is not None:
-            config.deepseek_max_budget_usd_per_session = float(ai_max_budget_usd)
-        if not 1 <= int(config.deepseek_max_calls_per_session) <= 187:
-            raise ValueError("IA requiere un límite explícito de 1 a 187 llamadas por sesión.")
-        if not 0 < float(config.deepseek_max_budget_usd_per_session) <= 3.74:
-            raise ValueError("IA requiere presupuesto explícito mayor a 0 y máximo USD 3,74.")
-        if not config.deepseek_api_key:
-            raise ValueError("La API de DeepSeek no está configurada.")
-    adjudicator = TextAdjudicator(config, on_update=progress) if use_ai else None
+    # V13 intentionally disables API and cache adjudication, including legacy
+    # UI flags. Operational search must not incur IA charges.
+    use_ai = False
+    config.deepseek_enabled = False
+    adjudicator = None
     # The checkpoint callback runs while run_search is still active, before it
     # has produced its final summary. Keep an empty summary available so early
     # progress events cannot fail with an unbound local.

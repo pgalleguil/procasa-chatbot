@@ -664,6 +664,7 @@ def discover_listing_urls(
     proxy_manager: ProxyManager | None = None,
     page_filter_validator: Callable[[str, str], dict[str, Any]] | None = None,
     force_refresh: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict]:
     config = config or AppConfig()
     config.ensure_layout()
@@ -807,6 +808,8 @@ def discover_listing_urls(
                 discovered.append({**discovery_record, "url": url, "source_search_url": start_url, "source_page_url": current_url, "page_number": page_number, "discovered_at": _utcnow(), "batch_id": batch_id})
                 page_new += 1
             report["pages"].append({"page_number": page_number, "url": current_url, "status": "complete" if page_records else "empty", "listing_count": len(page_records), "duplicate_count": duplicate_count, "new_count": page_new, "anchors_total": anchors_total, "filter_validation": filter_validation, "html_path": str(download.html_path), "selection_truncated": bool(report["selection_truncated"])})
+            if progress_callback:
+                progress_callback({"stage": "discovery", "pages": len(report["pages"]), "found": len(discovered), "proxy_requests": report["proxy_requests"]})
             next_url, terminal_verified, evidence = _pagination_state(download.html, current_url)
             report["pages"][-1]["pagination_evidence"] = evidence
             if next_url:

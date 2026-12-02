@@ -156,7 +156,7 @@ class PDFGeneratorVisitas:
             Story.append(Paragraph(f"<b>Código de Verificación:</b> {contract_data['visita_code']}", normal_style))
             Story.append(Spacer(1, 0.02 * inch))
         
-        Story.append(Paragraph("Cumpliendo su encargo para comprar/arrendar una propiedad le ofrecemos las siguientes:", normal_style))
+        Story.append(Paragraph("Ejercicio de prueba técnica, sin encargo de corretaje ni visita real." if pilot else "Cumpliendo su encargo para comprar/arrendar una propiedad le ofrecemos las siguientes:", normal_style))
         Story.append(Spacer(1, 0.05 * inch))
         
         Story.append(Paragraph("<b>Propiedad</b>", normal_style))
@@ -381,11 +381,11 @@ Ley 19.799."""
         title_style.alignment = 1
         
         Story = []
-        Story.append(Paragraph("INFORME LEGAL - EVIDENCIA DIGITAL", title_style))
+        Story.append(Paragraph("INFORME TÉCNICO DE PRUEBA — SIN VALIDEZ COMERCIAL" if contract_data.get("pilot_test") is True else "INFORME LEGAL - EVIDENCIA DIGITAL", title_style))
         Story.append(Spacer(1, 0.14 * inch))
         
         Story.append(Paragraph("<b>1. Resumen Ejecutivo</b>", styles['Heading2']))
-        Story.append(Paragraph("El presente documento detalla la cadena de custodia y evidencia digital recopilada durante el proceso de aceptación electrónica del contrato, en cumplimiento con la Ley 19.799 sobre Documentos Electrónicos y Firma Electrónica.", styles['Normal']))
+        Story.append(Paragraph("Registro técnico de una prueba sin obligaciones comerciales." if contract_data.get("pilot_test") is True else "El presente documento detalla la cadena de custodia y evidencia digital recopilada durante el proceso de aceptación electrónica del contrato, en cumplimiento con la Ley 19.799 sobre Documentos Electrónicos y Firma Electrónica.", styles['Normal']))
         Story.append(Spacer(1, 0.14 * inch))
         
         # Timeline

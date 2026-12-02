@@ -493,8 +493,11 @@ def validate_listing_filters(
             }
             reasons.append(f"{name}_out_of_range")
 
-    from .detail_filters import check_detail_filters
-    extra = check_detail_filters(search.detail_filters, extracted, _lookup_numeric)
+    try:
+        from .detail_filters import check_detail_filters
+    except ImportError:
+        from detail_filters import check_detail_filters
+    extra = check_detail_filters(getattr(search, "detail_filters", {}), extracted, _lookup_numeric)
     checks.update(extra)
     reasons.extend(key + "_" + value["status"] for key, value in extra.items() if value["status"] != "pasa")
     statuses = {item["status"] for item in checks.values()}
@@ -1101,6 +1104,8 @@ def run_search(
         try:
             record_callback(record, phase)
             summary["staging_upsert_callbacks"] += 1
+            if progress_callback and phase == "preliminary":
+                progress_callback({"stage": "details", "proxy_requests": summary["proxy_requests"]})
         except Exception as exc:
             listing_id = str(record.get("listing_id") or "unknown")
             raise RuntimeError(f"yapo_staging_checkpoint_failed:{listing_id}:{type(exc).__name__}") from None

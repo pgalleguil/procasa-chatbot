@@ -102,14 +102,18 @@ def drive_for_document(document):
 
 def _contact_isolated(db, phone):
     variants = [phone, phone[1:], phone[3:]]
-    if db["leads"].find_one({"$or": [
-        {k: {"$in": variants}} for k in ("phone","telefono","prospecto.telefono",
-            "prospecto.phone","phone_normalized")
-    ]}, {"_id": 1}):
+    config = pilot.scope()
+    office = bool(config and config["channel"] == "office" and phone == pilot.ADMIN_PHONE == config["phone"])
+    lead_query = {"$or": [{k: {"$in": variants}} for k in ("phone","telefono","prospecto.telefono", "prospecto.phone","phone_normalized")]}
+    if office:
+        lead_query["lifecycle.current_assignment_cycle_id"] = {"$exists": True, "$nin": [None, ""]}
+    if db["leads"].find_one(lead_query, {"_id": 1}):
         return False
-    if db["usuarios"].find_one({"$or": [
-        {"telefono": {"$in": variants}}, {"phone": {"$in": variants}}
-    ]}, {"_id": 1}):
+    staff_query = {"$or": [{"telefono": {"$in": variants}}, {"phone": {"$in": variants}}]}
+    if office:
+        from bson import ObjectId
+        staff_query["_id"] = {"$ne": ObjectId(pilot.ADMIN_ID)}
+    if db["usuarios"].find_one(staff_query, {"_id": 1}):
         return False
     return not db["universo_cartera_prop360"].find_one({"$or": [
         {"datos_propietario." + k: {"$in": variants}} for k in
@@ -150,13 +154,21 @@ def _current(db, row):
     actor = pilot.authorized_actor(db, config)
     if not actor or actor.get("username") != row["username"]:
         raise RuntimeError("pilot_actor_changed")
-    if str((actor.get("wasender") or {}).get("session_id")) != row["session_id"]:
+    if row.get("channel") == "office":
+        if row["session_id"] != "office":
+            raise RuntimeError("pilot_wrong_office_scope")
+    elif str((actor.get("wasender") or {}).get("session_id")) != row["session_id"]:
         raise RuntimeError("pilot_session_changed")
     return actor
 
 
 def _sender(db, row, actor):
-    from .document_executive_delivery import resolve_document_sender
+    from .document_executive_delivery import resolve_document_sender, office_session
+    if row.get("channel") == "office":
+        session = office_session(db)
+        if not session or session.get("user_id") != "office" or session.get("session_id") != "office":
+            raise RuntimeError("pilot_office_not_ready")
+        return session
     session = resolve_document_sender(db, {"created_by": actor["username"], "status": "created"}, actor["username"])
     if str(session["user_id"]) != row["actor_id"] or str(session["session_id"]) != row["session_id"]:
         raise RuntimeError("pilot_wrong_sender")
@@ -239,6 +251,8 @@ async def create_order(db, row, values):
     await asyncio.to_thread(db[DOCS].insert_one, doc)
     message = signature_invitation(name=fields["nombre"], property_code=row["property_code"],
         token=token[3:], executive_name=actor["nombre"]).replace("/visitas/view/"+token[3:], "/visitas/view/"+token)
+    if row.get("channel") == "office":
+        message = message.replace(f"Saludos, {actor['nombre']} – PROCASA.", "Saludos, equipo PROCASA.")
     message = "[PILOTO PROCASA — documento de prueba sin obligaciones comerciales]\n\n"+message
     try:
         state, pid, reason = await _send(db, row, message)
@@ -296,6 +310,27 @@ async def process_due(db):
             await asyncio.to_thread(db[pilot.COLLECTION].update_one, guard, {"$set": deferred})
             return "deferred"
         dispatch_guard = _guard(row, "dispatching")
+        if row.get("channel") == "office" and not row.get("intent_alert_state"):
+            # One administrator alert for the entire test case. Reserve before
+            # network I/O; a crash or uncertain receipt must never trigger a retry.
+            reserved = await asyncio.to_thread(db[pilot.COLLECTION].update_one,
+                {**dispatch_guard, "intent_alert_state": {"$exists": False}},
+                {"$set": {"intent_alert_state": "reserved"}})
+            if reserved.modified_count != 1:
+                raise RuntimeError("pilot_alert_already_reserved")
+            alert = (
+                "[PILOTO PROCASA] VISITA SOLICITADA — OFICINA\n"
+                f"Cliente de prueba: {row['phone']}\n"
+                f"Propiedad: https://www.procasa.cl/{row['property_code']}\n"
+                "Consulta al propietario omitida (simulación)."
+            )
+            ast, apid, ar = await _send(db, row, alert)
+            await asyncio.to_thread(db[pilot.COLLECTION].update_one, dispatch_guard,
+                {"$set": {"intent_alert_state": ast, "intent_alert_provider_id": apid,
+                          "intent_alert_reason": ar}})
+            if ast != "accepted":
+                raise RuntimeError("pilot_intent_alert_not_confirmed")
+            await asyncio.sleep(5)
         if effect["kind"] == "client_message":
             state, pid, reason = await _send(db, row, effect["message"])
             fields = {"state": next_state if state == "accepted" else "manual_review",

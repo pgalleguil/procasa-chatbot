@@ -371,7 +371,7 @@ def test_visit_outbox_real_mongo_office_resolution_and_concurrency(db, monkeypat
             db, claimed, str(i), now=NOW), range(6)))
     assert results.count(True) == 1
     assert not alerts._reserve_shared(db, claimed, "repeat", now=NOW + timedelta(hours=1))
-    assert alerts._reserve_shared(db, claimed, "future", now=NOW + timedelta(hours=25))
+    assert not alerts._reserve_shared(db, claimed, "future", now=NOW + timedelta(days=30))
     alerts._finish(db, lead["_id"], oid, "accepted", "synthetic-provider")
     assert alerts._pending(db, 3) == []
     assert db.leads.find_one({"_id": lead["_id"]})["commercial_intelligence"]["visit_admin_alerts"][0]["provider_message_id"] == "synthetic-provider"

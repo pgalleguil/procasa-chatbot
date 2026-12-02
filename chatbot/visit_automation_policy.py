@@ -153,7 +153,7 @@ def next_actions(case, availability, *, verified_values, preference, now):
         return []
     if not case.get("property_code") or not case.get("owner_key") or not case.get("assignment_cycle_id"):
         return ["WAIT_FOR_CANONICAL_PROPERTY_OR_ASSIGNMENT"]
-    if case.get("contact_allowed") is not True:
+    if case.get("contact_allowed") is not True or case.get("human_takeover") is True:
         return ["MANUAL_REVIEW"]
     availability_status = availability_state(availability, key=case["owner_key"],
                                              operation=case.get("operation"), now=now)
@@ -161,6 +161,12 @@ def next_actions(case, availability, *, verified_values, preference, now):
         return [] if case.get("alternative_alert_recorded") else ["ALERT_ADMIN_ALTERNATIVES"]
     if availability_status in {"price_changed", "failed", "review"}:
         return ["MANUAL_REVIEW"]
+    if case.get("data_collection_declined") is True:
+        return ["MANUAL_REVIEW_CLIENT_PRIVACY"]
+    if case.get("order_id"):
+        return ["CONTINUE_COORDINATION"] if availability_status == "available" else ["MANUAL_REVIEW"]
+    if availability_status == "available" and case.get("signature_mode") in {"physical", "declined"}:
+        return ["CONTINUE_WITH_PHYSICAL_ORDER" if case["signature_mode"] == "physical" else "OFFER_PHYSICAL_ORDER"]
     actions = []
     if availability_status == "needs_confirmation":
         actions.append("REQUEST_OWNER_AVAILABILITY")
@@ -181,14 +187,7 @@ def next_actions(case, availability, *, verified_values, preference, now):
         if not schedule_known and not case.get("schedule_question_pending"):
             actions.append("REQUEST_CLIENT_DAYS_AND_TIMES")
         if not missing and schedule_known:
-            if case.get("signature_mode") == "physical":
-                actions.append("CONTINUE_WITH_PHYSICAL_ORDER")
-            elif case.get("signature_mode") == "declined":
-                actions.append("OFFER_PHYSICAL_ORDER")
-            elif case.get("order_id"):
-                actions.append("CONTINUE_COORDINATION")
-            else:
-                actions.append("ISSUE_ORDER_VIA_EXISTING_SERVICE")
+            actions.append("ISSUE_ORDER_VIA_EXISTING_SERVICE")
     return actions
 
 

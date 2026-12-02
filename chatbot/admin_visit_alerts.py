@@ -7,7 +7,7 @@ independent office WhatsApp transport. Ambiguous sends require manual review.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 import logging
@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 FLAG = "PROCASA_ADMIN_VISIT_ALERTS_ENABLED"
 FIELD = "commercial_intelligence.visit_admin_alerts"
 PENDING = FIELD + ".status"
-CROSS_CHANNEL_WINDOW = timedelta(hours=24)
 
 
 def enabled():
@@ -143,24 +142,21 @@ def bind_office_visits(db, *, lead, event):
 
 
 def _reserve_shared(db, doc, oid, *, now=None):
-    """Suppress cross-channel repetitions for 24h, not future opportunities forever.
+    """Exactly one reserved notification per canonical lead and property.
 
-    Atomic claim against a stable unique key; an ambiguous send stays reserved.
-    Individual opportunity replay is independently blocked by the outbox state.
+    Both ingress channels share this permanent unique key. An ambiguous
+    provider result must not trigger another automatic attempt.
     """
     code = _property_code(doc)
     if not code:
         return False
-    now = now or datetime.now(timezone.utc)
     identity = sha256(f"{doc['_id']}:{code}".encode()).hexdigest()
     try:
-        result = db["crm_visit_admin_delivery_keys"].update_one(
-            {"_id": identity, "reserved_at": {"$lte": now - CROSS_CHANNEL_WINDOW}},
-            {"$set": {"lead_id": doc["_id"], "property_code": code,
-                      "opportunity_id": oid, "reserved_at": now}},
-            upsert=True,
+        db["crm_visit_admin_delivery_keys"].insert_one(
+            {"_id": identity, "lead_id": doc["_id"], "property_code": code,
+             "opportunity_id": oid, "reserved_at": now or datetime.now(timezone.utc)},
         )
-        return bool(result.modified_count or result.upserted_id is not None)
+        return True
     except DuplicateKeyError:
         return False
 

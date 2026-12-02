@@ -1,0 +1,133 @@
+"""Exhaustive filtered Yapo collection; production writes are explicit by choosing this command."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from .config import AppConfig
+from .mongo_store import MongoStore
+from .pilot import run_search
+from .search_config import SearchConfig
+
+
+def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False) -> dict[str, Any]:
+    if not search.live or any(value is not None for value in (
+        search.max_pages, search.max_listings, search.candidate_pool_size,
+    )):
+        raise ValueError("La ejecución operativa exige todas las páginas y todos los anuncios, sin cuotas.")
+    if not config.mongo_uri:
+        raise RuntimeError("MONGO_URI requerido.")
+    if (config.mongo_db, config.mongo_collection) != ("URLS", "propiedades_captacion"):
+        raise RuntimeError("Destino incorrecto: configura MONGO_DB=URLS y CAPTACION_COLLECTION_NAME=propiedades_captacion.")
+    from dataclasses import replace
+    from .proxy_manager import ProxyManager
+    proxy = ProxyManager.from_config(config)
+    if not proxy.has_proxies() or proxy.provider != "flashproxy":
+        raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    batch = search.batch_id or config.generate_batch_id()
+    out = Path(search.output_dir or config.reports_dir / "operational_search")
+    out.mkdir(parents=True, exist_ok=True)
+    search = replace(search, batch_id=batch, output_dir=str(out))
+    journal = out / f"yapo_operational_{batch}_checkpoint.jsonl"
+    store = MongoStore(config)
+    counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
+              "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
+              "dry_run_candidates": 0}
+    errors: list[dict[str, str]] = []
+
+    def checkpoint(record: dict[str, Any], phase: str) -> None:
+        # Persist local recovery evidence before touching Mongo. Do not write
+        # preliminary classification: the batch correlation is not finished.
+        with journal.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
+        if phase != "final":
+            return
+        if record.get("html_validation_status") != "OK" or record.get("needs_rescrape"):
+            if (record.get("classification") or {}).get("state") == "AD_REMOVED":
+                counts["removed"] += 1
+            else:
+                counts["pending"] += 1
+            # Never overwrite an existing usable property with a sparse error
+            # or removal placeholder. Preserve it in the local checkpoint.
+            return
+        if record.get("filter_status") == "FUERA_DE_FILTRO":
+            counts["outside_filter"] += 1
+        payload = dict(record)
+        # Storage is separate from distribution: new records remain held
+        # for review until the CRM release workflow has been validated.
+        payload["operational_collection_hold"] = True
+        payload["manual_review_required"] = True
+        payload["mongo_write_executed"] = not dry_run
+        if dry_run:
+            store._sanitize_payload(payload)
+            store._yapo_identity_query(payload)
+            counts["dry_run_candidates"] += 1
+            return
+        try:
+            result = store.upsert_listing(payload)
+            counts["writes"] += 1
+            counts["inserted"] += int(result.get("upserted_id") is not None)
+            counts["matched"] += int(result.get("matched_count") or 0)
+            counts["modified"] += int(result.get("modified_count") or 0)
+            record["mongo_write_executed"] = True
+        except Exception as exc:
+            counts["write_errors"] += 1
+            errors.append({"listing_id": str(record.get("listing_id") or ""), "error_type": type(exc).__name__})
+            # Stop writes on the first error; retry a fresh idempotent run.
+            raise
+
+    try:
+        summary = run_search(
+            search, config, include_existing=True, prioritize_new_with_control=False,
+            balance_page_depth=False, verify_current_availability=True,
+            fresh_detail_only=True, record_callback=checkpoint,
+        )
+    except Exception as exc:
+        summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
+                   "operational_error_type": type(exc).__name__}
+    summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
+    summary["mongo_writes"] = counts["writes"]
+    summary["persistence"] = counts
+    summary["persistence_errors"] = errors
+    summary["checkpoint_path"] = str(journal)
+    summary["operational_complete"] = bool(
+        summary.get("pagination_complete") and summary.get("listing_selection_complete")
+        and summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
+        and summary.get("detail_processing_complete") and not summary.get("stopped_on_portal_block")
+        and not counts["pending"] and not counts["write_errors"]
+        and summary.get("records_selected_for_processing") == summary.get("ads_discovered_unique")
+        and (counts["writes"] + counts["removed"] + counts["dry_run_candidates"])
+            == summary.get("ads_discovered_unique")
+    )
+    path = out / f"yapo_operational_{batch}_summary.json"
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Yapo: búsqueda filtrada exhaustiva y almacenamiento en MongoDB.")
+    parser.add_argument("--region", default="Región Metropolitana")
+    parser.add_argument("--comuna", action="append", required=True)
+    parser.add_argument("--operacion", required=True)
+    parser.add_argument("--tipo", required=True)
+    parser.add_argument("--moneda", choices=["UF", "CLP"])
+    parser.add_argument("--precio-min")
+    parser.add_argument("--precio-max")
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--batch-id", default="")
+    parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
+    args = parser.parse_args(argv)
+    search = SearchConfig(
+        region=args.region, communes=tuple(args.comuna), operation=args.operacion,
+        property_type=args.tipo, price_min=args.precio_min, price_max=args.precio_max,
+        price_currency=args.moneda, output_dir=args.output_dir, batch_id=args.batch_id, live=True,
+    )
+    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run)
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return 0 if summary.get("operational_complete") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

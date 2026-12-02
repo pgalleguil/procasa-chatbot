@@ -387,9 +387,14 @@ def enrich_batch_publisher_profiles(
 
     resolved_identity = set()
     if skip_known_identity:
-        from .operational_classifier import identity_gate
+        from .operational_classifier import identity_gate, multiple_ads_gate
+        def already_decisive(i):
+            record = records[i]
+            row = {**(record.get("details") or {}),
+                   **{k: v for k, v in record.items() if k != "details" and v not in (None, "", [], {})}}
+            return bool(identity_gate(row) or multiple_ads_gate(row)[0])
         for profile_id, indexes in groups.items():
-            if all(identity_gate({**(records[i].get("details") or {}), **{k: v for k, v in records[i].items() if k != "details" and v not in (None, "", [], {})}}) for i in indexes):
+            if all(already_decisive(i) for i in indexes):
                 resolved_identity.add(profile_id)
     ordered = sorted(set(groups) - resolved_identity, key=profile_priority)
     cache: dict[str, dict[str, Any]] = {}

@@ -73,3 +73,31 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
     assert len(writes) == (0 if dry_run else 3)
     assert len(validated) == (3 if dry_run else 0)
     assert all(row["manual_review_required"] for row in writes + validated)
+
+
+def test_yapo_operational_hold_cannot_be_bypassed_by_incierto_state():
+    from captacion_assignment_eligibility import calculate_assignment_eligibility, apply_assignment_eligibility_fields
+    doc = {"source_portal": "yapo", "listing_id": "12345678", "title": "Casa",
+           "comuna": "Maipú", "classification": {"state": "INCIERTO"},
+           "operational_collection_hold": True, "pipeline_complete": True}
+    decision = calculate_assignment_eligibility(doc)
+    assert not decision["assignment_ready"]
+    assert "yapo_operational_collection_hold" in decision["assignment_block_reasons"]
+    apply_assignment_eligibility_fields(doc)
+    assert doc["classification"]["exclude_from_assignment"] is True
+
+
+def test_confirmed_removed_yapo_never_assignable():
+    from captacion_assignment_eligibility import calculate_assignment_eligibility
+    doc = {"source_portal": "yapo", "listing_id": "12345678", "title": "Casa",
+           "comuna": "Maipú", "classification": {"state": "INCIERTO"},
+           "availability_status": "DESACTIVADO", "pipeline_complete": True}
+    assert "yapo_listing_deactivated" in calculate_assignment_eligibility(doc)["assignment_block_reasons"]
+
+
+def test_publication_date_explicit_label_and_not_updated():
+    from bs4 import BeautifulSoup
+    from scrapers.scraper_yapo.publication_date import publication_candidates
+    soup = BeautifulSoup('<dl><dt>Publicado</dt><dd>28/11/2024</dd><dt>Actualizado</dt><dd>30/11/2024</dd></dl>', 'html.parser')
+    result = normalize_publication_date(publication_candidates(soup, {"dateModified": "2024-11-30"}))
+    assert result["fecha_publicacion"] == "2024-11-28"

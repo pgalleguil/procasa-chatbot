@@ -1,5 +1,6 @@
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
+from datetime import datetime, timezone
 
 import pytest
 
@@ -74,6 +75,7 @@ async def test_sender_uses_verified_recipient_and_records_acceptance(monkeypatch
     monkeypatch.setenv(alerts.FLAG, "1")
     monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
     monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: True)
     outcomes = []
     monkeypatch.setattr(alerts, "_finish", lambda *args: outcomes.append(args))
     sender = AsyncMock(return_value={"success": True, "provider_message_id": "id"})
@@ -101,6 +103,7 @@ async def test_uncertain_send_is_not_retried(monkeypatch):
     monkeypatch.setenv(alerts.FLAG, "1")
     monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
     monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: True)
     states = []
     monkeypatch.setattr(alerts, "_finish", lambda *args: states.append(args[-2]))
     sender = AsyncMock(return_value={"success": False, "provider_call_uncertain": True})
@@ -168,3 +171,81 @@ def test_sale_rounding_and_rent_decimals():
     assert alerts._amount(4261.5, "UF", "Venta") == "UF 4.262"
     assert alerts._amount(35.5, "UF", "Arriendo") == "UF 35,5"
     assert alerts._amount(175000000, "CLP", "Venta") == "$175.000.000"
+
+
+def test_office_request_is_persisted_before_property_resolution(monkeypatch):
+    monkeypatch.setenv(alerts.FLAG, "1")
+    db = MagicMock()
+    from chatbot.chatbot_queue import JOB_COLLECTION
+    repos = {"leads": MagicMock(), JOB_COLLECTION: MagicMock()}
+    db.__getitem__.side_effect = repos.__getitem__
+    repos[JOB_COLLECTION].find.return_value = [{"_id": "job"}]
+    repos["leads"].find_one.return_value = {"_id": LEAD_ID, "conversation_id": "conv"}
+    repos["leads"].update_one.return_value.modified_count = 1
+    claim = {"_id": "batch:123", "phone": "+56911112222",
+             "conversation_id": "conv",
+             "snapshot": [{"job_id": "job", "provider_id": "provider",
+                           "received_at": datetime.now(timezone.utc)}]}
+    assert alerts.record_office_visit(db, claimed=claim, generation_id="generation")
+    query, update = repos["leads"].update_one.call_args.args
+    assert query["messages"]["$elemMatch"]["lead_intent"] == "ASK_VISIT"
+    assert query["messages"]["$elemMatch"]["generation_id"] == "generation"
+    assert update["$push"][alerts.FIELD]["status"] == "waiting_property"
+    repos["leads"].update_one.return_value.modified_count = 0
+    assert not alerts.record_office_visit(db, claimed=claim, generation_id="generation")
+    repos[JOB_COLLECTION].find.return_value = [{"_id": "job", "is_test": True}]
+    assert not alerts.record_office_visit(db, claimed=claim, generation_id="generation")
+
+
+def test_office_request_requires_resolved_property_and_current_owner(monkeypatch):
+    monkeypatch.setenv(alerts.FLAG, "1")
+    db = MagicMock()
+    doc = lead()
+    doc["conversation_id"] = "conv"
+    event = {"commercial_processing_state": "waiting_property",
+             "resolved_property_code": "6639", "assignment_cycle_id": "cycle",
+             "source_inbound_provider_id": "provider", "received_at": datetime.now(timezone.utc)}
+    alerts.bind_office_visits(db, lead=doc, event=event)
+    db.__getitem__.assert_not_called()
+    event["commercial_processing_state"] = "completed"
+    alerts.bind_office_visits(db, lead=doc, event=event)
+    query, update = db["leads"].update_one.call_args.args
+    assert update["$set"][alerts.FIELD + ".$[visit].status"] == "pending"
+    assert update["$set"][alerts.FIELD + ".$[visit].property_code"] == "6639"
+    assert query["lifecycle.current_assignment_cycle_id"] == "cycle"
+
+
+def test_office_alert_can_render_without_executive_conversation():
+    doc = lead()
+    doc["conversation_id"] = "conv"
+    doc["commercial_intelligence"] = {"visit_admin_alerts": [
+        {"source": "office_chatbot", "opportunity_id": OID, "conversation_id": "conv",
+         "property_code": "6639", "cycle_id": "cycle", "owner_id": "owner"}]}
+    assert "VISITA SOLICITADA" in alerts._message(doc, OID)
+    doc["codigo"] = "999"
+    assert alerts._message(doc, OID) is None
+
+
+def test_cross_channel_deduplication_is_shared_even_without_conversation():
+    from pymongo.errors import DuplicateKeyError
+    db = MagicMock()
+    doc = lead()
+    assert alerts._reserve_shared(db, doc)
+    first = db["crm_visit_admin_delivery_keys"].insert_one.call_args.args[0]["_id"]
+    doc["conversation_id"] = "conv"
+    db["crm_visit_admin_delivery_keys"].insert_one.side_effect = DuplicateKeyError("duplicate")
+    assert not alerts._reserve_shared(db, doc)
+    assert db["crm_visit_admin_delivery_keys"].insert_one.call_args.args[0]["_id"] == first
+
+
+@pytest.mark.asyncio
+async def test_duplicate_visit_does_not_call_provider(monkeypatch):
+    monkeypatch.setenv(alerts.FLAG, "1")
+    monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
+    monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: False)
+    monkeypatch.setattr(alerts, "_finish", lambda *args: None)
+    sender = AsyncMock()
+    assert await alerts.process_due(object(), send=sender,
+                                     recipient_lookup=lambda _: "admin-test") == ["duplicate_or_missing_context"]
+    sender.assert_not_awaited()

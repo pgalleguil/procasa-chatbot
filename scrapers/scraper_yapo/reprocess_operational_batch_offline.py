@@ -189,7 +189,7 @@ def _coverage(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> dict[str, int]:
     """Deterministic triage sample; deliberately not treated as a precision sample."""
-    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_IA": []}
+    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_RULES": []}
     forced: dict[str, dict[str, Any]] = {}
     for row in rows:
         result = row.get("classification") or {}
@@ -203,7 +203,7 @@ def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> d
         ordered = sorted(candidates, key=lambda row: hashlib.sha256(
             f"procasa-yapo-20261202|{row.get('listing_id') or ''}".encode("utf-8")
         ).hexdigest())
-        keep = len(ordered) if stage == "3_TITLE_DESCRIPTION_IA" else min(10, len(ordered))
+        keep = len(ordered) if stage == "3_TITLE_DESCRIPTION_RULES" else min(10, len(ordered))
         for row in ordered[:keep]:
             selected.setdefault(str(row.get("listing_id") or ""), (row, stage))
     for listing_id, row in forced.items():
@@ -243,16 +243,9 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     for row, match in zip(rows, registry):
         row["broker_registry_match"] = match
         row["details"]["broker_registry_match"] = match
+    # Legacy CLI options remain parseable, but V13 is rules-only.
+    use_deepseek = False
     adjudicator = None
-    if use_deepseek:
-        if not 1 <= max_ai_calls <= 187 or not 0 < max_ai_budget_usd <= 3.74:
-            raise ValueError("DeepSeek requiere límites explícitos: 1–187 llamadas y USD 0,01–3,74.")
-        if not config.deepseek_api_key:
-            raise RuntimeError("No hay API DeepSeek configurada en ENV_FILE.")
-        config.deepseek_enabled = True
-        config.deepseek_max_calls_per_session = max_ai_calls
-        config.deepseek_max_budget_usd_per_session = max_ai_budget_usd
-        adjudicator = TextAdjudicator(config)
     inputs = [{**(row.get("details") or {}), **{k: v for k, v in row.items() if k not in {"details", "classification_previous"}}} for row in rows]
     before = dict(Counter(str((row.get("classification_previous") or {}).get("state") or "SIN_CLASIFICAR") for row in rows))
     results = classify_operational_batch(inputs, adjudicator=adjudicator)
@@ -278,7 +271,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     profile_counts = {
         stage: len({str(row.get("seller_profile_id")) for row in rows
                     if (row.get("classification") or {}).get("classification_filter") == stage and row.get("seller_profile_id")})
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
     }
     changed = sum(
         str((row.get("classification_previous") or {}).get("state") or "") != str((row.get("classification") or {}).get("state") or "")
@@ -329,7 +322,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     report["human_review_sample_path"] = str(review_sample_path)
     report["human_review_sample_size"] = sum(
         review_sample_counts.get(stage, 0)
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
     )
     report["human_review_sample_strata"] = review_sample_counts
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

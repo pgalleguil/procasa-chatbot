@@ -1471,6 +1471,24 @@ def _same_property_candidate(left: dict[str, Any], right: dict[str, Any]) -> boo
     return bool(title_left and title_left == title_right)
 
 
+def _confirmed_distinct_property(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Unknown is not distinct. Require comparable location and title/address."""
+    def value(row, *keys):
+        return next((normalize_text(str(row.get(key) or "")).strip() for key in keys if row.get(key)), "")
+    l_loc, r_loc = value(left, "comuna_slug", "comuna"), value(right, "comuna_slug", "comuna")
+    l_title, r_title = value(left, "title", "titulo"), value(right, "title", "titulo")
+    l_address, r_address = value(left, "direccion_exacta"), value(right, "direccion_exacta")
+    if not l_loc or not r_loc:
+        return False
+    if _same_property_candidate(left, right):
+        return False
+    if l_address and r_address and l_address != r_address:
+        return True
+    if l_title and r_title:
+        return l_loc != r_loc or l_title != r_title
+    return False
+
+
 def _history_distinct_ads(extracted: dict[str, Any]) -> list[str]:
     profile = str(extracted.get("seller_profile_id") or "")
     current = str(extracted.get("listing_id") or "")
@@ -1498,7 +1516,7 @@ def _history_distinct_ads(extracted: dict[str, Any]) -> list[str]:
                 continue
         except (ValueError, TypeError):
             continue
-        if not _same_property_candidate(extracted, row):
+        if _confirmed_distinct_property(extracted, row):
             ids.append(ad_id)
     return ids if len(ids) > 1 else []
 
@@ -1524,7 +1542,7 @@ def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
             str(item.get("listing_id") or ""): item for item in rail.get("real_estate_listing_cards") or []
             if isinstance(item, dict)
         }
-        ids = [ad_id for ad_id in ids if not _same_property_candidate(extracted, cards_by_id.get(ad_id, {}))]
+        ids = [ad_id for ad_id in ids if _confirmed_distinct_property(extracted, cards_by_id.get(ad_id, {}))]
         if ids:
             return [current, *ids], "publisher_more_ads"
     profile = _fresh_exact_profile_context(extracted)
@@ -1538,7 +1556,7 @@ def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
     }
     others = sorted(ad_id for ad_id, item in cards.items()
                     if ad_id != current and current in cards
-                    and not _same_property_candidate(cards[current], item))
+                    and _confirmed_distinct_property(cards[current], item))
     if others:
         return [current, *others], "exact_seller_profile"
     history = _history_distinct_ads(extracted)
@@ -2023,7 +2041,7 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
                 current_id = str(records[index]["listing_id"])
                 ids = sorted({str(records[other]["listing_id"]) for other in eligible
                               if other != index and str(records[other]["listing_id"]) != current_id
-                              and not _same_property_candidate(records[index], records[other])})
+                              and _confirmed_distinct_property(records[index], records[other])})
                 if ids:
                     _apply_multiple_ads_policy(result, [current_id, *ids], "exact_profile_current_batch")
         evidence_sources = []

@@ -27,11 +27,10 @@ def owner_reply(text, *, correlated=False, unique_open_request=False):
     if not correlated or not unique_open_request:
         return "review"
     t = normalized(text)
-    if not t or "?" in str(text) or re.search(r"\b(?:otra|otro|creo|quizas|tal vez|parece|depende|no se|no estoy segur[oa]|si se|si queda|si esta|si sigue)\b", t):
+    if not t or "?" in str(text) or re.search(r"\b(?:otra|otro|creo|quizas|tal vez|parece|depende|no se|no estoy segur[oa]|si se|si queda)\b", t):
         # "sí, sigue disponible" is explicit; unaccented conditional "si sigue
         # disponible" without punctuation must stay ambiguous.
-        if not (re.match(r"^\s*sí\s*[,!.]", str(text), re.I) and not re.search(r"\b(?:otra|otro|creo|quizas|tal vez|parece|depende|no se)\b", t)):
-            return "review"
+        return "review"
     if re.search(r"\b(?:pero|aunque|salvo|excepto|siempre que)\b", t):
         return "review"
     if re.fullmatch(r"(?:hola |buenas |buenos dias )?(?:no |no gracias |ya )?(?:la |lo |el departamento |la casa |la propiedad )?(?:vendi|vendimos|arrende|arrendamos|esta vendid[oa]|esta arrendad[oa]|se vendio|se arrendo|no esta disponible|ya no esta disponible|no sigue disponible)(?: gracias| saludos)?", t):
@@ -119,7 +118,7 @@ def client_reply(text, *, evidence_id, search_id, now, authenticated=False,
         # explicit self-identification rather than guessing from words.
         result["review"] = True
 
-    if re.search(r"\b(?:no puedo|no me acomoda|no me sirve|excepto|menos|antes podia|ya no puedo|tal vez|quizas|depende|creo que)\b", t):
+    if re.search(r"\b(?:no puedo|no me acomoda|no me sirve|excepto|menos|antes podia|ya no puedo|tal vez|quizas|depende|creo que|solo esta semana|esta vez)\b", t):
         if re.search(rf"\b(?:{DAYS}|manana|tarde|hora|horario)\b", t):
             result["review"] = True
             result["preference_invalidated"] = True

@@ -178,7 +178,10 @@ def test_upsert_uses_portal_safe_identity_and_preserves_crm_and_human_decision(m
     query, update, upsert = collection.update_args
     assert result["matched_count"] == 1
     assert upsert is False
-    assert "$and" in query and query["$and"][0] == {"listing_id": {"$in": ["25898826", 25898826]}}
+    identity = query["$and"][0]
+    assert "$or" in identity
+    assert {"listing_id": {"$in": ["25898826", 25898826]}} in identity["$or"]
+    assert any("url" in clause for clause in identity["$or"])
     assert "gestion" not in update["$set"]
     assert "created_at" not in update["$set"]
     assert "classification" not in update["$set"]

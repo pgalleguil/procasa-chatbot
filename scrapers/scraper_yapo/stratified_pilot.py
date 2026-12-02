@@ -635,7 +635,7 @@ def run_stratified_pilot(
         "data_quality_coverage": _audit_coverage(records),
         "quality_score_average": round(sum(scores) / len(scores), 2) if scores else None,
         "quality_score_records": len(scores),
-        "quality_score_formula_version": "yapo-quality-v1",
+        "quality_score_formula_version": "yapo-quality-v2",
         "quality_score_components": {
             key: {"score": round(sum((row.get("quality_score_components") or {}).get(key, {}).get("score", 0) for row in records if row.get("quality_score_status") == "scored") / len(scores), 2) if scores else None,
                   "max": value}

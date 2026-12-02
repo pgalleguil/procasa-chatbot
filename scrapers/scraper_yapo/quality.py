@@ -6,7 +6,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-QUALITY_SCORE_VERSION = "yapo-quality-v1"
+QUALITY_SCORE_VERSION = "yapo-quality-v2"
 QUALITY_SCORE_WEIGHTS = {"integrity": 30, "identity": 20, "availability": 20, "extraction": 30}
 
 
@@ -99,12 +99,17 @@ def calculate_quality_score(record: dict[str, Any], *, now: datetime | None = No
         record.get("superficie_total"), record.get("superficie_util"),
     )
     extraction_checks = {
-        "title": (4, _present(record.get("title"))),
-        "description": (7, bool(description)),
+        "title": (3, _present(record.get("title"))),
+        "description": (6, bool(description)),
         "description_complete": (2, bool(description) and not bool(record.get("descripcion_is_truncated"))),
-        "surface": (6, surface_present),
-        "photographs": (5, bool(images)),
-        "exact_address": (3, _present(record.get("direccion_exacta"))),
+        "surface": (5, surface_present),
+        "photographs": (4, bool(images)),
+        "exact_address": (2, _present(record.get("direccion_exacta"))),
+        "exact_publication_date": (5, bool(
+            str(record.get("fecha_publicacion_status") or "").upper() == "EXACTA"
+            and _present(record.get("fecha_publicacion"))
+            and _present(record.get("fecha_publicacion_source"))
+        )),
         "usable_contact_data": (3, bool(
             record.get("contact_data_available") or record.get("contact_phone_data_available")
             or record.get("contact_email_data_available") or record.get("contact_whatsapp_data_available")
@@ -158,5 +163,5 @@ def calculate_quality_score(record: dict[str, Any], *, now: datetime | None = No
         "quality_score_version": QUALITY_SCORE_VERSION,
         "quality_score_components": components,
         "quality_score_weights": dict(QUALITY_SCORE_WEIGHTS),
-        "quality_score_note": "Puntaje documental por integridad, identidad capturada, disponibilidad verificada y extracción; no es probabilidad de propietario.",
+        "quality_score_note": "Puntaje documental v2: incluye fecha exacta de publicación dentro de extracción; no es probabilidad de propietario.",
     }

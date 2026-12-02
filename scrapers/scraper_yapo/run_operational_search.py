@@ -34,8 +34,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     store = MongoStore(config)
     counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
               "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
-              "dry_run_candidates": 0}
+              "final_records": 0, "staged_candidates": 0, "dry_run_candidates": 0}
     errors: list[dict[str, str]] = []
+    staged_payloads: list[dict[str, Any]] = []
 
     def checkpoint(record: dict[str, Any], phase: str) -> None:
         # Persist local recovery evidence before touching Mongo. Do not write
@@ -44,39 +45,36 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
         if phase != "final":
             return
-        if record.get("html_validation_status") != "OK" or record.get("needs_rescrape"):
-            if (record.get("classification") or {}).get("state") == "AD_REMOVED":
+        counts["final_records"] += 1
+        classification = record.get("classification") or {}
+        if classification.get("state") == "AD_REMOVED" or record.get("scrape_stage") == "ad_removed":
+            if record.get("html_validation_status") == "LISTING_REMOVED" and not record.get("needs_rescrape"):
                 counts["removed"] += 1
             else:
                 counts["pending"] += 1
-            # Never overwrite an existing usable property with a sparse error
-            # or removal placeholder. Preserve it in the local checkpoint.
             return
-        if record.get("filter_status") == "FUERA_DE_FILTRO":
+        if record.get("html_validation_status") != "OK" or record.get("needs_rescrape"):
+            counts["pending"] += 1
+            return
+        filter_status = str(record.get("filter_status") or "")
+        if filter_status == "FUERA_DE_FILTRO":
             counts["outside_filter"] += 1
+            return
+        if filter_status != "PASA":
+            counts["pending"] += 1
+            return
         payload = dict(record)
         # Storage is separate from distribution: new records remain held
         # for review until the CRM release workflow has been validated.
         payload["operational_collection_hold"] = True
         payload["manual_review_required"] = True
-        payload["mongo_write_executed"] = not dry_run
+        payload["mongo_write_executed"] = False
+        payload = store._sanitize_payload(payload)
+        store._yapo_identity_query(payload)
+        staged_payloads.append(payload)
+        counts["staged_candidates"] += 1
         if dry_run:
-            store._sanitize_payload(payload)
-            store._yapo_identity_query(payload)
             counts["dry_run_candidates"] += 1
-            return
-        try:
-            result = store.upsert_listing(payload)
-            counts["writes"] += 1
-            counts["inserted"] += int(result.get("upserted_id") is not None)
-            counts["matched"] += int(result.get("matched_count") or 0)
-            counts["modified"] += int(result.get("modified_count") or 0)
-            record["mongo_write_executed"] = True
-        except Exception as exc:
-            counts["write_errors"] += 1
-            errors.append({"listing_id": str(record.get("listing_id") or ""), "error_type": type(exc).__name__})
-            # Stop writes on the first error; retry a fresh idempotent run.
-            raise
 
     try:
         summary = run_search(
@@ -88,18 +86,66 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
                    "operational_error_type": type(exc).__name__}
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
+
+    expected = int(summary.get("ads_discovered_unique") or 0)
+    accounted = counts["staged_candidates"] + counts["removed"] + counts["outside_filter"] + counts["pending"]
+    counts["unaccounted"] = max(0, expected - accounted)
+    history = summary.get("publisher_history_metrics") or {}
+    history_verified = not int(history.get("profiles") or 0) or history.get("status") == "read_only"
+    ignored_removed_errors = lambda error: (
+        str(error).startswith("listing_invalid_or_removed:")
+        and str(error).endswith(":LISTING_REMOVED")
+    )
+    blocking_errors = [error for error in (summary.get("errors_or_blocks") or []) if not ignored_removed_errors(error)]
+    if search.price_currency == "UF" and (search.price_min is not None or search.price_max is not None):
+        uf_verified = bool(summary.get("uf_conversion_fresh")) and summary.get("uf_refresh_status") == "SII_OFFICIAL"
+    else:
+        uf_verified = True
+    ready_for_persistence = bool(
+        summary.get("pagination_complete") and summary.get("listing_selection_complete")
+        and summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
+        and summary.get("detail_processing_complete") and not summary.get("stopped_on_portal_block")
+        and not blocking_errors and history_verified and uf_verified
+        and not counts["pending"] and counts["unaccounted"] == 0
+        and counts["final_records"] == expected
+        and summary.get("records_selected_for_processing") == expected
+        and accounted == expected
+        and (not expected or summary.get("qa_verdict") == "PASSED_QA")
+    )
+    summary["persistence_gate"] = {
+        "ready": ready_for_persistence,
+        "expected_discovered": expected,
+        "final_records": counts["final_records"],
+        "accounted_records": accounted,
+        "publisher_history_verified": history_verified,
+        "uf_verified": uf_verified,
+        "qa_verdict": summary.get("qa_verdict"),
+        "blocking_error_count": len(blocking_errors),
+        "reason": "complete_verified_batch" if ready_for_persistence else "incomplete_or_unverified_batch_no_writes",
+    }
+
+    # Stage every record locally first. Only after full search, pagination,
+    # identity, detail and QA validation succeeds may a live run touch Mongo.
+    if ready_for_persistence and not dry_run:
+        for payload in staged_payloads:
+            try:
+                result = store.upsert_listing(payload)
+                counts["writes"] += 1
+                counts["inserted"] += int(result.get("upserted_id") is not None)
+                counts["matched"] += int(result.get("matched_count") or 0)
+                counts["modified"] += int(result.get("modified_count") or 0)
+            except Exception as exc:
+                counts["write_errors"] += 1
+                errors.append({"listing_id": str(payload.get("listing_id") or ""), "error_type": type(exc).__name__})
+                break
+
     summary["mongo_writes"] = counts["writes"]
     summary["persistence"] = counts
     summary["persistence_errors"] = errors
     summary["checkpoint_path"] = str(journal)
     summary["operational_complete"] = bool(
-        summary.get("pagination_complete") and summary.get("listing_selection_complete")
-        and summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
-        and summary.get("detail_processing_complete") and not summary.get("stopped_on_portal_block")
-        and not counts["pending"] and not counts["write_errors"]
-        and summary.get("records_selected_for_processing") == summary.get("ads_discovered_unique")
-        and (counts["writes"] + counts["removed"] + counts["dry_run_candidates"])
-            == summary.get("ads_discovered_unique")
+        ready_for_persistence and not counts["write_errors"]
+        and (dry_run or counts["writes"] + counts["removed"] + counts["outside_filter"] == expected)
     )
     path = out / f"yapo_operational_{batch}_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

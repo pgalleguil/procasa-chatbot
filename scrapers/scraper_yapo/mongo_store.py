@@ -248,36 +248,79 @@ class MongoStore:
         return payload
 
     @staticmethod
-    def _yapo_identity_query(record: dict[str, Any]) -> dict[str, Any]:
-        """Match a Yapo listing only when both its ID and portal are proven."""
-        url = MongoStore.normalize_listing_url(str(record.get("canonical_url") or record.get("url") or ""))
-        if not url:
-            raise ValueError("La URL del registro no pertenece a yapo.cl.")
-        listing_id = str(record.get("listing_id") or MongoStore._listing_id_from_url(url)).strip()
-        portal = {"$or": [
+    def _yapo_portal_query() -> dict[str, Any]:
+        return {"$or": [
             {"origen": "yapo"}, {"source_portal": "yapo"},
             {"url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
+            {"source_url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
             {"canonical_url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
         ]}
+
+    @staticmethod
+    def _yapo_identity_query(record: dict[str, Any]) -> dict[str, Any]:
+        """Match a Yapo listing by its portal-scoped ID or any exact URL alias."""
+        raw_urls = [record.get(key) for key in ("url", "source_url", "canonical_url", "resolved_url")]
+        urls = list(dict.fromkeys(
+            normalized for normalized in (MongoStore.normalize_listing_url(str(value or "")) for value in raw_urls)
+            if normalized
+        ))
+        if not urls:
+            raise ValueError("La URL del registro no pertenece a yapo.cl.")
+        listing_id = str(record.get("listing_id") or next((
+            MongoStore._listing_id_from_url(url) for url in urls
+            if MongoStore._listing_id_from_url(url)
+        ), "")).strip()
+        identity: list[dict[str, Any]] = []
         if listing_id:
             alternatives: list[Any] = [listing_id]
             if listing_id.isdigit():
                 alternatives.append(int(listing_id))
-            identity = {"listing_id": {"$in": alternatives}}
-        else:
-            identity = {"$or": [{"url": url}, {"canonical_url": url}]}
-        return {"$and": [identity, portal]}
+            identity.append({"listing_id": {"$in": alternatives}})
+
+        exact_candidates: set[str] = set()
+        for url in urls:
+            exact_candidates.add(url)
+            parsed = urlparse(url)
+            path = parsed.path.rstrip("/") or "/"
+            for scheme in ("https", "http"):
+                for host in ("www.yapo.cl", "yapo.cl"):
+                    for slash in ("", "/"):
+                        exact_candidates.add(urlunparse(parsed._replace(
+                            scheme=scheme, netloc=host, path=path + slash,
+                        )))
+        url_fields = ("url", "source_url", "canonical_url")
+        identity.extend({field: {"$in": sorted(exact_candidates)} for field in url_fields})
+        if listing_id:
+            path_pattern = rf"^https?://(?:www\.)?yapo\.cl/(?:[^?#]*/)?{re.escape(listing_id)}(?:\.html)?/?(?:\?[^#]*)?$"
+            identity.extend({field: {"$regex": path_pattern, "$options": "i"} for field in url_fields})
+        if not identity:
+            raise ValueError("No se pudo construir una identidad Yapo verificable.")
+        identity_query = identity[0] if len(identity) == 1 else {"$or": identity}
+        return {"$and": [identity_query, MongoStore._yapo_portal_query()]}
 
     @staticmethod
-    def _human_confirmed_classification(classification: Any) -> bool:
+    def _human_confirmed_classification(classification: Any, document: Any = None) -> bool:
         if not isinstance(classification, dict):
             return False
-        source = str(classification.get("source") or classification.get("confirmed_by") or "").lower()
+        trace = classification.get("trace") if isinstance(classification.get("trace"), dict) else {}
+        review = classification.get("manual_review") if isinstance(classification.get("manual_review"), dict) else {}
+        root_review = document.get("manual_review") if isinstance(document, dict) and isinstance(document.get("manual_review"), dict) else {}
+        source = str(
+            classification.get("source") or classification.get("confirmed_by")
+            or classification.get("decision_source") or classification.get("state_source") or ""
+        ).strip().lower()
         return bool(
             classification.get("human_confirmed") is True
             or classification.get("confirmed_by_human") is True
             or classification.get("manual_confirmation") is True
-            or source in {"human", "manual", "crm_manual", "human_review"}
+            or classification.get("manual_review_approved") is True
+            or trace.get("manual_review_approved") is True
+            or review.get("approved") is True
+            or review.get("confirmed_by_human") is True
+            or root_review.get("approved") is True
+            or root_review.get("confirmed_by_human") is True
+            or source in {"human", "manual", "crm_manual", "human_review", "manual_scope_audit"}
+            or source.startswith(("manual_", "crm_manual_", "human_review_"))
         )
 
     def upsert_listing(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +332,8 @@ class MongoStore:
         query = self._yapo_identity_query({**record, "url": url})
         existing = collection.find_one(query, {
             "_id": 1, "created_at": 1, "classification": 1,
-            "fecha_publicacion": 1, "contact_phone": 1, "contact_email": 1,
+            "fecha_publicacion": 1, "fecha_actualizacion": 1,
+            "contact_phone": 1, "contact_email": 1, "manual_review": 1,
             "contact_whatsapp_url": 1, "manual_review_required": 1,
         })
         protected = {
@@ -302,20 +346,28 @@ class MongoStore:
         }
         if existing:
             protected |= {key for key in payload if key.startswith(("gestion_", "asignacion_", "executive_", "crm_"))}
-            if self._human_confirmed_classification(existing.get("classification")):
+            if self._human_confirmed_classification(existing.get("classification"), existing):
+                preserved_classification = dict(existing.get("classification") or {})
+                if record.get("operational_collection_hold"):
+                    preserved_classification["assignment_ready"] = False
+                    preserved_classification["exclude_from_assignment"] = True
+                    preserved_classification["assignment_block_reasons"] = sorted(set([
+                        *(preserved_classification.get("assignment_block_reasons") or []),
+                        "yapo_operational_collection_hold",
+                    ]))
+                    payload["classification"] = preserved_classification
+                else:
+                    protected.add("classification")
                 protected.update({
-                    "classification", "classification_filter", "commercial_route",
+                    "classification_filter", "commercial_route",
                     "review_priority", "classification_evidence", "classification_debug",
-                    "assignment_ready", "exclude_from_assignment", "assignment_block_reasons",
                 })
-            if record.get("operational_collection_hold") and self._human_confirmed_classification(existing.get("classification")):
-                # Preserve an existing human decision and its review flags.
-                protected.update({"manual_review_required", "operational_collection_hold"})
-            if existing.get("fecha_publicacion") and not payload.get("fecha_publicacion"):
-                protected.update({
-                    "fecha_publicacion", "fecha_publicacion_raw", "fecha_publicacion_source",
-                    "fecha_publicacion_status", "fecha_publicacion_evidence",
-                })
+            for date_field in ("fecha_publicacion", "fecha_actualizacion"):
+                if existing.get(date_field) and not payload.get(date_field):
+                    protected.update({
+                        date_field, f"{date_field}_raw", f"{date_field}_source",
+                        f"{date_field}_status", f"{date_field}_evidence",
+                    })
             for key in ("contact_phone", "contact_email", "contact_whatsapp_url"):
                 if existing.get(key) and not payload.get(key):
                     protected.add(key)
@@ -341,9 +393,15 @@ class MongoStore:
         clean = list(dict.fromkeys(str(value).strip() for value in listing_ids if str(value).strip()))
         if not clean:
             return set()
+        alternatives: list[Any] = list(clean)
+        alternatives.extend(int(value) for value in clean if value.isdigit())
+        query = {"$and": [
+            {"listing_id": {"$in": list(dict.fromkeys(alternatives))}},
+            self._yapo_portal_query(),
+        ]}
         return {
             str(doc.get("listing_id"))
-            for doc in self.collection().find({"listing_id": {"$in": clean}}, {"listing_id": 1, "_id": 0})
+            for doc in self.collection().find(query, {"listing_id": 1, "_id": 0})
         }
 
     @staticmethod

@@ -240,7 +240,7 @@ def top_up_yapo_pilot(
         "quality_score_components": score_components,
         "quality_score_records": len(scores),
         "quality_score_excluded_records": sum(row.get("quality_score_status") != "scored" for row in all_records),
-        "quality_score_formula_version": "yapo-quality-v1",
+        "quality_score_formula_version": "yapo-quality-v2",
         "duplicate_listing_id_count": sum(count - 1 for key, count in id_counts.items() if key and count > 1),
         "duplicate_canonical_url_count": sum(count - 1 for key, count in url_counts.items() if key and count > 1),
         "current_url_change_count": sum(bool(row.get("availability_url_changed")) for row in all_records),

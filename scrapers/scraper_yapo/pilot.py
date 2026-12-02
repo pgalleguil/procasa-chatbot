@@ -69,6 +69,13 @@ def _listing_id(url: str) -> str:
     return match.group(1) if match else ""
 
 
+def _portal_block_reason(evidence: Any) -> str:
+    """Reduce a portal-block exception to a safe status label for batch metrics."""
+    text = str(evidence or "").upper()
+    match = re.search(r"\b(?:HTTP(?:_STATUS)?\s*[:=]?\s*)?(401|403|407|429|503|520|521|522|523)\b", text)
+    return f"HTTP_{match.group(1)}" if match else "YAPO_BLOCKED_STATUS_UNKNOWN"
+
+
 def _page_depth_bucket(record: dict[str, Any]) -> str:
     try:
         page = int(record.get("page_number") or 0)
@@ -823,7 +830,9 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "dormitorios", "banos", "estacionamientos", "m2_construidos", "m2_totales",
         "superficie_total", "superficie_util", "direccion_exacta", "attributes", "raw_attributes",
         "fecha_publicacion", "fecha_publicacion_raw", "fecha_publicacion_source", "fecha_publicacion_status",
-        "fecha_publicacion_evidence", "details", "publisher_profile_context", "publisher_field_provenance",
+        "fecha_publicacion_evidence", "fecha_actualizacion", "fecha_actualizacion_raw",
+        "fecha_actualizacion_source", "fecha_actualizacion_status", "fecha_actualizacion_evidence",
+        "fecha_extraccion", "fecha_extraccion_at", "details", "publisher_profile_context", "publisher_field_provenance",
         "publisher_identity_candidates", "seller_type", "seller_profile_id", "seller_profile_url",
         "listing_advertiser", "listing_advertiser_type", "classification", "classification_evidence",
         "classification_state", "classification_reason", "classification_evidence_strength",
@@ -860,6 +869,7 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
                 "gestion", "image_urls", "enlaces_fotos", "attributes", "raw_attributes", "details",
                 "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates", "publisher_history",
                 "classification_debug", "region_evidence", "fecha_publicacion_evidence",
+                "fecha_actualizacion_evidence",
                 "availability_evidence", "quality_score_components", "quality_score_weights",
             ):
                 row[field] = json.dumps(row.get(field), ensure_ascii=False, separators=(",", ":"))
@@ -1062,6 +1072,7 @@ def run_search(
         "availability_transport_errors": 0, "availability_url_change_count": 0,
         "availability_from_fresh_detail_download": 0,
         "portal_blocked_count": 0,
+        "portal_block_reason": "",
         "skipped_after_portal_block": 0,
         "stopped_on_portal_block": False,
         "deepseek_calls": 0, "deepseek_enabled": False, "mongo_writes": 0,
@@ -1156,6 +1167,13 @@ def run_search(
     } or any("yapo_blocked" in str(error).casefold() for error in summary["errors_or_blocks"])
     if discovery_was_blocked:
         summary["portal_blocked_count"] += 1
+        discovery_block_evidence = [
+            *(discovery_report.get("errors") or []),
+            *(str(page.get("error") or page.get("status") or "") for page in pages
+              if str(page.get("status") or "").casefold() == "blocked"),
+            summary.get("pagination_cause") or "",
+        ]
+        summary["portal_block_reason"] = _portal_block_reason(" ".join(map(str, discovery_block_evidence)))
         summary["stopped_on_portal_block"] = True
         summary["search_filters_verified"] = False
         summary["errors_or_blocks"].append("search_stopped_after_portal_block")
@@ -1407,6 +1425,11 @@ def run_search(
                                 availability_stop_due_to_block = True
                                 summary["availability_blocked_count"] += 1
                                 summary["portal_blocked_count"] += 1
+                                summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(
+                                    live_availability.get("availability_http_status")
+                                    or live_availability.get("availability_transport_error")
+                                    or live_availability.get("availability_evidence")
+                                )
                             if live_availability.get("availability_transport_error"):
                                 summary["availability_transport_errors"] += 1
                             if live_availability.get("availability_url_changed"):
@@ -1424,6 +1447,9 @@ def run_search(
                 if downloaded.blocked or validation["status"] == "BLOCKED":
                     availability_stop_due_to_block = True
                     summary["portal_blocked_count"] += 1
+                    summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(
+                        getattr(downloaded, "status_code", None) or validation.get("reason")
+                    )
                     summary["errors_or_blocks"].append(f"listing_blocked:{row['listing_id']}")
                     records_out.append({
                         **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1645,6 +1671,11 @@ def run_search(
                     "fecha_publicacion_source": extracted.get("fecha_publicacion_source") or "",
                     "fecha_publicacion_status": extracted.get("fecha_publicacion_status") or "NO_DISPONIBLE",
                     "fecha_publicacion_evidence": extracted.get("fecha_publicacion_evidence") or [],
+                    "fecha_actualizacion": extracted.get("fecha_actualizacion") or "",
+                    "fecha_actualizacion_raw": extracted.get("fecha_actualizacion_raw") or "",
+                    "fecha_actualizacion_source": extracted.get("fecha_actualizacion_source") or "",
+                    "fecha_actualizacion_status": extracted.get("fecha_actualizacion_status") or "NO_DISPONIBLE",
+                    "fecha_actualizacion_evidence": extracted.get("fecha_actualizacion_evidence") or [],
                     "publisher_profile_context": extracted.get("publisher_profile_context") or {},
                     "publisher_field_provenance": extracted.get("publisher_field_provenance") or {},
                     "publisher_identity_candidates": extracted.get("publisher_identity_candidates") or [],
@@ -1672,6 +1703,8 @@ def run_search(
                     },
                     "processed_at": timestamp,
                     "updated_at": timestamp,
+                    "fecha_extraccion": timestamp[:10],
+                    "fecha_extraccion_at": timestamp,
                     "fecha_scraping": timestamp,
                     "gestion": {
                         "estado": "NUEVO", "estado_captacion": "NUEVO",
@@ -1696,6 +1729,7 @@ def run_search(
                 if "YAPO_BLOCKED" in str(exc).upper():
                     summary["portal_blocked_count"] += 1
                     availability_stop_due_to_block = True
+                    summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(exc)
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1711,6 +1745,7 @@ def run_search(
                 if "YAPO_BLOCKED" in str(exc).upper():
                     summary["portal_blocked_count"] += 1
                     availability_stop_due_to_block = True
+                    summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(exc)
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1765,6 +1800,9 @@ def run_search(
         emit_staging_checkpoint(item, "final")
     class_counts: dict[str, int] = {}
     availability_counts: dict[str, int] = {}
+    class_counts_by_filter: dict[str, dict[str, int]] = {}
+    filter_counts: Counter[str] = Counter()
+    class_counts_by_page_depth: dict[str, dict[str, int]] = {}
     summary["commercial_candidates"] = []
     summary["canje_potential_candidates"] = []
     summary["owner_probable_candidates"] = []
@@ -1774,6 +1812,13 @@ def run_search(
         classification = item.get("classification") or {}
         state = str(classification.get("state") or "unavailable")
         class_counts[state] = class_counts.get(state, 0) + 1
+        classification_filter = str(classification.get("classification_filter") or "FILTER_NO_APLICABLE")
+        filter_counts[classification_filter] += 1
+        class_counts_by_filter.setdefault(classification_filter, {})
+        class_counts_by_filter[classification_filter][state] = class_counts_by_filter[classification_filter].get(state, 0) + 1
+        depth_bucket = _page_depth_bucket(item)
+        class_counts_by_page_depth.setdefault(depth_bucket, {})
+        class_counts_by_page_depth[depth_bucket][state] = class_counts_by_page_depth[depth_bucket].get(state, 0) + 1
         availability_state = str(item.get("availability_status") or "NO_VERIFICADO")
         availability_counts[availability_state] = availability_counts.get(availability_state, 0) + 1
         if item.get("filter_status") != "PASA":
@@ -1796,6 +1841,9 @@ def run_search(
         ):
             summary["assignment_ready_candidates"].append(item["listing_id"])
     summary["preliminary_classification_counts"] = class_counts
+    summary["classification_counts_by_filter"] = class_counts_by_filter
+    summary["classification_filter_counts"] = dict(filter_counts)
+    summary["classification_counts_by_page_depth"] = class_counts_by_page_depth
     summary["availability_status_counts"] = availability_counts
     summary["commercial_candidate_count"] = len(summary["commercial_candidates"])
     summary["canje_potential_count"] = len(summary["canje_potential_candidates"])
@@ -1829,6 +1877,11 @@ def run_search(
         sum(bool(item.get("availability_url_changed")) for item in records_out),
     )
     summary["publication_date_counts"] = dict(Counter(str(item.get("fecha_publicacion_status") or "NO_DISPONIBLE") for item in records_out))
+    summary["publication_date_exact_count"] = summary["publication_date_counts"].get("EXACTA", 0)
+    summary["publication_date_coverage_percent"] = round(
+        100 * summary["publication_date_exact_count"] / len(records_out), 2
+    ) if records_out else None
+    summary["update_date_counts"] = dict(Counter(str(item.get("fecha_actualizacion_status") or "NO_DISPONIBLE") for item in records_out))
     summary["data_quality_coverage"] = _audit_coverage(records_out)
     summary["classification_audit_metrics"] = _classification_audit_metrics(records_out)
     summary.update(_quality_gate_summary(records_out, summary["errors_or_blocks"]))

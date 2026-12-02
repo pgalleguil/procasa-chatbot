@@ -7,6 +7,14 @@ from scrapers.scraper_yapo.publication_date import normalize_publication_date
 from scrapers.scraper_yapo.search_config import SearchConfig
 
 
+def test_portal_block_reason_reports_only_status_code():
+    from scrapers.scraper_yapo.pilot import _portal_block_reason
+
+    assert _portal_block_reason("YAPO_BLOCKED: HTTP 403 listing 12345678") == "HTTP_403"
+    assert _portal_block_reason("YAPO_BLOCKED HTTP_STATUS=429") == "HTTP_429"
+    assert _portal_block_reason("YAPO_BLOCKED: transport refused") == "YAPO_BLOCKED_STATUS_UNKNOWN"
+
+
 def test_publication_dates_validate_and_never_invent():
     result = normalize_publication_date([{"raw": "30/11/2024", "source": "listing_attribute"}])
     assert result["fecha_publicacion"] == "2024-11-30"
@@ -18,6 +26,17 @@ def test_publication_dates_validate_and_never_invent():
         {"raw": "2024-11-30T12:00:00Z", "source": "metadata"},
         {"raw": "29/11/2024", "source": "label"},
     ])["fecha_publicacion_status"] == "CONFLICTO"
+    from scrapers.scraper_yapo.publication_date import normalize_update_date, update_candidates
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup('<dl><dt>Publicado</dt><dd>28/11/2024</dd><dt>Actualizado</dt><dd>30/11/2024</dd></dl>', 'html.parser')
+    assert normalize_publication_date([
+        {"raw": value, "source": source} for value, source in (
+            ("28/11/2024", "published"),
+        )
+    ])["fecha_publicacion"] == "2024-11-28"
+    updates = normalize_update_date(update_candidates(soup, {"dateModified": "2024-11-30"}))
+    assert updates["fecha_actualizacion"] == "2024-11-30"
+    assert updates["fecha_actualizacion_status"] == "EXACTA"
 
 
 def _search(tmp_path, **kwargs):
@@ -43,14 +62,17 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
         provider="flashproxy", has_proxies=lambda: True))
     writes = []
     validated = []
+    search_finished = []
     class Store:
         def __init__(self, config):
             pass
         def upsert_listing(self, payload):
+            assert search_finished == [True]
             writes.append(payload)
             return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
         def _sanitize_payload(self, payload):
             validated.append(payload)
+            return payload
         def _yapo_identity_query(self, payload):
             return {}
     monkeypatch.setattr(operational, "MongoStore", Store)
@@ -62,17 +84,182 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
                    "classification": {"state": state}, "filter_status": "PASA"}
             kwargs["record_callback"](row, "preliminary")
             kwargs["record_callback"](row, "final")
+        assert writes == []
+        search_finished.append(True)
         return {"pagination_complete": True, "listing_selection_complete": True,
                 "search_filters_verified": True, "mongo_dedup_verified": True,
                 "detail_processing_complete": True, "records_selected_for_processing": 3,
-                "ads_discovered_unique": 3}
+                "ads_discovered_unique": 3, "qa_verdict": "PASSED_QA",
+                "publisher_history_metrics": {"status": "read_only", "profiles": 3},
+                "uf_conversion_fresh": True, "uf_refresh_status": "SII_OFFICIAL"}
     monkeypatch.setattr(operational, "run_search", fake_search)
     result = operational.run_operational_search(_search(tmp_path), config, dry_run=dry_run)
     assert result["operational_complete"]
     assert result["mongo_writes"] == (0 if dry_run else 3)
     assert len(writes) == (0 if dry_run else 3)
-    assert len(validated) == (3 if dry_run else 0)
+    assert len(validated) == 3
     assert all(row["manual_review_required"] for row in writes + validated)
+
+
+def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import proxy_manager
+    config = SimpleNamespace(mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion")
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    writes = []
+    class Store:
+        def __init__(self, config):
+            pass
+        def upsert_listing(self, payload):
+            writes.append(payload)
+            return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
+        def _sanitize_payload(self, payload):
+            return payload
+        def _yapo_identity_query(self, payload):
+            return {}
+    monkeypatch.setattr(operational, "MongoStore", Store)
+    def incomplete_search(search, config, **kwargs):
+        row = {"listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+               "html_validation_status": "OK", "classification": {"state": "CORREDOR_SEGURO"},
+               "filter_status": "PASA"}
+        kwargs["record_callback"](row, "final")
+        return {"pagination_complete": False, "listing_selection_complete": True,
+                "search_filters_verified": True, "mongo_dedup_verified": True,
+                "detail_processing_complete": True, "records_selected_for_processing": 1,
+                "ads_discovered_unique": 1, "stopped_on_portal_block": True,
+                "publisher_history_metrics": {"status": "read_only", "profiles": 1}}
+    monkeypatch.setattr(operational, "run_search", incomplete_search)
+    result = operational.run_operational_search(_search(tmp_path), config, dry_run=False)
+    assert writes == []
+    assert result["mongo_writes"] == 0
+    assert result["operational_complete"] is False
+    assert result["persistence_gate"]["reason"] == "incomplete_or_unverified_batch_no_writes"
+
+
+def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import proxy_manager
+    config = SimpleNamespace(mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion")
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    writes = []
+    class Store:
+        def __init__(self, config):
+            pass
+        def upsert_listing(self, payload):
+            writes.append(payload)
+            return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
+        def _sanitize_payload(self, payload):
+            return payload
+        def _yapo_identity_query(self, payload):
+            return {}
+    monkeypatch.setattr(operational, "MongoStore", Store)
+    def complete_search(search, config, **kwargs):
+        for listing_id, filter_status in (("12345678", "PASA"), ("22345678", "FUERA_DE_FILTRO")):
+            kwargs["record_callback"]({
+                "listing_id": listing_id, "url": f"https://www.yapo.cl/casas/{listing_id}",
+                "html_validation_status": "OK", "classification": {"state": "CORREDOR_SEGURO"},
+                "filter_status": filter_status,
+            }, "final")
+        return {"pagination_complete": True, "listing_selection_complete": True,
+                "search_filters_verified": True, "mongo_dedup_verified": True,
+                "detail_processing_complete": True, "records_selected_for_processing": 2,
+                "ads_discovered_unique": 2, "qa_verdict": "PASSED_QA",
+                "publisher_history_metrics": {"status": "read_only", "profiles": 2},
+                "uf_conversion_fresh": True, "uf_refresh_status": "SII_OFFICIAL"}
+    monkeypatch.setattr(operational, "run_search", complete_search)
+    result = operational.run_operational_search(_search(tmp_path), config, dry_run=False)
+    assert [item["listing_id"] for item in writes] == ["12345678"]
+    assert result["persistence"]["outside_filter"] == 1
+    assert result["persistence"]["writes"] == 1
+    assert result["operational_complete"]
+
+
+def test_mongo_existing_ids_are_yapo_scoped_and_match_integer_ids():
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    class Collection:
+        query = None
+        def find(self, query, projection):
+            self.query = query
+            return [{"listing_id": 12345678}]
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            assert name == "propiedades_captacion"
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            assert name == "URLS"
+            return Database()
+    store = MongoStore(config, client=Client())
+    assert store.existing_listing_ids(["12345678"]) == {"12345678"}
+    query_text = str(collection.query)
+    assert "12345678" in query_text
+    assert "source_portal" in query_text
+    assert "yapo" in query_text
+
+
+def test_mongo_identity_query_matches_id_or_legacy_url():
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    query = MongoStore._yapo_identity_query({
+        "listing_id": "12345678",
+        "url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/region-metropolitana-maipu/12345678",
+    })
+    query_text = str(query)
+    assert "listing_id" in query_text
+    assert "canonical_url" in query_text
+    assert "source_url" in query_text
+    assert "yapo" in query_text
+
+
+def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    existing = {
+        "_id": "existing", "created_at": "2024-01-02", "gestion": {"notas": ["contactado"]},
+        "asignacion": {"ejecutivo": "saved"}, "fecha_publicacion": "2024-01-01",
+        "classification": {
+            "state": "DUEÑO_PROBABLE", "decision_source": "manual_scope_audit",
+            "owner_evidence": [{"rule_id": "human-reviewed"}], "assignment_ready": True,
+        },
+    }
+    class Collection:
+        update = None
+        def find_one(self, query, projection):
+            self.query = query
+            return dict(existing)
+        def update_one(self, query, update):
+            self.update = update
+            return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    monkeypatch.setattr(MongoStore, "_sanitize_payload", lambda self, record: dict(record))
+    store = MongoStore(config, client=Client())
+    result = store.upsert_listing({
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "schema_version": "yapo_propiedades_v1", "fecha_publicacion": "",
+        "classification": {"state": "CORREDOR_SEGURO", "source": "new_rules"},
+        "operational_collection_hold": True, "manual_review_required": True,
+        "assignment_ready": False, "exclude_from_assignment": True,
+    })
+    assert result["matched_count"] == 1
+    update = collection.update["$set"]
+    assert "$unset" not in collection.update
+    assert "gestion" not in update and "asignacion" not in update
+    assert "created_at" not in update
+    assert "fecha_publicacion" not in update
+    assert update["classification"]["state"] == "DUEÑO_PROBABLE"
+    assert update["classification"]["owner_evidence"] == [{"rule_id": "human-reviewed"}]
+    assert update["classification"]["assignment_ready"] is False
+    assert update["classification"]["exclude_from_assignment"] is True
+    assert update["operational_collection_hold"] is True
+    assert update["assignment_ready"] is False
+    assert update["exclude_from_assignment"] is True
 
 
 def test_yapo_operational_hold_cannot_be_bypassed_by_incierto_state():

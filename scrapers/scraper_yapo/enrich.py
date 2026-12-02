@@ -72,13 +72,19 @@ def _enrich_property_fields(parsed: dict[str, Any], url: str, uf_valor_clp: floa
     parsed["region"] = get_attr("region")
     
     # Never confuse update, construction, or scraping dates with publication.
-    from scrapers.scraper_yapo.publication_date import normalize_publication_date
+    from scrapers.scraper_yapo.publication_date import normalize_publication_date, normalize_update_date
     candidates = list(parsed.get("publication_date_candidates") or [])
     for label, value in attrs.items():
         key = unicodedata.normalize("NFKD", str(label)).encode("ascii", "ignore").decode("ascii").lower().strip()
         if key in {"publicado", "publicado el", "fecha de publicacion", "fecha publicacion", "publicacion", "fecha de publicado"}:
             candidates.append({"raw": str(value), "source": "listing_attribute:" + key})
     parsed.update(normalize_publication_date(candidates))
+    update_candidates = list(parsed.get("update_date_candidates") or [])
+    for label, value in attrs.items():
+        key = unicodedata.normalize("NFKD", str(label)).encode("ascii", "ignore").decode("ascii").lower().strip()
+        if key in {"actualizado", "actualizada", "actualizado el", "actualizada el", "fecha de actualizacion", "ultima actualizacion"}:
+            update_candidates.append({"raw": str(value), "source": "listing_attribute:" + key})
+    parsed.update(normalize_update_date(update_candidates))
 
     parsed["dormitorios"] = parse_int(get_attr("dormitorio", "habitación", "habitacion"))
     parsed["banos"] = parse_int(get_attr("baño", "bano"))

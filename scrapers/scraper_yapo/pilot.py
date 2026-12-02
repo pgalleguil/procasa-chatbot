@@ -997,6 +997,7 @@ def run_search(
     balance_page_depth: bool = False,
     verify_current_availability: bool = False,
     fresh_detail_only: bool = False,
+    resume_records: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1352,8 +1353,20 @@ def run_search(
     summary["records_selected_for_processing"] = len(new_records)
 
     availability_stop_due_to_block = False
+    summary["reused_verified_details"] = 0
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
         for row in new_records:
+            if resume_records and not availability_stop_due_to_block:
+                from .local_recovery import reuse_verified_record
+                saved = resume_records.get(str(row.get("listing_id") or ""))
+                reused = reuse_verified_record(row, saved, search, config) if saved else None
+                if reused is not None:
+                    records_out.append(reused)
+                    summary["reused_verified_details"] += 1
+                    summary["availability_checks"] += 1
+                    summary["filter_matches" if reused["filter_status"] == "PASA" else "excluded_out_of_filter"] += 1
+                    emit_staging_checkpoint(reused, "preliminary")
+                    continue
             if availability_stop_due_to_block:
                 summary["skipped_after_portal_block"] += 1
                 records_out.append({

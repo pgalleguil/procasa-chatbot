@@ -61,9 +61,9 @@ def test_message_and_stale_assignment():
     assert "https://www.procasa.cl/6639" in msg
     assert "Cliente: Cliente de prueba | +56911112222" in msg
     assert "Venta | Casa | Chillán" in msg
-    assert LEAD_ID not in msg
+    assert f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{LEAD_ID}" in msg.splitlines()
     assert "📋 *EJECUTIVO DE PRUEBA | VISITA SOLICITADA*" == msg.splitlines()[0]
-    assert len(msg.splitlines()) == 6
+    assert len(msg.splitlines()) == 7
     assert "Origen: Canal no informado | Sin portal identificado" in msg.splitlines()
     doc["lifecycle"]["current_assignment_cycle_id"] = "new"
     assert alerts._message(doc, OID) is None

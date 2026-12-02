@@ -145,8 +145,112 @@ async def _get_request_user(adb, request: Request):
         logger.error(f"Error decodificando JWT: {e}")
     return username, user_role
 
+def _visit_docs(db, *, code=None, token=None):
+    from chatbot.visit_pilot_effects import collection_name
+    return db[collection_name(code=code, token=token)]
+
+
+async def _pilot_access(contract, request):
+    """Pilot PDFs/verification are only available to their signer or creator."""
+    if not contract.get("pilot_test"):
+        return
+    from chatbot import visit_pilot
+    from chatbot.visit_pilot_effects import document_scope
+    from chatbot.storage import get_async_db
+    if not document_scope(contract) or request is None:
+        raise HTTPException(404, "Documento de prueba no disponible")
+    supplied = request.query_params.get("token", "")
+    expected = (contract.get("security") or {}).get("token") or ""
+    if supplied and expected and hmac.compare_digest(supplied, expected):
+        if not contract.get("security", {}).get("token_used"):
+            ensure_document_valid(contract)
+        return
+    username, _ = await _get_request_user(get_async_db(), request)
+    actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), visit_pilot.scope())
+    if not actor or username != actor.get("username") or username != contract.get("created_by"):
+        raise HTTPException(404, "Documento de prueba no disponible")
+
+
+async def _pilot_actor(request):
+    from chatbot import visit_pilot
+    from chatbot.storage import get_async_db
+    config = visit_pilot.scope()
+    if not config:
+        raise HTTPException(503, "Piloto deshabilitado o sin configuración completa")
+    username, _ = await _get_request_user(get_async_db(), request)
+    actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), config)
+    if not actor or not username or actor.get("username") != username:
+        raise HTTPException(403, "Usuario no autorizado para el piloto")
+    return config, username
+
+
+@router.post("/api/pilot/start")
+async def start_visit_pilot(request: Request):
+    from chatbot import visit_pilot
+    config, username = await _pilot_actor(request)
+    data = await request.json()
+    if not isinstance(data, dict) or set(data) - {"owner_outcome"}:
+        raise HTTPException(400, "Solo se admite el resultado simulado del propietario")
+    try:
+        return await _run_blocking(visit_pilot.open_case, get_db(), username=username,
+                                   owner_outcome=data.get("owner_outcome", "available"))
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.get("/api/pilot/status")
+async def visit_pilot_status(request: Request):
+    from chatbot import visit_pilot
+    config, username = await _pilot_actor(request)
+    db = get_db()
+    row = await _run_blocking(db[visit_pilot.COLLECTION].find_one, {"_id": config["phone"]})
+    if not visit_pilot.scope_matches(row, config) or row.get("username") != username:
+        return {"state": "not_started"}
+    doc = await _run_blocking(db["visitas_pilot"].find_one, {"_id": row["case_id"]},
+                              {"status": 1, "visita_code": 1, "whatsapp_invitation.state": 1})
+    return {"case_id": row["case_id"], "state": row["state"],
+            "order_code": (doc or {}).get("visita_code"), "order_status": (doc or {}).get("status"),
+            "last_delivery": row.get("last_delivery"), "last_error": row.get("last_error")}
+
+
+@router.post("/api/pilot/close")
+async def close_visit_pilot(request: Request):
+    from chatbot import visit_pilot
+    config, username = await _pilot_actor(request)
+    data = await request.json()
+    if not isinstance(data, dict) or set(data) != {"case_id"}:
+        raise HTTPException(400, "Identificador de caso requerido")
+    db = get_db()
+    result = await _run_blocking(db[visit_pilot.COLLECTION].update_one,
+        {"_id": config["phone"], "case_id": data["case_id"], "username": username,
+         "$or": [{"state": {"$nin": ["processing", "dispatching"]}},
+                 {"expires_at": {"$lte": datetime.now(timezone.utc)}}]},
+        {"$set": {"state": "closed", "closed_at": datetime.now(timezone.utc)}})
+    if result.matched_count != 1:
+        raise HTTPException(409, "Caso no disponible o con una acción en curso")
+    return {"state": "closed"}
+
+
+async def _pilot_dashboard_rows(adb, username, *, projection=None):
+    from chatbot import visit_pilot
+    config = visit_pilot.scope()
+    if not config or not username:
+        return []
+    actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), config)
+    if not actor or username != actor.get("username"):
+        return []
+    query = {"created_by": username, "pilot_test": True, "pilot_actor_id": config["actor_id"],
+             "phone": config["phone"], "client_data.email": config["email"],
+             "property_code": config["property_code"], "pilot_drive_parent": config["drive_parent"],
+             "status": {"$ne": "deleted"}}
+    cursor = adb["visitas_pilot"].find(query, projection).sort("created_at", -1).limit(100)
+    return await cursor.to_list(length=100)
+
+
 def _normalize_visita_fields(d: dict) -> dict:
     """Minimal normalization for visita order form data."""
+    # Test mode is assigned server-side only, never by the public form.
+    d.pop("pilot_test", None)
     if d.get("email"):
         d["email"] = d["email"].strip().lower()
     if d.get("cliente_nombre"):
@@ -431,12 +535,13 @@ async def create_contract(request: Request, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/api/download/{visita_code}")
-async def download_original_pdf(visita_code: str):
+async def download_original_pdf(visita_code: str, request: Request = None):
     """Permite descargar o ver el PDF original"""
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, {"visita_code": visita_code})
+    contract = await _db_call(_visit_docs(db, code=visita_code).find_one, {"visita_code": visita_code})
     if not contract:
         raise HTTPException(status_code=404, detail="Orden de Visita no encontrado")
+    await _pilot_access(contract, request)
 
     pdf_bytes = None
     security = contract.get("security", {})
@@ -469,6 +574,9 @@ async def download_original_pdf(visita_code: str):
                     break
             except Exception:
                 pass
+
+    if contract.get("pilot_test") and not pdf_bytes:
+        raise HTTPException(503, "PDF original de prueba no disponible; no se regenerará")
 
     # ── Prioridad 3: Regenerar + subir a Drive para no volver a fallar ──────
     if not pdf_bytes:
@@ -535,12 +643,13 @@ async def download_original_pdf(visita_code: str):
     )
 
 @router.get("/api/download_signed/{visita_code}")
-async def download_signed_pdf(visita_code: str):
+async def download_signed_pdf(visita_code: str, request: Request = None):
     """Permite descargar el PDF firmado (Forza descarga)"""
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, {"visita_code": visita_code})
+    contract = await _db_call(_visit_docs(db, code=visita_code).find_one, {"visita_code": visita_code})
     if not contract:
         raise HTTPException(status_code=404, detail="Orden de Visita no encontrado")
+    await _pilot_access(contract, request)
 
     if not _signature_evidence_complete(contract):
         raise HTTPException(status_code=409, detail="Documento con firma pendiente de verificación")
@@ -657,12 +766,13 @@ async def download_signed_pdf(visita_code: str):
     )
 
 @router.get("/api/view_signed/{visita_code}")
-async def view_signed_pdf(visita_code: str):
+async def view_signed_pdf(visita_code: str, request: Request = None):
     """Permite visualizar el PDF firmado dentro del navegador"""
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, {"visita_code": visita_code})
+    contract = await _db_call(_visit_docs(db, code=visita_code).find_one, {"visita_code": visita_code})
     if not contract:
         raise HTTPException(status_code=404, detail="Orden de Visita no encontrado")
+    await _pilot_access(contract, request)
 
     if not _signature_evidence_complete(contract):
         raise HTTPException(status_code=409, detail="Documento con firma pendiente de verificación")
@@ -986,6 +1096,7 @@ async def visitas_statuses(request: Request):
     rows = await adb["visitas"].find(
         query, {"visita_code": 1, "status": 1, "security": 1}
     ).to_list(length=300)
+    rows.extend(await _pilot_dashboard_rows(adb, username, projection={"visita_code": 1, "status": 1, "security": 1}))
     return {"items": [{
         "visita_code": r.get("visita_code"),
         "status": r.get("status", "created"),
@@ -1004,18 +1115,15 @@ def ensure_document_valid(contract: dict):
 
 
 def active_token_query(token: str) -> dict:
-    """Find only non-deleted visit orders addressed by a signing token."""
-    return {
-        "security.token": token,
-        "status": {"$ne": "deleted"},
-    }
-
+    """Commercial and QA signing tokens never share a document collection."""
+    from chatbot.visit_pilot_effects import token_filter
+    return token_filter(token)
 
 @router.get("/view/{token}", response_class=HTMLResponse)
 async def view_visita_public(token: str, request: Request):
     """Vista pública para el cliente"""
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, active_token_query(token))
+    contract = await _db_call(_visit_docs(db, token=token).find_one, active_token_query(token))
     
     if not contract:
         return HTMLResponse("<h1>Enlace inválido o expirado.</h1>", status_code=404)
@@ -1058,7 +1166,7 @@ async def view_visita_public(token: str, request: Request):
         })
 
     await _db_call(
-        db["visitas"].update_one,
+        _visit_docs(db, token=token).update_one,
         update_filter,
         update_query,
     )
@@ -1090,7 +1198,7 @@ async def validate_rut(token: str, request: Request):
     rut_ingresado = data.get("rut", "").strip()
     
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, active_token_query(token))
+    contract = await _db_call(_visit_docs(db, token=token).find_one, active_token_query(token))
     if not contract:
         raise HTTPException(status_code=403, detail="DOCUMENT_EXPIRED")
         
@@ -1118,7 +1226,7 @@ async def request_otp(token: str, request: Request, background_tasks: Background
     
     from chatbot.storage import get_async_db
     adb = get_async_db()
-    contract = await adb["visitas"].find_one(active_token_query(token))
+    contract = await _visit_docs(adb, token=token).find_one(active_token_query(token))
     if not contract:
         raise HTTPException(status_code=404, detail="Token inv\u00e1lido")
         
@@ -1172,7 +1280,7 @@ async def request_otp(token: str, request: Request, background_tasks: Background
     ua = request.headers.get("user-agent", "")
     server_timestamp = SecurityContracts.generate_server_timestamp()
     
-    await adb["visitas"].update_one(
+    await _visit_docs(adb, token=token).update_one(
         {"visita_code": contract["visita_code"]},
         {
             "$set": {
@@ -1210,11 +1318,11 @@ async def request_otp(token: str, request: Request, background_tasks: Background
 🔒 No compartas este código con nadie."""
     
     try:
-        await adb["visitas"].update_one(
+        await _visit_docs(adb, token=token).update_one(
             {"visita_code": contract["visita_code"]},
             {"$push": {"messages": {
                 "phone": contract["phone"],
-                "message_content": mensaje,
+                "message_content": "Código de verificación enviado (contenido protegido)" if contract.get("pilot_test") else mensaje,
                 "message_type": "otp_sent",
                 "timestamp_utc": datetime.now(timezone.utc)
             }}}
@@ -1225,12 +1333,19 @@ async def request_otp(token: str, request: Request, background_tasks: Background
     # Enviar WhatsApp en background
     async def send_wa_bg_task(phone, msg, c_code):
         try:
+            if contract.get("pilot_test"):
+                from chatbot.visit_pilot_effects import document_scope, _contact_isolated
+                if not document_scope(contract) or phone != contract["phone"]:
+                    raise RuntimeError("pilot_recipient_scope_changed")
+                if not await _run_blocking(_contact_isolated, get_db(), phone):
+                    raise RuntimeError("pilot_recipient_not_isolated")
+                msg = "[PILOTO PROCASA] " + msg
             await send_whatsapp_circuit_breaker(phone, msg)
         except Exception as e:
             logger.error(f"[OTP_FAILED] Error enviando WhatsApp al {phone}: {e}")
             from chatbot.storage import get_async_db
             local_adb = get_async_db()
-            await local_adb["visitas"].update_one(
+            await _visit_docs(local_adb, code=c_code).update_one(
                 {"visita_code": c_code},
                 {"$push": {"timeline": {"action": "otp_delivery_failed", "server_timestamp": server_timestamp, "ip": ip, "user_agent": ua, "error": str(e)}}}
             )
@@ -1250,7 +1365,7 @@ async def verify_otp(token: str, request: Request):
     check_rate_limit(ip, verify_rate_limit, 10, window_seconds=60)
     
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, active_token_query(token))
+    contract = await _db_call(_visit_docs(db, token=token).find_one, active_token_query(token))
     if not contract:
         raise HTTPException(status_code=404)
         
@@ -1299,16 +1414,16 @@ async def verify_otp(token: str, request: Request):
             blocked_until_new = now + timedelta(seconds=60)
             update_doc["$set"]["security.blocked_until"] = blocked_until_new
             update_doc["$push"]["timeline"] = {"action": "otp_blocked_max_attempts", "server_timestamp": server_timestamp, "ip": ip, "user_agent": ua}
-            await _db_call(db["visitas"].update_one, {"visita_code": contract["visita_code"]}, update_doc)
+            await _db_call(_visit_docs(db, token=token).update_one, {"visita_code": contract["visita_code"]}, update_doc)
             raise HTTPException(status_code=429, detail="OTP_BLOCKED|60")
         else:
-            await _db_call(db["visitas"].update_one, {"visita_code": contract["visita_code"]}, update_doc)
+            await _db_call(_visit_docs(db, token=token).update_one, {"visita_code": contract["visita_code"]}, update_doc)
             remaining = 5 - attempts
             raise HTTPException(status_code=400, detail=f"OTP_INVALID|{remaining}")
         
     # Success
     await _db_call(
-        db["visitas"].update_one,
+        _visit_docs(db, token=token).update_one,
         {"visita_code": contract["visita_code"]},
         {
             "$set": {"status": "otp_verified", "security.otp": None}, # Invalidate OTP
@@ -1320,7 +1435,7 @@ async def verify_otp(token: str, request: Request):
 @router.post("/api/{token}/accept_terms")
 async def accept_terms(token: str, request: Request):
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, active_token_query(token))
+    contract = await _db_call(_visit_docs(db, token=token).find_one, active_token_query(token))
     if not contract: return {"status": "error"}
     
     ip = get_client_ip(request)
@@ -1331,7 +1446,7 @@ async def accept_terms(token: str, request: Request):
     checkbox_state = data.get("accepted", False)
     
     await _db_call(
-        db["visitas"].update_one,
+        _visit_docs(db, token=token).update_one,
         {"visita_code": contract["visita_code"]},
         {"$push": {"timeline": {
             "action": "terms_accepted", 
@@ -1361,7 +1476,7 @@ def _signature_evidence_complete(contract: dict) -> bool:
 async def accept_contract(token: str, request: Request, background_tasks: BackgroundTasks):
     import shutil
     db = get_db()
-    contract = await _db_call(db["visitas"].find_one, active_token_query(token))
+    contract = await _db_call(_visit_docs(db, token=token).find_one, active_token_query(token))
     if not contract:
         logger.error(f"[SERVER_ERROR] Token inválido intentado para {token}")
         raise HTTPException(status_code=403, detail="Token inválido")
@@ -1416,7 +1531,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
     
     # 1. Registrar aceptaci\u00f3n
     claim = await _db_call(
-        db["visitas"].update_one,
+        _visit_docs(db, token=token).update_one,
         {
             "visita_code": visita_code,
             "status": "otp_verified",
@@ -1452,7 +1567,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
     logger.info(f"[METRIC] visitas_acceptance_recorded: {visita_code}")
     
     # Refrescar documento para tener el timeline completo
-    contract = await _db_call(db["visitas"].find_one, {"visita_code": visita_code})
+    contract = await _db_call(_visit_docs(db, token=token).find_one, {"visita_code": visita_code})
     timeline = contract.get("timeline") or []  # Fix: guard against NoneType
     
     # 2. Generar Firma HMAC del Servidor y Hash del Timeline
@@ -1462,9 +1577,13 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
         # El PDF debe corresponder exactamente al original enviado al firmante.
         security = contract.get("security", {})
         original_bytes = None
+        document_drive = gdrive_sync
+        if contract.get("pilot_test"):
+            from chatbot.visit_pilot_effects import drive_for_document
+            document_drive = await run_in_threadpool(drive_for_document, contract)
         original_drive_id = security.get("original_pdf_drive_id")
         if original_drive_id:
-            original_bytes = await run_in_threadpool(gdrive_sync.download_file, original_drive_id)
+            original_bytes = await run_in_threadpool(document_drive.download_file, original_drive_id)
         if not original_bytes:
             for original_path in (
                 security.get("original_pdf_path"),
@@ -1487,6 +1606,9 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
         base_url = str(request.base_url).rstrip('/')
         verify_token = str(uuid.uuid4()).replace("-", "")
         verify_url = f"{base_url}/visitas/verify/{visita_code}"
+        if contract.get("pilot_test"):
+            from chatbot.visit_automation_messages import BASE_URL as PILOT_BASE_URL
+            verify_url = f"{PILOT_BASE_URL}/visitas/verify/{visita_code}?token={token}"
 
         transaction_uuid = str(uuid.uuid4())
         evidence_data = {
@@ -1533,7 +1655,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
         if not folder_id or folder_id == "mock_folder_id":
             raise RuntimeError("Expediente Drive no disponible")
         signed_drive_id = await run_in_threadpool(
-            gdrive_sync.upload_file, folder_id,
+            document_drive.upload_file, folder_id,
             "orden de visita_firmado.pdf", signed_pdf_bytes, "application/pdf"
         )
         if not signed_drive_id or signed_drive_id == "mock_file_id":
@@ -1541,7 +1663,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
 
         # 5. Confirmar estado firmado y guardar evidencia final.
         await _db_call(
-            db["visitas"].update_one,
+            _visit_docs(db, token=token).update_one,
             {"visita_code": visita_code},
             {"$set": {
                 "status": "signed",
@@ -1560,7 +1682,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
 
         # TSA mock
         tsa_response = f"TSA_MOCK_{datetime.now(timezone.utc).timestamp()}_SIGNED"
-        await _db_call(db["visitas"].update_one, {"visita_code": visita_code}, {"$set": {"security.tsa_stamp": tsa_response}})
+        await _db_call(_visit_docs(db, token=token).update_one, {"visita_code": visita_code}, {"$set": {"security.tsa_stamp": tsa_response}})
 
         # 6. Generar Informe Legal y Subida a Google Drive en Background
         def finalize_bg_task(c_code, c_doc, e_data, t_line, s_pdf_bytes, o_hash, s_hash, t_hash, s_hmac):
@@ -1619,7 +1741,7 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
     except Exception:
         logger.exception("[SIGN] Falló finalización de orden %s; se conserva aceptación OTP", visita_code)
         await _db_call(
-            db["visitas"].update_one,
+            _visit_docs(db, token=token).update_one,
             {"visita_code": visita_code, "status": "signature_finalizing"},
             {"$set": {"status": "signature_processing_failed"}}
         )
@@ -1815,15 +1937,21 @@ def upload_to_gdrive_bg(visita_code: str, files: dict):
     """Sube archivos a GDrive recibiendo bytes en memoria, sin depender del filesystem."""
     try:
         db = get_db()
-        contract = db["visitas"].find_one({"visita_code": visita_code})
+        contract = _visit_docs(db, code=visita_code).find_one({"visita_code": visita_code})
         if not contract:
             logger.error(f"[GDRIVE] Orden {visita_code} no encontrada para subir expediente")
             return
         client_name = contract.get("client_data", {}).get("nombre", "")
         property_code = contract.get("property_code", "")
-        folder_id = _get_or_create_expedition_folder(
-            db, "visitas", "visita_code", visita_code, client_name, property_code
-        )
+        document_drive = gdrive_sync
+        if contract.get("pilot_test"):
+            from chatbot.visit_pilot_effects import drive_for_document
+            document_drive = drive_for_document(contract)
+            folder_id = contract.get("security", {}).get("gdrive_folder_id")
+        else:
+            folder_id = _get_or_create_expedition_folder(
+                db, "visitas", "visita_code", visita_code, client_name, property_code
+            )
         if not folder_id:
             logger.error(f"[GDRIVE] Sin carpeta para expediente {visita_code}")
             return
@@ -1832,12 +1960,12 @@ def upload_to_gdrive_bg(visita_code: str, files: dict):
             if isinstance(content, str):
                 content = content.encode()
             mime = "application/pdf" if filename.endswith(".pdf") else "text/plain"
-            file_id = gdrive_sync.upload_file(folder_id, filename, content, mime)
+            file_id = document_drive.upload_file(folder_id, filename, content, mime)
             if filename == "orden de visita_firmado.pdf":
                 signed_file_id = file_id
         # Guardar el file_id del orden de visita firmado en DB para trazabilidad documental
         if signed_file_id:
-            db["visitas"].update_one(
+            _visit_docs(db, code=visita_code).update_one(
                 {"visita_code": visita_code},
                 {"$set": {"security.signed_pdf_drive_id": signed_file_id}}
             )
@@ -1849,11 +1977,17 @@ def notify_client_bg(visita_code: str, phone: str, client_email: str, nombre: st
     """Notificar una firma completa; conservar estado por canal para reintentos."""
     import asyncio
     db = get_db()
-    contract = db["visitas"].find_one({"visita_code": visita_code})
+    contract = _visit_docs(db, code=visita_code).find_one({"visita_code": visita_code})
     if not contract or not _signature_evidence_complete(contract):
         logger.error("[NOTIFY_BG] Documento no finalizado: %s", visita_code)
         return
 
+    if contract.get("pilot_test"):
+        from chatbot.visit_pilot_effects import document_scope, _contact_isolated
+        if (not document_scope(contract) or phone != contract.get("phone")
+                or client_email != contract.get("client_data", {}).get("email")
+                or not _contact_isolated(db, phone)):
+            return
     notifications = contract.get("notifications") or {}
     mensaje_conf = """✅ ¡Proceso completado con éxito!
 
@@ -1861,6 +1995,8 @@ Tu Orden de Visita fue firmada electrónicamente y registrada de forma segura co
 
 📄 En breve recibirás una copia del documento firmado en tu correo o medio de contacto registrado."""
 
+    if contract.get("pilot_test"):
+        mensaje_conf = "[PILOTO PROCASA] Firma técnica completada. Documento de prueba sin obligaciones comerciales."
     if phone and not notifications.get("whatsapp_sent_at"):
         try:
             loop = asyncio.new_event_loop()
@@ -1873,7 +2009,7 @@ Tu Orden de Visita fue firmada electrónicamente y registrada de forma segura co
             if success is False:
                 raise RuntimeError("Proveedor WhatsApp rechazó confirmación")
             now = datetime.now(timezone.utc)
-            db["visitas"].update_one(
+            _visit_docs(db, code=visita_code).update_one(
                 {"visita_code": visita_code},
                 {
                     "$set": {"notifications.whatsapp_sent_at": now},
@@ -1908,7 +2044,11 @@ def send_signed_email_task(visita_code: str, email_to: str, nombre: str, pdf_byt
         asunto = f"Orden de Visita Firmada – Propiedad {prop_label} – {nombre}"
         
         db = get_db()
-        contract = db["visitas"].find_one({"visita_code": visita_code})
+        contract = _visit_docs(db, code=visita_code).find_one({"visita_code": visita_code})
+        if visita_code.startswith("VIS-QA-"):
+            from chatbot.visit_pilot_effects import document_scope
+            if not document_scope(contract) or email_to != contract.get("client_data", {}).get("email"):
+                return False
         tipo_raw = contract.get("property_data", {}).get("tipo", "Arriendo") if contract else "Arriendo"
         tipo = tipo_raw.replace(" ", "_")
         pdf_filename = f"Orden_Visita_Autorizacion_{tipo}_{prop_label}_{visita_code}.pdf"
@@ -1925,6 +2065,9 @@ def send_signed_email_task(visita_code: str, email_to: str, nombre: str, pdf_byt
         if cc_email and cc_email != email_to and cc_email not in cc_recipients:
             cc_recipients.append(cc_email)
             
+        if contract and contract.get("pilot_test"):
+            cc_recipients = []
+            asunto = "[PILOTO PROCASA] Documento de prueba firmado"
         cc_str = ", ".join(cc_recipients)
         all_recipients = [email_to] + cc_recipients
 
@@ -1951,6 +2094,8 @@ Ante cualquier consulta, quedamos atentos para ayudarle.
 Saludos cordiales,
 Equipo Procasa Sucre"""
 
+        if contract and contract.get("pilot_test"):
+            body = "Adjuntamos el PDF de la prueba técnica de firma. No genera obligaciones comerciales."
         msg.attach(MIMEText(body, "plain", "utf-8"))
 
         part = MIMEBase("application", "octet-stream")
@@ -1966,11 +2111,11 @@ Equipo Procasa Sucre"""
         logger.info(f"[EMAIL] PDF firmado enviado a {email_to} (CC: {cc_str}) para orden de visita {visita_code}")
 
         db = get_db()
-        db["visitas"].update_one(
+        _visit_docs(db, code=visita_code).update_one(
             {"visita_code": visita_code},
             {"$set": {"notifications.email_sent_at": datetime.now(timezone.utc), "notifications.email_status": "sent"}}
         )
-        db["visitas"].update_one(
+        _visit_docs(db, code=visita_code).update_one(
             {"visita_code": visita_code},
             {"$push": {"messages": {
                 "email": email_to,
@@ -2037,10 +2182,12 @@ async def verify_contract(visita_code: str, request: Request):
 
     from chatbot.storage import get_async_db
     db = get_async_db()
-    contract = await db["visitas"].find_one({"visita_code": visita_code})
+    contract = await _visit_docs(db, code=visita_code).find_one({"visita_code": visita_code})
     if not contract:
         return HTMLResponse("<h1>Orden de Visita no encontrado</h1>", status_code=404)
     
+    await _pilot_access(contract, request)
+
     # La verificación pública no depende solo de status='signed'.
     security = contract.get("security") or {}
     verification_valid = False
@@ -2153,6 +2300,9 @@ async def visita_dashboard(request: Request):
 
     visitas_cursor = adb["visitas"].find(query).sort("created_at", -1).limit(100)
     contracts = await visitas_cursor.to_list(length=100)
+    contracts.extend(await _pilot_dashboard_rows(adb, username))
+    contracts.sort(key=lambda c: (c.get("created_at") or datetime.min).replace(tzinfo=timezone.utc).timestamp(), reverse=True)
+    contracts = contracts[:100]
 
     for c in contracts:
         c["signature_complete"] = _signature_evidence_complete(c)

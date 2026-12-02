@@ -276,7 +276,8 @@ def _message(doc, oid, property_data=None):
             f"{clean(operation)} | {property_type.capitalize()} | {commune}\n"
             f"Precio: {_price(doc, property_data, operation)}\n"
             f"Origen: {_origin(doc)}\n"
-            f"Propiedad: {property_url}")
+            f"Propiedad: {property_url}\n"
+            f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{lead_id}")
 
 
 async def process_due(db, *, limit=3, send=None, recipient_lookup=None):

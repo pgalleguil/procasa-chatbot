@@ -749,6 +749,7 @@
             }
             function visitPilotRender(data) {
                 if (data.case_id) visitPilotCaseId = data.case_id;
+                if (data.order_code && !Array.from(document.querySelectorAll('tr[data-contract-code]')).some(r => r.dataset.contractCode === data.order_code)) location.reload();
                 document.getElementById('visitPilotState').textContent = [data.state, data.order_status, data.order_code, data.last_delivery].filter(Boolean).join(' · ');
             }
             function visitPilotError(error) { document.getElementById('visitPilotState').textContent = error.message; }
@@ -1712,7 +1713,15 @@
             'signature_processing_failed': { text: 'Aceptación registrada — PDF pendiente', cls: 'status-otp_verified' }
         };
 
-        function buildActionButtons(visita_code, status, signatureComplete) {
+        function buildActionButtons(visita_code, status, signatureComplete, pilot = false) {
+            if (pilot) {
+                const code = encodeURIComponent(visita_code);
+                let qa = '<div class="d-flex flex-wrap gap-1">' +
+                    '<a href="/visitas/api/download/' + code + '" target="_blank" class="btn btn-sm btn-outline-secondary" title="Ver prueba"><i class="fa-solid fa-file-pdf"></i></a>';
+                if (signatureComplete) qa += '<a href="/visitas/api/download_signed/' + code + '" target="_blank" class="btn btn-sm btn-success" title="Descargar prueba firmada"><i class="fa-solid fa-file-circle-check"></i></a>' +
+                    '<a href="/visitas/verify/' + code + '" target="_blank" class="btn btn-sm btn-outline-info" title="Verificar prueba"><i class="fa-solid fa-shield-halved"></i></a>';
+                return qa + '</div>';
+            }
             const isSigned = (status === 'signed' || status === 'accepted') && signatureComplete;
             const isAccepted = ['signed', 'accepted', 'signature_finalizing', 'signature_processing_failed'].includes(status);
             const isPending = ['sent','opened','otp_requested','otp_verified'].includes(status);
@@ -1828,7 +1837,7 @@
                     // Actualizar botones de acción
                     const actionsCell = row.querySelector('td[data-label="Acciones"]');
                     if (actionsCell) {
-                        actionsCell.innerHTML = buildActionButtons(item.visita_code, newStatus, complete);
+                        actionsCell.innerHTML = buildActionButtons(item.visita_code, newStatus, complete, row.dataset.contractPilot === 'true');
                     }
 
                     // Si acaba de firmarse, resaltar la fila brevemente

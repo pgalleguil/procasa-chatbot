@@ -147,7 +147,8 @@ def reduce_turn(row, event, *, now):
         return {"state": "manual_review"}, None
     if previous == "waiting_intent":
         t = normalized(text)
-        if re.search(r"\b(?:no|nunca|quizas|tal vez|otra|otro)\b", t) or not re.search(r"\b(?:quiero|quisiera|me gustaria|podemos|puedo|deseo)\b.*\b(?:visitar|visita|agendar|coordinar|conocer)\b", t):
+        from .executive_conversation_intelligence import rule_intent
+        if re.search(r"\b(?:no|nunca|quizas|tal vez|otra|otro)\b", t) or rule_intent(text) != "ASK_VISIT":
             return {"state": "waiting_intent"}, None
         if row["owner_outcome"] != "available":
             return {"state": "alternatives_required"}, {"kind": "admin_alert", "reason": row["owner_outcome"]}

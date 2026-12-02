@@ -394,3 +394,38 @@ def test_visit_alert_executive_cas_enqueues_once_real_mongo(db, monkeypatch):
     assert outbox[0]["status"] == "pending"
     assert alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])
     assert not alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])
+
+
+def test_visit_availability_shared_reservation_and_verified_reply(db):
+    from chatbot import visit_automation_policy as policy
+    from chatbot import visit_automation_store as store
+    key = policy.availability_key("5544", "Arriendo", "synthetic-owner")
+    args = dict(key=key, code="5544", operation="Arriendo",
+                owner_identity="synthetic-owner", session_id="100", now=NOW)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: store.reserve_owner_check(db, **args), range(6)))
+    assert results.count(True) == 1
+    assert store.mark_owner_sent(db, key=key, revision=1, session_id="100",
+                                 provider_id="request", now=NOW)
+    response = dict(key=key, revision=1, owner_identity="synthetic-owner",
+                    session_id="100", request_provider_id="request",
+                    evidence_provider_id="reply", status="available", now=NOW)
+    assert not store.record_owner_response(db, **dict(response, session_id="wrong"))
+    assert not store.record_owner_response(db, **dict(response, request_provider_id="wrong"))
+    assert store.record_owner_response(db, **response)
+    assert not store.record_owner_response(db, **response)
+    assert not store.reserve_owner_check(db, **dict(args, now=NOW+timedelta(days=14)))
+    assert store.reserve_owner_check(db, **dict(args, now=NOW+timedelta(days=15)))
+    assert db[store.AVAILABILITY].find_one({"_id": key})["revision"] == 2
+
+
+def test_visit_action_reservation_is_atomic(db):
+    from chatbot import visit_automation_store as store
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        keys = list(pool.map(lambda _: store.reserve_action(
+            db, case_id="case", action="ALERT_ADMIN_ALTERNATIVES", scope="revision-1"), range(6)))
+    assert len([k for k in keys if k]) == 1
+    key = next(k for k in keys if k)
+    assert store.finish_action(db, key=key, status="accepted", reference="provider")
+    assert not store.finish_action(db, key=key, status="accepted", reference="different")
+    assert not store.reserve_action(db, case_id="case", action="ALERT_ADMIN_ALTERNATIVES", scope="revision-1")

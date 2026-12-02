@@ -33,7 +33,8 @@ OWNER = [
 ]
 @pytest.mark.parametrize("phrase,expected", OWNER)
 def test_owner_text(phrase,expected):
-    assert owner_reply(phrase,correlated=True,unique_open_request=True)==expected
+    operation = "Venta" if "venta" in phrase else "Arriendo"
+    assert owner_reply(phrase,correlated=True,unique_open_request=True,operation=operation)==expected
 
 @pytest.mark.parametrize("phrase", ["Sí, sigue disponible","Ya la vendí","Está reservada"])
 @pytest.mark.parametrize("correlated,unique", [(False,True),(True,False),(False,False)])
@@ -135,3 +136,8 @@ def test_unauthenticated_evidence(phrase):
 
 def test_preference_correction_invalidates_previous():
     assert parse("Ya no puedo los sábados por la mañana")["preference_invalidated"]
+
+
+@pytest.mark.parametrize("phrase", ["No la vendí","No lo arrendé","No está arrendada","Disponible para arriendo"])
+def test_owner_conflicting_or_negated_evidence(phrase):
+    assert owner_reply(phrase,correlated=True,unique_open_request=True,operation="Venta")=="review"

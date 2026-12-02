@@ -22,17 +22,21 @@ def normalized(text):
     return re.sub(r"\s+", " ", re.sub(r"[¡!¿?,.;:]+", " ", plain(text))).strip()
 
 
-def owner_reply(text, *, correlated=False, unique_open_request=False):
+def owner_reply(text, *, correlated=False, unique_open_request=False, operation=None):
     """Only exact, explicit owner evidence; no generic LLM approval."""
     if not correlated or not unique_open_request:
         return "review"
     t = normalized(text)
     if not t or "?" in str(text) or re.search(r"\b(?:otra|otro|creo|quizas|tal vez|parece|depende|no se|no estoy segur[oa]|si se|si queda)\b", t):
-        # "sí, sigue disponible" is explicit; unaccented conditional "si sigue
-        # disponible" without punctuation must stay ambiguous.
         return "review"
     if re.search(r"\b(?:pero|aunque|salvo|excepto|siempre que)\b", t):
         return "review"
+    if re.search(r"\b(?:no (?:la |lo )?(?:vendi|vendimos|arrende|arrendamos)|no esta (?:vendid[oa]|arrendad[oa]|reservad[oa]))\b", t):
+        return "review"
+    if re.search(r"\bpara (?:la |el )?(?:venta|arriendo)\b", t):
+        stated = "Arriendo" if re.search(r"\bpara (?:el )?arriendo\b", t) else "Venta"
+        if operation != stated:
+            return "review"
     if re.fullmatch(r"(?:hola |buenas |buenos dias )?(?:no |no gracias |ya )?(?:la |lo |el departamento |la casa |la propiedad )?(?:vendi|vendimos|arrende|arrendamos|esta vendid[oa]|esta arrendad[oa]|se vendio|se arrendo|no esta disponible|ya no esta disponible|no sigue disponible)(?: gracias| saludos)?", t):
         return "unavailable"
     if re.fullmatch(r"(?:ya )?(?:esta reservad[oa]|la tengo reservada|lo tengo reservado|esta en reserva)(?: gracias)?", t):

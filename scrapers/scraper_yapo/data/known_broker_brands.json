@@ -1275,7 +1275,8 @@
     "ZIW SPA",
     "ZONASUR.CL Corredores de Propiedades Sur de Chile",
     "Zumelzu Propiedades",
-    "ZYP INVERSIONES Y PROPIEDADES SPA"
+    "ZYP INVERSIONES Y PROPIEDADES SPA",
+    "Vivaqui Propiedades"
   ],
   "brand_aliases": {
     "RE/MAX": [
@@ -4169,6 +4170,11 @@
     ],
     "ZIW SPA": [
       "ZIW"
+    ],
+    "Vivaqui Propiedades": [
+      "Vivaqui",
+      "Viva Qui Propiedades",
+      "Vivaquí Propiedades"
     ]
   },
   "portal_platforms": [
@@ -5447,7 +5453,8 @@
     "VIVAX SA": "https://www.uaf.cl/media/documentos/Sujetos_obligados_inscritos_en_la_UAF_al_31.12.2025.pdf",
     "WANGNET Y CIA LTDA": "https://www.uaf.cl/media/documentos/Sujetos_obligados_inscritos_en_la_UAF_al_31.12.2025.pdf",
     "ZARATE Y ZARATE SPA": "https://www.uaf.cl/media/documentos/Sujetos_obligados_inscritos_en_la_UAF_al_31.12.2025.pdf",
-    "ZIW SPA": "https://www.uaf.cl/media/documentos/Sujetos_obligados_inscritos_en_la_UAF_al_31.12.2025.pdf"
+    "ZIW SPA": "https://www.uaf.cl/media/documentos/Sujetos_obligados_inscritos_en_la_UAF_al_31.12.2025.pdf",
+    "Vivaqui Propiedades": "https://vivaqui.com/quienesSomos.aspx"
   },
   "catalog_metadata": {
     "last_verified": "2026-11-03",
@@ -5465,6 +5472,7 @@
       "aina_business_names": 115
     },
     "source_name_total_deduplicated": 1259,
-    "case_spacing_accent_matching": "normalize_text + flexible phrase regex; aliases include legal-suffix-stripped publisher forms"
+    "case_spacing_accent_matching": "normalize_text + flexible phrase regex; aliases include legal-suffix-stripped publisher forms",
+    "latest_manual_addition": "2026-12-02: Vivaqui Propiedades, official brokerage site plus Chilepropiedades listing corroboration"
   }
 }

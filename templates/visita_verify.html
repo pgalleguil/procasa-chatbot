@@ -64,7 +64,7 @@
             </div>
             <div class="flex justify-between border-b border-gray-100 pb-3">
                 <span class="text-gray-500 font-medium">Tipo de Documento:</span>
-                <span class="font-bold text-gray-900">Orden de Visita Electrónica</span>
+                <span class="font-bold text-gray-900">{% if contract.pilot_test %}PRUEBA TÉCNICA — SIN VALIDEZ COMERCIAL{% else %}Orden de Visita Electrónica{% endif %}</span>
             </div>
             <div class="flex flex-col pt-2">
                 <span class="text-gray-400 text-[10px] uppercase font-bold tracking-widest mb-1">Hash SHA-256 del PDF firmado</span>

@@ -9,7 +9,7 @@ import re
 from .executive_silence_policy import _plain, _time
 from .executive_conversation_intelligence import _safe, _prompt_state
 
-VERSION = "silence_copy_llm_v6"
+VERSION = "silence_copy_llm_v7"
 MAX_TURNS = 12
 MAX_OFFICE_TURNS = 20
 OFFICE_SOURCES = {"", "office_whatsapp", "wasender_inbound", "whatsapp_inbound", "whatsapp", "chatbot"}
@@ -47,7 +47,7 @@ Ejemplo inicial con operación doble: "Hola, por su consulta sobre el departamen
 en Rancagua, ¿está buscando comprar o arrendar? Así podemos orientarle mejor."
 Ejemplo tras alternativas: "¿Alguna de las propiedades que le compartimos se acerca
 a lo que busca o prefiere que revisemos otras opciones?"
-El servidor añadirá el nombre verificado del asesor y el enlace de la propiedad consultada; no los inventes ni los incluyas en el cuerpo. No menciones números, códigos, nombres, direcciones, enlaces, datos sensibles,
+El primer mensaje del ejecutivo ya estableció su identidad y compartió la propiedad. En ningún intento repitas su nombre, presentación, firma, datos de contacto, ni enlace de la propiedad. El servidor no añadirá esos elementos. Continúa el hilo con una pregunta distinta y concreta en cada intento. No menciones números, códigos, nombres, direcciones, enlaces, datos sensibles,
 urgencia artificial, descuentos ni emojis. Máximo 230 caracteres; una pregunta con signos ¿? o una invitación concreta sin pregunta. JSON exclusivo: {"decision":"DRAFT" o "HOLD","message":"..."}.
 Para HOLD devuelve message vacío. No devuelvas explicaciones."""
 
@@ -280,9 +280,9 @@ def verified_initial_stage_fallback(db, lead, anchor, *, attempt):
 
 
 def finalize_followup_copy(db, lead, anchor, *, attempt, text, executive_name):
-    """Append server-verified identity and exact listing; never trust model URLs.
+    """Return conversational copy without repeating identity or listing URLs.
 
-    Return None when either fact is unavailable. No additional contact permission
+    Keep the verified identity and listing gates; neither is emitted. No additional contact permission
     is created by this function. Only use after independent eligibility checks.
     """
     if type(attempt) is not int or attempt not in (1, 2, 3) or not text:
@@ -300,6 +300,8 @@ def finalize_followup_copy(db, lead, anchor, *, attempt, text, executive_name):
                      str(anchor.get("content") or ""), flags=re.I):
         return None
     body = validate_draft({"decision": "DRAFT", "message": text})
+    if _plain(name) in _plain(body) or re.search(r"\b(?:su contacto en procasa|su asesor(?:a)? en procasa|su ejecutiv[oa] en procasa|mi nombre es|me presento)\b", _plain(body)):
+        raise ValueError("draft_format")
     if attempt == 3 and not re.search(r"\b(?:no insistiremos|no volveremos a insistir|no le molestaremos mas)\b", _plain(body)):
         body += " Si ya no necesita nuestra ayuda, no insistiremos."
-    return body + "\n\nSu contacto en PROCASA: " + name + ".\nhttps://www.procasa.cl/" + code
+    return body

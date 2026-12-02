@@ -237,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-id", default="")
     parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
     parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
+    parser.add_argument("--dormitorios-min")
+    parser.add_argument("--dormitorios-max")
     parser.add_argument("--detail-filters-json", default="{}")
     parser.add_argument("--progress-json", action="store_true")
     parser.add_argument("--stop-file", default="")
@@ -245,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
         property_type=args.tipo, price_min=args.precio_min, price_max=args.precio_max,
         price_currency=args.moneda, output_dir=args.output_dir, batch_id=args.batch_id, live=True,
+        bedrooms_min=args.dormitorios_min, bedrooms_max=args.dormitorios_max,
         detail_filters=json.loads(args.detail_filters_json),
     )
     if args.resume and not args.batch_id:

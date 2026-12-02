@@ -4,19 +4,31 @@ Este proyecto reconstruye el flujo owner-hunt de Yapo.cl dentro de la carpeta ra
 
 ## Búsqueda operativa exhaustiva
 
-El punto de entrada para una búsqueda filtrada completa es `run_operational_search.py` (no el piloto de 300 avisos). Ejecutar desde la raíz del repositorio:
+Ejecutar desde la raíz del repositorio:
 
 ```powershell
 python -m scrapers.scraper_yapo.run_operational_search --comuna Maipu --operacion venta --tipo casa --moneda UF --precio-min 3000 --precio-max 6000 --dry-run
 ```
 
-Para una búsqueda en pesos, utilizar `--moneda CLP --precio-min 120000000 --precio-max 240000000`. El modo operativo no admite límites de páginas ni avisos; procesa también los registros ya presentes en Mongo. Requiere las variables `MONGO_URI`, `MONGO_DB=URLS`, `CAPTACION_COLLECTION_NAME=propiedades_captacion` y el transporte autorizado configurado. No incluir credenciales ni resultados individuales en GitHub.
+Sin `--dry-run`, el modo operativo guarda las fichas válidas en MongoDB. Si el lote queda incompleto, solo persiste fichas individuales verificadas, con filtros confirmados, identificación, datos esenciales, evidencia de disponibilidad y calidad mínima; quedan bajo retención de revisión. El lote sigue incompleto y devuelve código 2. No se distribuyen ni asignan automáticamente. El modo dry-run nunca escribe.
 
-Primero validar la suite y el dry-run. Al retirar `--dry-run`, se escriben las fichas válidas en la colección existente usando upsert, con retención de revisión para evitar distribución automática. Las gestiones y clasificaciones manuales permanecen protegidas. La clasificación final conserva los tres filtros acordados: otros anuncios del publicador, identidad comercial, título/descripción. No se ejecuta revelado de teléfonos.
+Destino requerido: `URLS.propiedades_captacion`, `MONGO_URI` y transporte autorizado configurado. Los registros anteriores y decisiones manuales deben conservarse.
 
-La fecha de publicación exacta se almacena con origen, texto original, estado y evidencia. No se sustituye por la fecha de scraping ni se inventa cuando no está disponible. Los resultados inválidos y retirados se conservan en el checkpoint local, sin sobrescribir fichas útiles. Los perfiles tienen presupuesto acotado; ante bloqueos o paginación no verificable, se informa ejecución incompleta.
+### Archivos locales
 
-Consultar el resumen `yapo_operational_<batch>_summary.json` y el checkpoint JSONL local. El código de salida 0 exige cobertura exhaustiva y persistencia conciliada; 2 indica ejecución incompleta. El comando no distribuye, asigna ni envía mensajes. Las escrituras se realizan después de la correlación de perfiles del lote; si la ejecución se interrumpe antes de esa fase quedan los checkpoints locales y debe repetirse de forma idempotente.
+El modo operativo utiliza por defecto `%LOCALAPPDATA%/PROCASA/Yapo/html_dumps` y `%LOCALAPPDATA%/PROCASA/Yapo/reports` en Windows (en otros sistemas, el directorio de datos local del usuario). Los HTML, CSV, JSON individuales y checkpoints nunca deben añadirse a GitHub. No usar git add -f para datos de ejecución. Las rutas históricas personalizadas siguen disponibles mediante `YAPO_HTML_DUMPS_DIR` y `--output-dir`.
+
+### Recuperación y auditoría
+
+Tras restablecer el acceso autorizado, repetir los mismos filtros con `--batch-id ID_ANTERIOR --resume` y el mismo directorio de informes. Solo se reutilizan fichas recientes (24 h), válidas, presentes en el checkpoint y con filtros revalidados. Se vuelven a verificar las páginas de búsqueda; las fechas de disponibilidad reutilizadas no se convierten en observaciones nuevas. Los lotes históricos sin manifiesto no son reanudables automáticamente.
+
+Para reextraer los HTML sin consultas a Yapo ni escrituras en Mongo:
+
+```powershell
+python -m scrapers.scraper_yapo.reprocess_local "RUTA_AL_CHECKPOINT.jsonl" --output-dir "RUTA_LOCAL_DE_AUDITORIA"
+```
+
+También admite el JSON de registros original. Comparar clases anteriores y nuevas, procedencia de fechas, evidencia y filas que no pudieron reextraerse. Una etiqueta comercial de múltiples inmuebles no es prueba independiente de profesión. Las fechas de actualización/extracción no se sustituyen por fechas de publicación.
 
 ## Flujo activo
 

@@ -1867,6 +1867,24 @@ def run_search(
                     item["details"]["publisher_history"] = rows
         except Exception as exc:
             summary["publisher_history_metrics"] = {"status": "unverified", "profiles": len(profile_ids), "error_type": type(exc).__name__}
+    if operational_priority:
+        # The offline and live paths must use the same confirmed identity registry.
+        # Run this before spending proxy requests or deciding that IA is needed.
+        from scrapers.scraper_yapo.reprocess_operational_batch_offline import read_only_registry_matches
+        active_rows = [item for item in records_out
+                       if item.get("html_validation_status") == "OK"
+                       and item.get("availability_status") == "ACTIVO"]
+        registry_inputs = [
+            {**(item.get("details") or {}),
+             **{k: v for k, v in item.items() if k != "details" and v not in (None, "", [], {})}}
+            for item in active_rows
+        ]
+        matches, registry_metrics = read_only_registry_matches(registry_inputs, config)
+        summary["broker_registry_metrics"] = registry_metrics
+        for item, match in zip(active_rows, matches):
+            item["broker_registry_match"] = match
+            if isinstance(item.get("details"), dict):
+                item["details"]["broker_registry_match"] = match
     if availability_stop_due_to_block or summary.get("stopped_by_user"):
         summary["publisher_profile_metrics"] = {
             "mode": "skipped_after_portal_block" if availability_stop_due_to_block else "skipped_after_user_stop",

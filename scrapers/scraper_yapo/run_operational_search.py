@@ -15,7 +15,10 @@ from .search_config import SearchConfig
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
                            resume: bool = False,
                            stop_file: Path | None = None,
-                           progress_callback: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+                           progress_callback: Callable[[dict[str, Any]], None] | None = None,
+                           use_ai: bool = False,
+                           ai_max_calls: int | None = None,
+                           ai_max_budget_usd: float | None = None) -> dict[str, Any]:
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -114,12 +117,31 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         if dry_run:
             counts["dry_run_candidates"] += 1
 
+    from .operational_classifier import TextAdjudicator
+    if use_ai:
+        config.deepseek_enabled = True
+        if ai_max_calls is not None:
+            config.deepseek_max_calls_per_session = int(ai_max_calls)
+        if ai_max_budget_usd is not None:
+            config.deepseek_max_budget_usd_per_session = float(ai_max_budget_usd)
+        if not 1 <= int(config.deepseek_max_calls_per_session) <= 187:
+            raise ValueError("IA requiere un límite explícito de 1 a 187 llamadas por sesión.")
+        if not 0 < float(config.deepseek_max_budget_usd_per_session) <= 3.74:
+            raise ValueError("IA requiere presupuesto explícito mayor a 0 y máximo USD 3,74.")
+        if not config.deepseek_api_key:
+            raise ValueError("La API de DeepSeek no está configurada.")
+    adjudicator = TextAdjudicator(config, on_update=progress) if use_ai else None
+    # The checkpoint callback runs while run_search is still active, before it
+    # has produced its final summary. Keep an empty summary available so early
+    # progress events cannot fail with an unbound local.
+    summary: dict[str, Any] = {}
     try:
         summary = run_search(
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
+            operational_priority=True, adjudicator=adjudicator,
             **({"resume_records": recovered} if resume else {}),
             **({"progress_callback": progress} if progress_callback else {}),
         )
@@ -128,6 +150,19 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                    "operational_error_type": type(exc).__name__}
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
     summary["resume_requested"] = resume
+    summary["text_ia_enabled"] = use_ai
+    summary["text_ia_calls"] = adjudicator.calls if adjudicator else 0
+    summary["text_ia_cache_hits"] = adjudicator.cache_hits if adjudicator else 0
+    summary["text_ia_errors"] = adjudicator.errors if adjudicator else 0
+    summary["text_ia_prompt_tokens"] = adjudicator.prompt_tokens if adjudicator else 0
+    summary["text_ia_completion_tokens"] = adjudicator.completion_tokens if adjudicator else 0
+    summary["text_ia_estimated_actual_cost_usd_peak_uncached"] = round(adjudicator.estimated_actual_usd, 8) if adjudicator else 0
+    summary["text_ia_cached_prompt_tokens"] = adjudicator.cached_prompt_tokens if adjudicator else 0
+    summary["text_ia_cached_completion_tokens"] = adjudicator.cached_completion_tokens if adjudicator else 0
+    summary["text_ia_cached_estimated_cost_usd_peak_uncached"] = round(adjudicator.cached_estimated_usd, 8) if adjudicator else 0
+    summary["text_ia_budget_reserved_usd"] = round(adjudicator.reserved_usd, 4) if adjudicator else 0
+    summary["text_ia_call_limit"] = adjudicator.max_calls if adjudicator else 0
+    summary["text_ia_budget_limit_usd"] = adjudicator.max_budget if adjudicator else 0
     summary["resume_eligible_records"] = len(recovered)
 
     expected = int(summary.get("ads_discovered_unique") or 0)
@@ -274,10 +309,15 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     path = out / f"yapo_operational_{batch}_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     end_stage = "stopped" if summary.get("stopped_by_user") else "finished"
-    progress({"stage": end_stage, "complete": summary["operational_complete"],
+    progress({"phase": "persistence", "stage": end_stage, "complete": summary["operational_complete"],
               "blocked": bool(summary.get("stopped_on_portal_block")),
               "block_reason": summary.get("portal_block_reason") or "",
               "pages": summary.get("pages_visited", 0), "found": expected,
+              "mongo_saved": counts["writes"], "mongo_inserted": counts["inserted"],
+              "mongo_matched": counts["matched"], "mongo_modified": counts["modified"],
+              "processed": counts["final_records"], "total": expected,
+              "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+              "stopped_by_user": bool(summary.get("stopped_by_user")),
               "writes": counts["writes"], "inserted": counts["inserted"],
               "matched": counts["matched"],
               "pending": counts["pending"] + counts["unaccounted"],
@@ -304,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dormitorios-max")
     parser.add_argument("--detail-filters-json", default="{}")
     parser.add_argument("--progress-json", action="store_true")
+    parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
+    parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
+    parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
@@ -336,6 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         search, AppConfig(), dry_run=args.dry_run, resume=args.resume,
         stop_file=Path(args.stop_file) if args.stop_file else None,
         progress_callback=progress,
+        use_ai=args.use_ai,
+        ai_max_calls=args.ai_max_calls,
+        ai_max_budget_usd=args.ai_max_budget_usd,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2

@@ -29,7 +29,12 @@ SAFE_EVENT = {"stage", "pages", "found", "total", "done", "proxy_requests",
               "classification_total", "classification_done", "classes", "storage_total",
               "writes", "inserted", "matched", "modified", "complete", "blocked",
               "block_reason", "pending", "outside", "removed", "dry_run",
-              "scope_index", "scope_count", "scope_page", "scope_total"}
+              "scope_index", "scope_count", "scope_page", "scope_total",
+              "deepseek_calls", "deepseek_cache_hits", "deepseek_errors",
+              "deepseek_prompt_tokens", "deepseek_completion_tokens",
+              "deepseek_cached_prompt_tokens", "deepseek_cached_completion_tokens",
+              "deepseek_actual_cost_usd", "deepseek_new_cost_usd", "deepseek_cached_cost_usd", "deepseek_reserved_usd",
+              "deepseek_max_calls", "deepseek_max_budget_usd"}
 
 
 def parse_request(body):
@@ -37,7 +42,7 @@ def parse_request(body):
         raise ValueError("Solicitud inválida.")
     allowed = {"region", "communes", "operation", "property_type", "currency",
                "price_min", "price_max", "detail_filters", "dry_run", "resume",
-               "batch_id", "authorized"}
+               "batch_id", "authorized", "use_ai", "ai_max_calls", "ai_max_budget_usd"}
     if set(body) - allowed:
         raise ValueError("Parámetros no permitidos.")
     communes = body.get("communes")
@@ -47,6 +52,23 @@ def parse_request(body):
         raise ValueError("Confirma acceso autorizado al portal.")
     if type(body.get("dry_run")) is not bool or type(body.get("resume", False)) is not bool:
         raise ValueError("Modo de ejecución inválido.")
+    use_ai = body.get("use_ai", False)
+    if type(use_ai) is not bool:
+        raise ValueError("Opción de IA inválida.")
+    ai_max_calls = body.get("ai_max_calls", 0)
+    ai_max_budget_usd = body.get("ai_max_budget_usd", 0)
+    if isinstance(ai_max_budget_usd, bool):
+        raise ValueError("El presupuesto IA debe ser numérico.")
+    if type(ai_max_calls) is not int or not 0 <= ai_max_calls <= 187:
+        raise ValueError("El límite de llamadas IA debe estar entre 0 y 187.")
+    try:
+        ai_max_budget_usd = float(ai_max_budget_usd)
+    except (TypeError, ValueError):
+        raise ValueError("El presupuesto IA debe ser numérico.") from None
+    if not 0 <= ai_max_budget_usd <= 3.74:
+        raise ValueError("El presupuesto IA debe estar entre USD 0 y USD 3,74.")
+    if use_ai and (ai_max_calls < 1 or ai_max_budget_usd <= 0):
+        raise ValueError("La IA requiere límites positivos de llamadas y presupuesto.")
     from .detail_filters import normalize_filters
     detail_filters = normalize_filters(body.get("detail_filters", {}))
     rooms = detail_filters.get("bedrooms", [None, None])
@@ -62,10 +84,10 @@ def parse_request(body):
     batch = body.get("batch_id") if resume else datetime.now().strftime("yapo_%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
     if not isinstance(batch, str) or not BATCH.fullmatch(batch):
         raise ValueError("ID de lote inválido.")
-    return search, batch, resume, body["dry_run"]
+    return search, batch, resume, body["dry_run"], use_ai, ai_max_calls, ai_max_budget_usd
 
 
-def build_command(search, batch, resume, dry, stop_path):
+def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max_calls=0, ai_max_budget_usd=0):
     if not BATCH.fullmatch(batch):
         raise ValueError("ID inválido.")
     cmd = [sys.executable, "-u", "-m", "scrapers.scraper_yapo.run_operational_search",
@@ -88,6 +110,9 @@ def build_command(search, batch, resume, dry, stop_path):
         cmd.append("--dry-run")
     if resume:
         cmd.append("--resume")
+    if use_ai:
+        cmd += ["--use-ai", "--ai-max-calls", str(ai_max_calls),
+                "--ai-max-budget-usd", str(ai_max_budget_usd)]
     return cmd
 
 
@@ -116,7 +141,7 @@ class Jobs:
             return state
 
     def start(self, body):
-        search, batch, resume, dry = parse_request(body)
+        search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd = parse_request(body)
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 raise ValueError("Ya existe una ejecución activa.")
@@ -131,7 +156,9 @@ class Jobs:
             REPORTS.mkdir(parents=True, exist_ok=True)
             self.stop_path = REPORTS / ("yapo_operational_" + batch + ".stop")
             self.stop_path.unlink(missing_ok=True)
-            cmd = build_command(search, batch, resume, dry, self.stop_path)
+            cmd = build_command(search, batch, resume, dry, self.stop_path,
+                                use_ai=use_ai, ai_max_calls=ai_max_calls,
+                                ai_max_budget_usd=ai_max_budget_usd)
             self.state = {"status": "running", "stage": "starting", "batch_id": batch,
                           "dry_run": dry, "started": time.time(), "stage_started": time.time(),
                           "filters": {k: v for k, v in body.items() if k not in {"authorized", "resume", "batch_id"}},
@@ -243,7 +270,13 @@ def handler(jobs, token, port):
                 with jobs.lock:
                     return self.response(200, list(reversed(jobs.history)))
             if path == "/api/options":
-                return self.response(200, {"property_types": PROPERTY_CATEGORIES, "local_path": str(LOCAL)})
+                from .config import AppConfig
+                cfg = AppConfig()
+                return self.response(200, {
+                    "property_types": PROPERTY_CATEGORIES, "local_path": str(LOCAL),
+                    "deepseek_configured": bool(cfg.deepseek_api_key),
+                    "ai_max_calls": 187, "ai_max_budget_usd": 3.74,
+                })
             return self.response(404, {"error": "Ruta desconocida."})
 
         def do_POST(self):

@@ -937,7 +937,7 @@ def _apply_yapo_availability_hold(record: dict[str, Any]) -> None:
     record["assignment_block_reasons"] = classification["assignment_block_reasons"]
 
 
-def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> None:
+def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]], *, operational_priority=False, adjudicator=None) -> None:
     """Apply exact-profile evidence after every listing in the search batch is parsed."""
     indexes: list[int] = []
     classifier_inputs: list[dict[str, Any]] = []
@@ -947,7 +947,9 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         "publicador_visible", "publicador", "seller_name", "contact_name", "contact_logo_alt",
         "seller_jsonld_name", "contact_badges_text", "publisher_field_provenance",
         "publisher_profile_context", "publisher_history", "title", "description", "descripcion", "images", "image_urls",
+        "broker_registry_match",
         "comuna", "comuna_slug", "direccion_exacta", "operation", "property_type",
+        "filter_status", "html_validation_status", "availability_status",
     )
     for index, record in enumerate(records_out):
         details = record.get("details")
@@ -962,7 +964,11 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         indexes.append(index)
         classifier_inputs.append(extracted)
 
-    batch_results = classify_yapo_batch(classifier_inputs) if classifier_inputs else []
+    if operational_priority:
+        from .operational_classifier import classify_operational_batch
+        batch_results = classify_operational_batch(classifier_inputs, adjudicator=adjudicator)
+    else:
+        batch_results = classify_yapo_batch(classifier_inputs) if classifier_inputs else []
     for index, result in zip(indexes, batch_results):
         record = records_out[index]
         if isinstance(result, dict):
@@ -978,11 +984,14 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
                 "contradictions": result.get("contradictions") or [],
                 "requires_review": result.get("requires_review"),
                 "profile_corroboration": result.get("profile_corroboration"),
-                "deepseek_enabled": False,
-                "deepseek_call_executed": False,
+                "deepseek_enabled": adjudicator is not None,
+                "deepseek_call_executed": bool(result.get("deepseek_call_executed")),
             }
+            if operational_priority:
+                record["deepseek_call_executed"] = bool(result.get("deepseek_call_executed"))
+                record["deepseek_status"] = result.get("deepseek_status")
             record["pipeline_complete"] = bool(
-                not record.get("extraction_issues")
+                not result.get("deepseek_required") and not record.get("extraction_issues")
                 and result.get("state") in {
                     "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_SEGURO", "DUEÑO_PROBABLE",
                 }
@@ -1007,6 +1016,8 @@ def run_search(
     resume_records: dict[str, dict[str, Any]] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    operational_priority: bool = False,
+    adjudicator=None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1868,6 +1879,7 @@ def run_search(
             records_out,
             config,
             batch_id=batch_id,
+            **({"skip_known_identity": True} if operational_priority else {}),
         )
     profile_metrics = summary.get("publisher_profile_metrics") or {}
     if profile_metrics.get("stopped_on_profile_block"):
@@ -1875,7 +1887,7 @@ def run_search(
         summary["stopped_on_portal_block"] = True
     if progress_callback:
         progress_callback({"stage": "classification", "classification_total": len(records_out), "classification_done": 0})
-    _reclassify_batch_by_exact_profile(records_out)
+    _reclassify_batch_by_exact_profile(records_out, operational_priority=operational_priority, adjudicator=adjudicator)
     for item in records_out:
         emit_staging_checkpoint(item, "final")
     class_counts: dict[str, int] = {}

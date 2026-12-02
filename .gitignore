@@ -135,3 +135,5 @@ scrapers/scraper_yapo/tests/*
 !scrapers/scraper_yapo/tests/test_local_recovery.py
 
 !scrapers/scraper_yapo/tests/test_web_local.py
+!scrapers/scraper_yapo/tests/test_operational_classifier.py
+!scrapers/scraper_yapo/tests/test_reprocess_operational_batch_offline.py

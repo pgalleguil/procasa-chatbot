@@ -325,6 +325,32 @@ def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
     assert update["exclude_from_assignment"] is True
 
 
+def test_mongo_payload_compaction_keeps_crm_fields_and_applies_photo_policy():
+    from scrapers.scraper_yapo.mongo_store import compact_yapo_payload
+    source = {
+        "source_portal": "yapo", "listing_id": "12345678",
+        "url": "https://www.yapo.cl/casas/12345678", "title": "Casa en Maipú",
+        "description": "Descripción completa", "descripcion": "Descripción completa",
+        "contact_phone": "+56911112222", "gestion": {"notas": ["control local"]},
+        "quality_score": 90, "quality_score_components": {"description": 2},
+        "classification": {"state": "INCIERTO", "evidence": ["cita"]},
+        "images": ["https://photos.encuentra24.com/first.jpg", "https://photos.encuentra24.com/second.jpg"],
+        "image_urls": ["duplicated"], "body_text": "x" * 10000,
+        "details": {"description": "duplicada", "raw_attributes": {"noise": "y" * 10000}},
+        "classification_previous": {"state": "CORREDOR_PROBABLE"},
+    }
+    compact = compact_yapo_payload(source)
+    assert compact["description"] == "Descripción completa"
+    assert compact["contact_phone"] == source["contact_phone"]
+    assert compact["gestion"] == source["gestion"]
+    assert compact["quality_score_components"] == source["quality_score_components"]
+    assert compact["classification"]["evidence"] == ["cita"]
+    assert compact["images"] == ["https://photos.encuentra24.com/first.jpg"]
+    assert "details" not in compact and "body_text" not in compact and "image_urls" not in compact
+    source["classification"] = {"state": "CORREDOR_SEGURO"}
+    assert compact_yapo_payload(source)["images"] == []
+
+
 def test_yapo_operational_hold_cannot_be_bypassed_by_incierto_state():
     from captacion_assignment_eligibility import calculate_assignment_eligibility, apply_assignment_eligibility_fields
     doc = {"source_portal": "yapo", "listing_id": "12345678", "title": "Casa",

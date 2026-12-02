@@ -135,3 +135,15 @@ python verify_clean_owner_hunt.py
 - Detener solicita parada cooperativa en el próximo evento seguro; se conservan checkpoints, aunque una detención manual puede ocurrir antes de la persistencia. No se reintenta automáticamente un bloqueo del portal.
 - El historial permite reanudar lotes con manifiesto compatible. Los HTML y reportes individuales permanecen locales; el HTML de `web_ui` es código fuente de la aplicación, no HTML descargado de Yapo.
 - Validar con `python -m pytest scrapers/scraper_yapo/tests/test_web_local.py` y la suite completa. Comprobar en Windows con el entorno real, sin lanzar nuevas consultas si el acceso sigue bloqueado.
+## Política operativa v11: prioridad de captación
+
+Para búsquedas mediante `run_operational_search`, el orden es:
+1. Identidad confirmada del publicador (catálogo o nombre comercial inmobiliario). Resultado CORREDOR_SEGURO, ruta canje potencial; sin llamada IA.
+2. Otros anuncios inmobiliarios atribuibles al mismo publicador, con IDs distintos. Excluir republicaciones identificables; si faltan metadatos para confirmar inmuebles distintos, marcarlo explícitamente. Resultado comercial CORREDOR_SEGURO, no prueba jurídica de ocupación.
+3. Título y descripción. Solo los restantes que cumplen los filtros reciben adjudicación semántica si está activada. Si no hay IA, falla, no hay evidencia o se agota el presupuesto, quedan INCIERTO, pendientes de IA o revisión según estado.
+
+Activar explícitamente mediante `--use-ai` con la API configurada y límites por sesión entre 1–187 llamadas y USD 0,01–3,74. Cada intento reserva hasta USD 0,02 antes de enviar la solicitud. El reporte muestra tokens y una estimación de costo basada en las tarifas máximas sin caché; no equivale a una factura del proveedor. Solo se transmite texto de título y descripción saneado; el caché queda en datos locales de PROCASA/Yapo. La interfaz web permite activar esta opción con límites explícitos y muestra consumo durante la clasificación.
+
+Vivaqui Propiedades se añadió al catálogo con sitio oficial. El modelo de clasificación es `deepseek-flash`; el alias legado `deepseek-v4-flash` sigue siendo aceptado por el proveedor. El catálogo no es exhaustivo: actualizar las fuentes públicas, en particular el registro UAF al 30/06/2026, sin almacenar RUT ni agregar nombres comerciales sin evidencia. No sustituir decisiones humanas ya registradas.
+
+La interfaz web local de PR #359 y el clasificador por etapas de PR #360 están integrados. La activación de IA es opcional, con límites visibles y sin exponer credenciales. Validar sobre HTML local y revisar las etiquetas con evaluación humana independiente antes de interpretar precisión o abrir una ejecución masiva.

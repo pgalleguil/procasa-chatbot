@@ -14,7 +14,7 @@ DATA_DIR = ROOT_DIR / "data"
 HTML_DUMPS_DIR = ROOT_DIR / "html_dumps"
 LLM_CACHE_DIR = HTML_DUMPS_DIR / "llm_cache"
 REPORTS_DIR = ROOT_DIR / "reports"
-DEEPSEEK_FLASH_MODEL = "deepseek-v4-flash"
+DEEPSEEK_FLASH_MODEL = "deepseek-flash"
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -206,6 +206,6 @@ class AppConfig:
 def get_config() -> AppConfig:
     cfg = AppConfig()
     if cfg.deepseek_model != DEEPSEEK_FLASH_MODEL:
-        raise RuntimeError("DeepSeek Pro no está permitido para el adjudicador; use deepseek-v4-flash.")
+        raise RuntimeError("DeepSeek Pro no está permitido para el adjudicador; use deepseek-flash.")
     cfg.ensure_layout()
     return cfg

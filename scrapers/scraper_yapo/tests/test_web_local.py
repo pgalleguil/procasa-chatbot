@@ -9,6 +9,16 @@ from scrapers.scraper_yapo.web_local import parse_request, build_command
 from scrapers.scraper_yapo.local_recovery import scope_key
 
 
+def test_legacy_launcher_delegates_to_local_web_ui(monkeypatch):
+    from scrapers.scraper_yapo import launch_local, web_local
+
+    calls = []
+    monkeypatch.setattr(web_local, "main", lambda argv=None: calls.append(argv) or 17)
+
+    assert launch_local.main(["--no-browser"]) == 17
+    assert calls == [["--no-browser"]]
+
+
 def test_detail_filters_are_optional_and_ranges_strict():
     assert normalize_filters({"parking": ["", ""], "keywords": ""}) == {}
     assert normalize_filters({"parking": ["1", ""], "bedrooms": ["", 4]}) == {
@@ -53,14 +63,30 @@ def request(**updates):
 
 
 def test_web_builds_exact_cli_and_scope_without_arbitrary_commands(tmp_path):
-    search, batch, resume, dry = parse_request(request())
-    cmd = build_command(search, batch, resume, dry, tmp_path / "stop")
+    search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd = parse_request(request())
+    cmd = build_command(search, batch, resume, dry, tmp_path / "stop", use_ai=use_ai,
+                        ai_max_calls=ai_max_calls, ai_max_budget_usd=ai_max_budget_usd)
     assert cmd.count("--comuna") == 2
     assert "--dry-run" in cmd and "--progress-json" in cmd
     assert "--max-pages" not in cmd and "--max-listings" not in cmd
     assert json.loads(cmd[cmd.index("--detail-filters-json")+1]) == {"bathrooms": ["2", None]}
     assert scope_key(search)["detail_filters"] == {"bathrooms": ["2", None]}
     assert not resume
+
+
+def test_web_ai_requires_explicit_bounded_budget(tmp_path):
+    body = request(use_ai=True, ai_max_calls=187, ai_max_budget_usd=3.74)
+    search, batch, resume, dry, use_ai, calls, budget = parse_request(body)
+    cmd = build_command(search, batch, resume, dry, tmp_path / "stop", use_ai=use_ai,
+                        ai_max_calls=calls, ai_max_budget_usd=budget)
+    assert "--use-ai" in cmd and cmd[cmd.index("--ai-max-calls") + 1] == "187"
+    assert cmd[cmd.index("--ai-max-budget-usd") + 1] == "3.74"
+    for bad in (request(use_ai=True, ai_max_calls=0, ai_max_budget_usd=0),
+                request(use_ai=True, ai_max_calls=188, ai_max_budget_usd=3.74),
+                request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=3.75),
+                request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=True)):
+        with pytest.raises(ValueError):
+            parse_request(bad)
 
 
 @pytest.mark.parametrize("bad", [

@@ -32,6 +32,67 @@ except Exception:  # pragma: no cover
     MongoClient = None  # type: ignore
 
 
+_YAPO_COMPACT_DROP_FIELDS = {
+    "html", "raw_html", "details", "body_text", "body_text_excerpt", "raw_attributes",
+    "attributes", "publisher_history", "classification_previous", "classification_evidence",
+    "classification_debug", "publisher_identity_candidates", "description_sources",
+    "description_summary", "source_url", "source_page_url", "source_search_url", "discovery_title",
+    "discovery_seller", "discovery_commune_evidence", "filter_validation", "html_path",
+    "html_source_path", "image_urls", "enlaces_fotos", "main_image_url",
+}
+
+
+def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep CRM-facing fields and evidence; remove parser duplicates and cache artifacts."""
+    payload = dict(record)
+    if str(payload.get("source_portal") or payload.get("origen") or "yapo").casefold() != "yapo":
+        return payload
+    details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
+    context = payload.get("publisher_profile_context") or details.get("publisher_profile_context")
+    if isinstance(context, dict):
+        payload["publisher_profile_context"] = {
+            key: context[key] for key in (
+                "seller_profile_id", "status", "reason", "observed_listing_count", "distinct_listing_count",
+                "profile_enumeration_complete", "profile_observed_at", "local_batch_distinct_listing_count",
+                "observed_communes", "observed_operations", "observed_property_types",
+            ) if key in context
+        }
+    history = payload.get("publisher_history") or details.get("publisher_history")
+    if isinstance(history, list) and history:
+        payload["publisher_history_summary"] = {
+            "observed_records": len(history),
+            "distinct_listing_ids": len({str(row.get("listing_id") or "") for row in history if isinstance(row, dict) and row.get("listing_id")}),
+            "communes": sorted({str(row.get("comuna") or "") for row in history if isinstance(row, dict) and row.get("comuna")})[:30],
+            "operations": sorted({str(row.get("operation") or row.get("operacion") or "") for row in history if isinstance(row, dict) and (row.get("operation") or row.get("operacion"))}),
+            "property_types": sorted({str(row.get("property_type") or row.get("tipo_propiedad") or "") for row in history if isinstance(row, dict) and (row.get("property_type") or row.get("tipo_propiedad"))}),
+        }
+    more_ads = payload.get("publisher_more_ads") or details.get("publisher_more_ads")
+    if isinstance(more_ads, dict):
+        ids = more_ads.get("real_estate_listing_ids") or more_ads.get("listing_ids") or []
+        payload["publisher_more_ads"] = {
+            key: more_ads[key] for key in ("status", "publisher_name", "observed_listing_count", "profile_url") if key in more_ads
+        }
+        payload["publisher_more_ads"]["real_estate_listing_count"] = len(set(str(value) for value in ids if value))
+    provenance = payload.get("publisher_field_provenance") or details.get("publisher_field_provenance")
+    if isinstance(provenance, dict):
+        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "listing_advertiser") if key in provenance}
+        if keep:
+            payload["publisher_field_provenance"] = keep
+    for key in _YAPO_COMPACT_DROP_FIELDS:
+        payload.pop(key, None)
+    classification = payload.get("classification") if isinstance(payload.get("classification"), dict) else {}
+    images = payload.get("images") or []
+    if isinstance(images, str):
+        images = [images]
+    if classification.get("state") == "INCIERTO" and isinstance(images, list) and images:
+        first = images[0]
+        photo = first if isinstance(first, str) else next((first.get(k) for k in ("url", "src", "image_url") if first.get(k)), "") if isinstance(first, dict) else ""
+        payload["images"] = [photo] if isinstance(photo, str) and photo.startswith("https://") else []
+    else:
+        payload["images"] = []
+    return payload
+
+
 @dataclass(slots=True)
 class MongoStore:
     config: AppConfig
@@ -245,7 +306,7 @@ class MongoStore:
             payload["classification"]["assignment_ready"] = False
             payload["classification"]["exclude_from_assignment"] = True
             payload["classification"]["assignment_block_reasons"] = reasons
-        return payload
+        return compact_yapo_payload(payload)
 
     @staticmethod
     def _yapo_portal_query() -> dict[str, Any]:

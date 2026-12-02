@@ -47,7 +47,9 @@ function bodyFromForm(){
   return {region:$("region").value,communes:$("communes").value.split(",").map(s=>s.trim()).filter(Boolean),
     operation:$("operation").value,property_type:$("property_type").value,currency:$("currency").value,
     price_min:$("price_min").value,price_max:$("price_max").value,detail_filters,
-    dry_run:$("dry").checked,authorized:$("authorized").checked};
+    dry_run:$("dry").checked,authorized:$("authorized").checked,
+    use_ai:$("use_ai").checked,ai_max_calls:Number($("ai_max_calls").value||0),
+    ai_max_budget_usd:Number($("ai_max_budget_usd").value||0)};
 }
 function fill(f){
   if(!f)return;
@@ -56,6 +58,9 @@ function fill(f){
   $("communes").value=(f.communes||[]).join(", ");
   $("dry").checked=f.dry_run!==false;
   $("authorized").checked=false;
+  $("use_ai").checked=f.use_ai===true;
+  $("ai_max_calls").value=f.ai_max_calls??0;
+  $("ai_max_budget_usd").value=f.ai_max_budget_usd??0;
   const d=f.detail_filters||{};
   for(const k of Object.keys(labels)){
     $(k+"_min").value=(d[k]||[])[0]??"";$(k+"_max").value=(d[k]||[])[1]??"";
@@ -109,7 +114,8 @@ function render(s){
   let rate=active&&s.stage==="details"&&s.stage_elapsed>=10&&done>=3?done/s.stage_elapsed:0;
   show("speed",rate?(rate*60).toFixed(1):"—");
   show("eta",rate&&total>done?duration((total-done)/rate):"—");
-  for(const key of ["pages","found","done","writes","inserted","matched","proxy_requests"])show(key,fmt(s[key]));
+  for(const key of ["pages","found","done","writes","inserted","matched","proxy_requests","deepseek_calls"])show(key,fmt(s[key]));
+  show("deepseek_usage","USD "+Number(s.deepseek_actual_cost_usd||0).toFixed(4)+" · "+fmt((s.deepseek_prompt_tokens||0)+(s.deepseek_completion_tokens||0)+(s.deepseek_cached_prompt_tokens||0)+(s.deepseek_cached_completion_tokens||0))+" tokens");
   show("pending",s.pending===undefined?"—":fmt(s.pending));
   if(s.total!==undefined)show("done",fmt(s.done)+" / "+fmt(s.total));
   $("classes").replaceChildren();
@@ -150,6 +156,8 @@ async function history(){
 $("reloadHistory").addEventListener("click",history);
 async function poll(){try{render(await api("status"));}catch(e){show("error","Servidor local no disponible: "+e.message);}finally{setTimeout(poll,1250);}}
 api("options").then(d=>{show("localPath",d.local_path);const current=$("property_type").value;
+  $("use_ai").disabled=!d.deepseek_configured;
+  if(!d.deepseek_configured)$("use_ai").title="Configure la API localmente para habilitar esta opción.";
   const names={casa:"Casa",departamento:"Departamento",terreno:"Terreno",parcela:"Parcela",oficina:"Oficina",local:"Local comercial",local_comercial:"Local comercial",estacionamiento:"Estacionamiento"};
   const select=$("property_type");select.replaceChildren();
   for(const k of Object.keys(d.property_types)){const opt=node("option",names[k]||k);opt.value=k;select.append(opt);}if([...select.options].some(o=>o.value===current))select.value=current;

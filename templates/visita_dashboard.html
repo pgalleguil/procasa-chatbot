@@ -773,7 +773,11 @@
                             {% if user_role in ['supervisor', 'admin', 'jefatura'] %}
                             <td data-label="Ejecutivo">{{ c.executive_display or '---' }}</td>
                             {% endif %}
-                            <td data-label="Código"><strong>{{ c.property_code or c.visita_code[:8] }}</strong></td>
+                            <td data-label="Código"><strong>{{ c.property_code or c.visita_code[:8] }}</strong>
+                                {% if c.creation_source == 'visit_automation' and c.automation_case_id %}
+                                <br><small class="text-secondary" title="Orden generada por el flujo automático">Automática</small>
+                                {% endif %}
+                            </td>
                             <td data-label="Cliente">
                                 {{ c.client_data.nombre }}<br>
                                 <small class="text-secondary">{{ c.client_data.rut }}</small>

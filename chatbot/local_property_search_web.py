@@ -1181,6 +1181,14 @@ class SearchRuntime:
         needs_external = result["compatible_count"] < self.minimum_alternatives
         result["coverage_reused"] = False
         result["yapo_job"] = None
+        snapshot = result.get("catalog_snapshot") or {}
+        internal_selected = bool(selected & {"procasa_sucre", "procasa_other", "procasa_unknown_office"})
+        if (not force_yapo and internal_selected and snapshot.get("enforced")
+                and snapshot.get("state") != "FRESH"):
+            result["yapo_message"] = ("Primero sincroniza Prop360: una cartera vencida no demuestra falta "
+                                      "de inventario ni justifica iniciar captación automáticamente.")
+            result["inventory_gap_verified"] = False
+            return result
         if not external_selected or not needs_external:
             return result
         coverage = None if force_yapo else self.demand.reusable_coverage(profile)

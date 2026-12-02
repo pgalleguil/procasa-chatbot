@@ -66,7 +66,7 @@ def scope_key(search) -> dict[str, Any]:
     return {k: scope.get(k) for k in ("region_slug", "communes", "operation", "property_type",
                                      "price_min", "price_max", "price_currency",
                                      "bedrooms_min", "bedrooms_max", "bathrooms_min", "bathrooms_max",
-                                     "surface_min_m2", "surface_max_m2")}
+                                     "surface_min_m2", "surface_max_m2", "detail_filters")}
 
 
 def reuse_verified_record(row: dict[str, Any], saved: dict[str, Any], search, config):

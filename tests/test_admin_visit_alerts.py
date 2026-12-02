@@ -75,7 +75,8 @@ async def test_sender_uses_verified_recipient_and_records_acceptance(monkeypatch
     monkeypatch.setenv(alerts.FLAG, "1")
     monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
     monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
-    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: True)
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_, **__: True)
+    monkeypatch.setattr(alerts, "_record_delivery", lambda *_: None)
     outcomes = []
     monkeypatch.setattr(alerts, "_finish", lambda *args: outcomes.append(args))
     sender = AsyncMock(return_value={"success": True, "provider_message_id": "id"})
@@ -103,7 +104,8 @@ async def test_uncertain_send_is_not_retried(monkeypatch):
     monkeypatch.setenv(alerts.FLAG, "1")
     monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
     monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
-    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: True)
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_, **__: True)
+    monkeypatch.setattr(alerts, "_record_delivery", lambda *_: None)
     states = []
     monkeypatch.setattr(alerts, "_finish", lambda *args: states.append(args[-2]))
     sender = AsyncMock(return_value={"success": False, "provider_call_uncertain": True})
@@ -244,9 +246,54 @@ async def test_duplicate_visit_does_not_call_provider(monkeypatch):
     monkeypatch.setenv(alerts.FLAG, "1")
     monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
     monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
-    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_: False)
+    monkeypatch.setattr(alerts, "_reserve_shared", lambda *_, **__: False)
     monkeypatch.setattr(alerts, "_finish", lambda *args: None)
     sender = AsyncMock()
     assert await alerts.process_due(object(), send=sender,
                                      recipient_lookup=lambda _: "admin-test") == ["duplicate_or_missing_context"]
     sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_visit_alert_two_recipients_independent_delivery(monkeypatch):
+    monkeypatch.setenv(alerts.FLAG, "1")
+    monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
+    monkeypatch.setattr(alerts, "_claim", lambda *_: lead())
+    monkeypatch.setattr(alerts, "_finish", lambda *_: None)
+    claims = []
+    def reserve(*args, recipient_key):
+        claims.append(recipient_key)
+        return True
+    monkeypatch.setattr(alerts, "_reserve_shared", reserve)
+    records = []
+    monkeypatch.setattr(alerts, "_record_delivery", lambda *args: records.append(args[2:]))
+    sender = AsyncMock(side_effect=[RuntimeError("synthetic failure"),
+                                   {"success": True, "provider_message_id": "jorge-id"}])
+    assert await alerts.process_due(object(), send=sender,
+        recipient_lookup=lambda _: "pablo-test", supervisor_lookup=lambda _: "jorge-test") == ["partial_delivery"]
+    assert claims == ["pablo", "jorge"]
+    assert [call.args[0] for call in sender.await_args_list] == ["pablo-test", "jorge-test"]
+    assert sender.await_args_list[0].args[1] == sender.await_args_list[1].args[1]
+    assert records == [("pablo", "delivery_unknown", None), ("jorge", "accepted", "jorge-id")]
+
+
+@pytest.mark.asyncio
+async def test_unverified_supervisor_leaves_alert_pending(monkeypatch):
+    monkeypatch.setenv(alerts.FLAG, "1")
+    monkeypatch.setattr(alerts, "_pending", lambda *_: [(LEAD_ID, OID)])
+    monkeypatch.setattr(alerts, "_claim", lambda *_: pytest.fail("must remain pending"))
+    sender = AsyncMock()
+    assert await alerts.process_due(object(), send=sender,
+        recipient_lookup=lambda _: "pablo-test", supervisor_lookup=lambda _: None) == []
+    sender.assert_not_awaited()
+
+
+def test_supervisor_recipient_requires_verified_active_account():
+    db = MagicMock()
+    users = db["usuarios"]
+    users.find_one.return_value = {"telefono": "+56940904971"}
+    assert alerts._jorge_recipient(db) == "+56940904971"
+    query = users.find_one.call_args.args[0]
+    assert query["rol"] == "supervisor" and query["is_active"] is True
+    users.find_one.return_value = {"telefono": "+56911112222"}
+    assert alerts._jorge_recipient(db) is None

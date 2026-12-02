@@ -166,3 +166,22 @@ def test_legacy_count_without_attributed_ids_is_not_invented_as_proof():
     assert compact["publisher_more_ads"]["real_estate_listing_count"] == 7
     assert not compact["publisher_more_ads"].get("real_estate_listing_ids")
     assert classify_operational_batch([compact])[0]["classification_filter"] == TEXT
+
+
+@pytest.mark.parametrize("publisher", ["MarcaPrueba", "CuentaPrueba", "Daniela", "Marca Uno"])
+def test_exact_seller_rail_supports_single_token_and_multi_token_names(publisher):
+    row = ad(publicador_visible=publisher, listing_id="90000200", seller_profile_id="90000201", comuna="Maipú")
+    row["publisher_more_ads"] = {"status": "extracted", "publisher_name": publisher,
+         "publisher_profile_id": "90000201", "heading_text": "Más anuncios de " + publisher,
+         "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
+         "listing_ids": ["90000202"], "real_estate_listing_ids": ["90000202"],
+         "real_estate_listing_cards": [{"listing_id": "90000202", "title": "Departamento", "comuna": ""}]}
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden for exact rail"))[0]
+    assert result["classification_filter"] == MULTIPLE
+    assert result["state"] == "CORREDOR_SEGURO"
+    # A different heading or conflicting exact profile cannot be attributed.
+    row["publisher_more_ads"]["publisher_name"] = "Otra Marca"
+    assert classify_operational_batch([row])[0]["classification_filter"] == TEXT
+    row["publisher_more_ads"]["publisher_name"] = publisher
+    row["publisher_more_ads"]["publisher_profile_id"] = "99999999"
+    assert classify_operational_batch([row])[0]["classification_filter"] == TEXT

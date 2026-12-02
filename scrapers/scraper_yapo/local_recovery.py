@@ -26,6 +26,9 @@ def load_verified_records(path: Path, *, max_age_hours: int = 24) -> dict[str, d
             listing_id = str(row.get("listing_id") or "")
             if not listing_id.isdigit():
                 continue
+            if row.get("html_validation_status") == "LISTING_REMOVED" or row.get("availability_status") == "DESACTIVADO":
+                rows.pop(listing_id, None)
+                continue
             if row.get("html_validation_status") != "OK" or row.get("needs_rescrape"):
                 continue
             if row.get("availability_status") != "ACTIVO" or row.get("filter_status") not in {"PASA", "FUERA_DE_FILTRO"}:
@@ -60,7 +63,7 @@ def read_checkpoint(path: Path) -> list[dict[str, Any]]:
 
 def scope_key(search) -> dict[str, Any]:
     scope = search.to_dict()
-    return {k: scope.get(k) for k in ("region", "communes", "operation", "property_type",
+    return {k: scope.get(k) for k in ("region_slug", "communes", "operation", "property_type",
                                      "price_min", "price_max", "price_currency",
                                      "bedrooms_min", "bedrooms_max", "bathrooms_min", "bathrooms_max",
                                      "surface_min_m2", "surface_max_m2")}

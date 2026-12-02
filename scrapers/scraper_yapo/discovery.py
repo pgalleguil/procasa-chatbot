@@ -874,6 +874,9 @@ def discover_listing_urls(
             break
         if browser_navigator is not None:
             browser_navigator.close()
+        # Never start another commune after an incomplete or blocked scope.
+        if not report["pagination_complete"]:
+            break
     if not report["pagination_cause"]:
         report["pagination_cause"] = "verified_end"
     return discovered

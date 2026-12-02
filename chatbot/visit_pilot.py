@@ -1,0 +1,159 @@
+"""Fail-closed real-transport visit pilot. Never enables commercial automation.
+
+A single authorized executive, recipient and property. Owner availability is
+synthetic and stays in the pilot collection; never modifies inventory or leads.
+All network effects must use the checked pilot scope.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
+import re
+from uuid import uuid4
+
+from pymongo.errors import DuplicateKeyError
+
+from .visit_automation_policy import valid_client_field, utc
+from .visit_automation_evidence import client_reply, normalized
+
+FLAG = "PROCASA_VISIT_PILOT_ENABLED"
+COLLECTION = "crm_visit_pilot_cases"
+ADMIN_ID = "69796bc4bbebf240378eb739"
+ADMIN_PHONE = "+56983219804"
+
+
+def scope():
+    if os.getenv(FLAG, "0") != "1":
+        return None
+    phone = os.getenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", "").strip()
+    email = os.getenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "").strip().lower()
+    code = os.getenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "").strip()
+    if (phone == ADMIN_PHONE or not valid_client_field("phone", phone)
+            or not valid_client_field("email", email)
+            or not re.fullmatch(r"[0-9]{1,15}", code)):
+        return None
+    return {"phone": phone, "email": email, "property_code": code, "actor_id": ADMIN_ID}
+
+
+def authorized_actor(db, config):
+    from bson import ObjectId
+    user = db["usuarios"].find_one({"_id": ObjectId(config["actor_id"]),
+        "is_active": True, "rol": "agente", "telefono": ADMIN_PHONE})
+    if not user or not user.get("username") or not (user.get("wasender") or {}).get("session_id"):
+        return None
+    return user
+
+
+def open_case(db, *, username, owner_outcome="available", now=None):
+    config = scope()
+    if not config or owner_outcome not in {"available", "unavailable", "no_response"}:
+        raise ValueError("pilot_disabled_or_invalid")
+    actor = authorized_actor(db, config)
+    if not actor or actor["username"] != username:
+        raise PermissionError("pilot_actor_not_authorized")
+    # Do not reuse a phone with an existing commercial record or owner identity.
+    # A separate test lead is intentionally not created in the canonical CRM.
+    variants = [config["phone"], config["phone"][1:], config["phone"][3:]]
+    if db["leads"].find_one({"$or": [
+        {"phone": {"$in": variants}}, {"telefono": {"$in": variants}},
+        {"prospecto.telefono": {"$in": variants}}, {"prospecto.phone": {"$in": variants}},
+        {"phone_normalized": {"$in": variants}},
+    ]}, {"_id": 1}):
+        raise ValueError("pilot_phone_has_commercial_record")
+    now = now or datetime.now(timezone.utc)
+    doc = {"_id": config["phone"], "case_id": uuid4().hex, **config,
+        "username": username, "session_id": str(actor["wasender"]["session_id"]),
+        "state": "waiting_intent", "owner_outcome": owner_outcome,
+        "opened_at": now, "expires_at": now + timedelta(hours=2), "revision": 0,
+        "values": {"phone": config["phone"]}, "outstanding_fields": [],
+        "schedule_question_pending": False, "inbox": [], "history": []}
+    try:
+        db[COLLECTION].insert_one(doc)
+    except DuplicateKeyError:
+        raise ValueError("pilot_case_already_exists")
+    return {"case_id": doc["case_id"], "state": doc["state"]}
+
+
+def scope_matches(doc, config):
+    return bool(config and doc and all(doc.get(k) == v for k, v in config.items()))
+
+
+def capture_inbound(db, *, session, phone, parsed, now=None):
+    """Called only after signature, provider phone and active session verification."""
+    config = scope()
+    if not config or phone != config["phone"] or str(session.get("user_id")) != ADMIN_ID:
+        return False
+    now = now or datetime.now(timezone.utc)
+    row = db[COLLECTION].find_one({"_id": phone, "session_id": str(session.get("session_id")),
+        "state": {"$in": ["waiting_intent", "collecting", "processing"]},
+        "expires_at": {"$gt": now}})
+    if not scope_matches(row, config):
+        return False
+    # Consume the pilot's own outbound echo without capturing it as customer input.
+    if parsed.get("from_me"):
+        return True
+    occurred = utc(parsed.get("timestamp"))
+    pid = parsed.get("provider_message_id")
+    text = parsed.get("content")
+    if (parsed.get("timestamp_source") != "provider" or not pid or not occurred
+            or occurred < utc(row["opened_at"]) or occurred > now + timedelta(minutes=2)
+            or not isinstance(text, str) or not text.strip() or len(text) > 4000):
+        return True
+    db[COLLECTION].update_one({"_id": phone, "case_id": row["case_id"],
+        "inbox.provider_id": {"$ne": pid}, "history.provider_id": {"$ne": pid},
+        "expires_at": {"$gt": now}, "state": {"$in": ["waiting_intent", "collecting", "processing"]}},
+        {"$push": {"inbox": {"provider_id": pid, "text": text, "occurred_at": occurred}}})
+    return True
+
+
+def reduce_turn(row, event, *, now):
+    """Pure transition; effects are explicit, never performed by this function."""
+    from .visit_automation_policy import client_fields, preference_known
+    from .visit_automation_messages import client_request_message
+    previous = row.get("state")
+    text = event["text"]
+    parsed = client_reply(text, evidence_id=event["provider_id"], search_id=row["case_id"],
+        now=now, authenticated=True, requested_fields=row.get("outstanding_fields", []),
+        schedule_requested=row.get("schedule_question_pending", False))
+    flags = parsed["flags"]
+    if flags.get("status") == "cancelled" or flags.get("contact_allowed") is False:
+        return {"state": "cancelled"}, None
+    if flags or parsed["review"]:
+        # In the pilot, ambiguous responses always stop rather than guessing.
+        return {"state": "manual_review"}, None
+    if previous == "waiting_intent":
+        t = normalized(text)
+        if not re.search(r"\b(?:quiero|quisiera|me gustaria|podemos|puedo|deseo)\b.*\b(?:visitar|visita|agendar|coordinar|conocer)\b", t):
+            return {"state": "waiting_intent"}, None
+        if row["owner_outcome"] != "available":
+            return {"state": "alternatives_required"}, {"kind": "admin_alert", "reason": row["owner_outcome"]}
+    elif previous != "collecting":
+        return {"state": "manual_review"}, None
+    values = dict(row.get("values") or {})
+    new = parsed["values"]
+    if new.get("email") and new["email"].lower() != row["email"]:
+        return {"state": "manual_review"}, None
+    # Never accept an unexpected correction to a previously verified identity.
+    if any(k in values and values[k] != v for k, v in new.items()):
+        return {"state": "manual_review"}, None
+    values.update(new)
+    preference = parsed["preference"] or row.get("preference")
+    if parsed.get("preference_invalidated"):
+        preference = None
+    outstanding = [k for k in row.get("outstanding_fields", []) if k not in client_fields(values)]
+    known = preference_known(preference, search_id=row["case_id"], now=now)
+    pending = bool(row.get("schedule_question_pending")) and not known
+    fields = client_fields(values)
+    patch = {"state": "collecting", "values": values, "preference": preference,
+        "outstanding_fields": outstanding, "schedule_question_pending": pending}
+    if len(fields) == 4 and known:
+        patch["state"] = "order_reserved"
+        return patch, {"kind": "issue_order"}
+    msg = client_request_message(verified_values=values, outstanding_fields=outstanding,
+        schedule_known=known, schedule_pending=pending, confirmed_available=True)
+    if msg:
+        patch["outstanding_fields"] = list(dict.fromkeys(outstanding + [
+            k for k in ("nombre", "rut", "email") if k not in fields]))
+        patch["schedule_question_pending"] = not known
+        return patch, {"kind": "client_message", "message": "[PILOTO PROCASA — prueba] " + msg}
+    return patch, None

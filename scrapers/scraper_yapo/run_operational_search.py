@@ -124,12 +124,43 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         "reason": "complete_verified_batch" if ready_for_persistence else "incomplete_or_unverified_batch_no_writes",
     }
 
-    # Stage every record locally first. Only after full search, pagination,
-    # identity, detail and QA validation succeeds may a live run touch Mongo.
-    if ready_for_persistence and not dry_run:
+    # Full QA is a run-completion gate, not a reason to lose verified records.
+    # Partial writes retain a review hold. No failed or unknown detail is written.
+    partial_write_allowed = bool(
+        summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
+        and uf_verified and not summary.get("operational_error_type")
+    )
+    summary["persistence_gate"]["partial_write_allowed"] = partial_write_allowed
+    if not ready_for_persistence:
+        summary["persistence_gate"]["reason"] = (
+            "incomplete_batch_verified_records_only" if partial_write_allowed
+            else "incomplete_or_unverified_batch_no_writes"
+        )
+    if (ready_for_persistence or partial_write_allowed) and not dry_run:
         for payload in staged_payloads:
             try:
+                if not ready_for_persistence and not (
+                    payload.get("availability_status") == "ACTIVO"
+                    and payload.get("availability_checked_at")
+                    and payload.get("classification", {}).get("state") in {
+                        "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
+                    }
+                    and str(payload.get("listing_id") or "").isdigit()
+                    and payload.get("title")
+                    and payload.get("description")
+                    and payload.get("comuna")
+                    and payload.get("html_path")
+                    and payload.get("quality_score") is not None
+                    and float(payload["quality_score"]) >= 75
+                ):
+                    counts["partial_rejected"] = counts.get("partial_rejected", 0) + 1
+                    continue
+                payload["mongo_write_executed"] = True
+                payload["operational_batch_incomplete"] = not ready_for_persistence
                 result = store.upsert_listing(payload)
+                with journal.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"phase": "persisted", "listing_id": payload.get("listing_id"),
+                                             "partial_batch": not ready_for_persistence}, ensure_ascii=False) + "\n")
                 counts["writes"] += 1
                 counts["inserted"] += int(result.get("upserted_id") is not None)
                 counts["matched"] += int(result.get("matched_count") or 0)

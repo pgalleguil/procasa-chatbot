@@ -123,3 +123,46 @@ def test_attributed_seven_ads_with_empty_communes_survive_flattening(rail_at_roo
     assert result["classification_filter"] == MULTIPLE
     assert result["deepseek_call_executed"] is False
     assert result["distinct_property_metadata_incomplete"] is True
+
+
+@pytest.mark.parametrize("name", ["ZetaPruebaPropiedades", "ZetaPropiedadesyAbogados", "InmobiliariaZetaPrueba"])
+def test_compound_publisher_identity_is_decisive(name):
+    row = ad(publicador_visible=name)
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden for commercial identity"))[0]
+    assert result["classification_filter"] == IDENTITY
+    assert result["state"] == "CORREDOR_SEGURO"
+
+
+def test_compound_identity_does_not_use_generic_casa_substring():
+    row = ad(publicador_visible="Casanova")
+    assert classify_operational_batch([row])[0]["classification_filter"] == TEXT
+
+
+def test_compaction_retains_attributed_listing_ids_and_same_filter_after_replay():
+    from scrapers.scraper_yapo.mongo_store import compact_yapo_payload
+    row = ad(publicador_visible="Persona de Prueba", listing_id="90000100", seller_profile_id="90000101", comuna="Maipú")
+    rail = {"status": "extracted", "publisher_name": "Persona de Prueba",
+            "publisher_profile_id": "90000101", "heading_text": "Más anuncios de Persona de Prueba",
+            "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
+            "listing_ids": ["90000102"], "real_estate_listing_ids": ["90000102"],
+            "real_estate_listing_cards": [{"listing_id": "90000102", "title": "Departamento Santiago", "comuna": ""}]}
+    row["details"] = {"publisher_more_ads": rail}
+    row["publisher_more_ads"] = {"status": "extracted", "publisher_name": "Persona de Prueba", "real_estate_listing_count": 1}
+    original = classify_operational_batch([row])[0]
+    row["classification"] = original
+    compact = compact_yapo_payload(row)
+    assert compact["publisher_more_ads"]["real_estate_listing_ids"] == ["90000102"]
+    assert compact_yapo_payload(compact) == compact
+    result = classify_operational_batch([compact], adjudicator=lambda _: pytest.fail("IA forbidden for attributed ads"))[0]
+    assert original["classification_filter"] == result["classification_filter"] == MULTIPLE
+    assert result["state"] == "CORREDOR_SEGURO"
+
+
+def test_legacy_count_without_attributed_ids_is_not_invented_as_proof():
+    from scrapers.scraper_yapo.mongo_store import compact_yapo_payload
+    row = ad(publicador_visible="Persona de Prueba",
+             publisher_more_ads={"status": "extracted", "publisher_name": "Persona de Prueba", "real_estate_listing_count": 7})
+    compact = compact_yapo_payload(row)
+    assert compact["publisher_more_ads"]["real_estate_listing_count"] == 7
+    assert not compact["publisher_more_ads"].get("real_estate_listing_ids")
+    assert classify_operational_batch([compact])[0]["classification_filter"] == TEXT

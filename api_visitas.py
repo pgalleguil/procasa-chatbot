@@ -193,10 +193,25 @@ async def start_visit_pilot(request: Request):
     if not isinstance(data, dict) or set(data) - {"owner_outcome"}:
         raise HTTPException(400, "Solo se admite el resultado simulado del propietario")
     try:
-        return await _run_blocking(visit_pilot.open_case, get_db(), username=username,
+        if os.getenv("PROCASA_EXEC_AUDIT_ENABLED", "0") != "1" or os.getenv("PROCASA_EXEC_AUDIT_WRITE_ENABLED", "0") != "1":
+            raise ValueError("pilot_webhook_capture_disabled")
+        from chatbot.document_executive_delivery import resolve_document_sender
+        from chatbot.visit_pilot_effects import private_drive
+        db = get_db()
+        actor = await _run_blocking(visit_pilot.authorized_actor, db, config)
+        session = await _run_blocking(resolve_document_sender, db, {"created_by": username, "status": "created"}, username)
+        if not actor or str(session.get("user_id")) != config["actor_id"] or session.get("capture_enabled") is not True:
+            raise ValueError("pilot_session_not_ready")
+        prop = await _enrich_with_property_data({"property_code": config["property_code"]})
+        if prop.get("_property_found") is not True:
+            raise ValueError("pilot_property_not_found")
+        await _run_blocking(private_drive, config["drive_parent"])
+        return await _run_blocking(visit_pilot.open_case, db, username=username,
                                    owner_outcome=data.get("owner_outcome", "available"))
     except (ValueError, PermissionError) as exc:
         raise HTTPException(409, str(exc)) from None
+    except Exception:
+        raise HTTPException(409, "No se pudo verificar la sesión, propiedad o archivo privado del piloto") from None
 
 
 @router.get("/api/pilot/status")

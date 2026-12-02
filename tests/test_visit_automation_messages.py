@@ -1,0 +1,57 @@
+import pytest
+from chatbot import visit_automation_messages as m
+
+VALUES = dict(nombre="Carolina Prueba", rut="12.345.678-5",
+              email="cliente@example.test", phone="+56911112222")
+
+def request(values=VALUES, **kw):
+    return m.client_request_message(verified_values=values, confirmed_available=True, **kw)
+
+def test_complete_information_no_extra_message():
+    assert request(schedule_known=True) is None
+
+def test_only_missing_data_and_schedule():
+    msg = request(dict(VALUES, rut="", email=""), schedule_known=False)
+    assert "RUT y correo electrónico" in msg
+    assert "días y horarios" in msg
+    assert "nombre completo" not in msg
+    assert VALUES["phone"] not in msg
+
+def test_reuse_schedule_and_outstanding_questions():
+    assert request(dict(VALUES, rut="", email=""), schedule_known=True,
+                   outstanding_fields=["email"]).count("RUT") == 1
+    assert "correo electrónico" not in request(dict(VALUES, rut="", email=""),
+                   schedule_known=True, outstanding_fields=["email"])
+    assert request(dict(VALUES, rut=""), outstanding_fields=["rut"],
+                   schedule_pending=True) is None
+
+def test_only_schedule_when_data_complete():
+    msg = request()
+    assert "días y horarios" in msg
+    assert "RUT" not in msg and "correo electrónico" not in msg
+
+def test_no_collection_if_unavailable_or_paper_preferred():
+    assert m.client_request_message(verified_values=VALUES) is None
+    assert request(digital_declined=True) is None
+    with pytest.raises(ValueError):
+        request(dict(VALUES, phone="bad"))
+
+def test_signature_message_actual_three_steps_and_canonical_link():
+    token = "a" * 32
+    msg = m.signature_invitation(name=VALUES["nombre"], property_code="5544",
+                  token=token, executive_name="Ejecutivo Prueba")
+    assert all(f"{i}." in msg for i in range(1,4))
+    assert "https://www.procasa.cl/5544" in msg
+    assert f"{m.BASE_URL}/visitas/view/{token}" in msg
+    assert "4 dígitos" in msg and "en la página" in msg
+    assert "presencialmente" in msg
+    assert VALUES["rut"] not in msg and VALUES["email"] not in msg
+    with pytest.raises(ValueError):
+        m.signature_invitation(name=VALUES["nombre"], property_code="5544",
+            token="https://evil.test", executive_name="Ejecutivo Prueba")
+
+def test_owner_message_does_not_disclose_customer():
+    msg = m.owner_availability_message(property_code="5544", operation="Arriendo")
+    assert "arriendo" in msg and "días y horarios" in msg
+    assert "https://www.procasa.cl/5544" in msg
+    assert "RUT" not in msg and "correo" not in msg

@@ -63,7 +63,8 @@ def test_message_and_stale_assignment():
     assert "Venta | Casa | Chillán" in msg
     assert LEAD_ID not in msg
     assert "📋 *EJECUTIVO DE PRUEBA | VISITA SOLICITADA*" == msg.splitlines()[0]
-    assert len(msg.splitlines()) == 5
+    assert len(msg.splitlines()) == 6
+    assert "Origen: Canal no informado | Sin portal identificado" in msg.splitlines()
     doc["lifecycle"]["current_assignment_cycle_id"] = "new"
     assert alerts._message(doc, OID) is None
 
@@ -118,19 +119,19 @@ def test_published_currency_and_operation_are_preserved():
         "precio_arriendo": {"moneda_publicada": "UF", "precio_publicado": 35.5},
     }}
     msg = alerts._message(doc, OID, listing)
-    assert "Precio: $175000000 | UF 4261,5" in msg.splitlines()
+    assert "Precio: $175.000.000 | UF 4.262" in msg.splitlines()
     assert "(ref" not in msg
     assert "Venta | Casa | Chillán" in msg
     assert "UF 35,5" not in msg
     doc["operacion"] = "A"
     assert "Precio: UF 35,5" in alerts._message(doc, OID, listing)
-    assert "$175000000" not in alerts._message(doc, OID, listing)
+    assert "$175.000.000" not in alerts._message(doc, OID, listing)
 
 
 def test_missing_listing_and_invalid_phone_are_explicit():
     doc = lead()
     doc["prospecto"]["precio_uf"] = 4261.5
-    assert "Precio: UF 4261,5" in alerts._message(doc, OID).splitlines()
+    assert "Precio: UF 4.262" in alerts._message(doc, OID).splitlines()
     doc["phone"] = "invalid"
     doc["codigo"] = "https://untrusted.example/"
     msg = alerts._message(doc, OID, {"codigo": "other", "tipo_operacion": {
@@ -138,3 +139,32 @@ def test_missing_listing_and_invalid_phone_are_explicit():
     assert "Cliente: Cliente de prueba | No informado" in msg
     assert "Propiedad: No disponible" in msg
     assert "untrusted.example" not in msg
+
+
+@pytest.mark.parametrize("fields, expected", [
+    ({"canal_envio": "Lead Manual", "origen": "Enlace Inmobiliario"}, "Correo | Enlace Inmobiliario"),
+    ({"canal_envio": "Convecta (Prop360) - Proppit", "origen": "Proppit"}, "Convecta | Proppit"),
+    ({"canal_envio": "Convecta (Prop360) - Yapo"}, "Convecta | Yapo"),
+    ({"canal_envio": "Convecta (Prop360)", "origen": "Portal Inmobiliario"}, "Convecta | Portal Inmobiliario"),
+    ({"canal_envio": "WhatsApp", "portal_origen": "mercadolibre"}, "WhatsApp | Mercado Libre"),
+    ({"prospecto": {"origen": "WhatsApp"}}, "WhatsApp | Sin portal identificado"),
+])
+def test_origin_channel_and_portal(fields, expected):
+    assert alerts._origin(fields) == expected
+
+
+def test_initial_whatsapp_precedes_later_convecta():
+    doc = {"canal_envio": "Convecta (Prop360)", "origen": "Portal Inmobiliario",
+           "portal_origen": "mercadolibre", "conversation_id": "conv",
+           "messages": [{"role": "user", "actor_type": "customer",
+                         "timestamp": "2026-12-01T15:18:21+00:00"}],
+           "source_events": [{"contact_date": "2026-12-01T13:55:32.88"}]}
+    assert alerts._origin(doc) == "WhatsApp | Mercado Libre"
+    doc["source_events"][0]["contact_date"] = "2026-12-01T11:00:00"
+    assert alerts._origin(doc) == "Convecta | Portal Inmobiliario"
+
+
+def test_sale_rounding_and_rent_decimals():
+    assert alerts._amount(4261.5, "UF", "Venta") == "UF 4.262"
+    assert alerts._amount(35.5, "UF", "Arriendo") == "UF 35,5"
+    assert alerts._amount(175000000, "CLP", "Venta") == "$175.000.000"

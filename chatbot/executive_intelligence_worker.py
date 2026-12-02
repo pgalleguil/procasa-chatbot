@@ -21,6 +21,7 @@ from .executive_conversation_intelligence import (VERSION, classify_hybrid,
 from .executive_opportunities import merge_opportunities
 from .active_search import capture_active_search, find_matching_inventory
 from .active_search_followup import ensure_followup_task, refresh_active_search_batch
+from . import admin_visit_alerts
 
 logger = logging.getLogger(__name__)
 WINDOW = 200
@@ -328,10 +329,18 @@ def _finish(db, doc: dict, *, summary: dict | None, status: str) -> str:
             values["commercial_intelligence.opportunities_revision"] = (
                 int(previous_revision or 0) + 1
             )
-    changed = db["leads"].update_one(
-        match,
-        {"$set": values},
-    )
+    update = {"$set": values}
+    if summary is not None and "_opportunities" in doc and admin_visit_alerts.enabled():
+        alerts = admin_visit_alerts.new_alerts(
+            marker.get("opportunities"), doc["_opportunities"],
+            cycle_id=marker.get("pending_cycle_id"),
+            owner_id=lifecycle.get("assigned_to_user_id"),
+            session_id=marker.get("pending_session_id"),
+        )
+        if alerts:
+            # Same CAS as the authoritative opportunity; no pre-commit sends.
+            update["$push"] = {admin_visit_alerts.FIELD: {"$each": alerts}}
+    changed = db["leads"].update_one(match, update)
     if changed.modified_count != 1:
         # Release only our own lease; never change a newer pending marker or
         # another worker's token. This avoids a 90-second wait after a new turn.
@@ -572,6 +581,7 @@ async def executive_intelligence_worker_loop() -> None:
     indexed = False
     refresh_ticks = 0
     silence_indexed = False
+    visit_alerts_indexed = False
     while True:
         try:
             if os.getenv("PROCASA_EXEC_INTELLIGENCE_ENABLED", "0") == "1":
@@ -595,6 +605,14 @@ async def executive_intelligence_worker_loop() -> None:
                         await asyncio.to_thread(silence_indexes, get_db())
                         silence_indexed = True
                     await asyncio.to_thread(process_due, get_db(), limit=2)
+                if admin_visit_alerts.enabled():
+                    try:
+                        if not visit_alerts_indexed:
+                            await asyncio.to_thread(admin_visit_alerts.ensure_indexes, get_db())
+                            visit_alerts_indexed = True
+                        await admin_visit_alerts.process_due(get_db(), limit=3)
+                    except Exception as exc:
+                        logger.warning("ADMIN_VISIT_ALERT worker_error=%s", type(exc).__name__)
                 # Reporting backfill is independent of sending and formal CRM state.
                 await asyncio.to_thread(backfill_commercial_funnel, get_db(), limit=20)
                 # Every ~15 min, re-evaluate unmatched active searches against

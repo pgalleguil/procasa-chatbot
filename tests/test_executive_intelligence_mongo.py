@@ -328,3 +328,69 @@ def test_stale_classification_never_writes_new_ledger(db):
     assert worker.process_claimed(db, claimed, propose=competing_message) == 'superseded'
     saved = db.leads.find_one({'_id': lead['_id']})
     assert 'opportunities' not in saved['commercial_intelligence']
+
+
+def test_visit_outbox_real_mongo_office_resolution_and_concurrency(db, monkeypatch):
+    from chatbot import admin_visit_alerts as alerts
+    from chatbot.chatbot_queue import JOB_COLLECTION, KIND_JOB
+    monkeypatch.setenv(alerts.FLAG, "1")
+    alerts.ensure_indexes(db)
+    lead = seed(db)
+    db.leads.update_one({"_id": lead["_id"]}, {"$set": {
+        "conversation_id": "office-conv",
+        "messages": [{"role": "user", "actor_type": "customer", "timestamp": NOW.isoformat()},
+                     {"role": "assistant", "lead_intent": "ASK_VISIT",
+                      "batch_id": "batch", "generation_id": "generation"}]}})
+    db[JOB_COLLECTION].insert_one({"_id": "job", "kind": KIND_JOB,
+                                   "phone": lead["phone"], "is_from_me": False})
+    batch = {"_id": "batch", "phone": lead["phone"], "conversation_id": "office-conv",
+             "snapshot": [{"job_id": "job", "provider_id": "provider", "received_at": NOW}]}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(lambda _: alerts.record_office_visit(
+            db, claimed=batch, generation_id="generation"), range(6)))
+    assert outcomes.count(True) == 1
+    saved = db.leads.find_one({"_id": lead["_id"]})
+    entry = saved["commercial_intelligence"]["visit_admin_alerts"][0]
+    assert entry["status"] == "waiting_property"
+    assert alerts._pending(db, 3) == []
+    db.leads.update_one({"_id": lead["_id"]}, {"$set": {"codigo": "6639"}})
+    saved = db.leads.find_one({"_id": lead["_id"]})
+    event = {"commercial_processing_state": "completed", "resolved_property_code": "6639",
+             "assignment_cycle_id": "cycle-A", "source_inbound_provider_id": "provider",
+             "received_at": NOW}
+    alerts.bind_office_visits(db, lead=saved, event=event)
+    oid = entry["opportunity_id"]
+    assert alerts._pending(db, 3) == [(lead["_id"], oid)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        claims = list(pool.map(lambda _: alerts._claim(db, lead["_id"], oid), range(6)))
+    assert len([x for x in claims if x]) == 1
+    claimed = next(x for x in claims if x)
+    assert "VISITA SOLICITADA" in alerts._message(claimed, oid)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda i: alerts._reserve_shared(
+            db, claimed, str(i), now=NOW), range(6)))
+    assert results.count(True) == 1
+    assert not alerts._reserve_shared(db, claimed, "repeat", now=NOW + timedelta(hours=1))
+    assert not alerts._reserve_shared(db, claimed, "future", now=NOW + timedelta(days=30))
+    alerts._finish(db, lead["_id"], oid, "accepted", "synthetic-provider")
+    assert alerts._pending(db, 3) == []
+    assert db.leads.find_one({"_id": lead["_id"]})["commercial_intelligence"]["visit_admin_alerts"][0]["provider_message_id"] == "synthetic-provider"
+
+
+def test_visit_alert_executive_cas_enqueues_once_real_mongo(db, monkeypatch):
+    from chatbot import admin_visit_alerts as alerts
+    monkeypatch.setenv(alerts.FLAG, "1")
+    lead = seed(db)
+    db.leads.update_one({"_id": lead["_id"]}, {"$set": {
+        "messages.1.content": "Quiero agendar una visita", "codigo": "6639"}})
+    claimed = worker._claim(db, lead["_id"], now=NOW)
+    assert worker._load_window(db, claimed)
+    assert worker.process_claimed(db, claimed, llm_enabled=False) == "ready"
+    saved = db.leads.find_one({"_id": lead["_id"]})
+    ledger = saved["commercial_intelligence"]["opportunities"]
+    outbox = saved["commercial_intelligence"]["visit_admin_alerts"]
+    assert len(outbox) == 1
+    assert outbox[0]["opportunity_id"] == ledger[0]["opportunity_id"]
+    assert outbox[0]["status"] == "pending"
+    assert alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])
+    assert not alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])

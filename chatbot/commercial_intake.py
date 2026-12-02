@@ -30,6 +30,19 @@ FAILED_RECIPIENT = "failed_recipient"
 WAITING_OPPORTUNITY_REVIEW = "waiting_opportunity_review"
 COMPLETED = "completed"
 
+def _release_visit_alert(db, event):
+    try:
+        from .admin_visit_alerts import enabled, bind_office_visits
+        if not enabled() or not event or event.get("is_test"):
+            return
+        lead = db["leads"].find_one({"_id": event.get("lead_id")})
+        if lead:
+            bind_office_visits(db, lead=lead, event=event)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("ADMIN_VISIT_ALERT intake_release_error")
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -178,6 +191,7 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
     phone_is_real = has_real_phone(raw_phone)
     existing_event = db[COLLECTION].find_one({"source_inbound_provider_id": source_id})
     if existing_event and existing_event.get("commercial_processing_state") == COMPLETED:
+        _release_visit_alert(db, existing_event)
         return existing_event
 
     lead = None
@@ -641,4 +655,6 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
         "notification_id": notification_id, "notification_eligible": True,
         "property_resolved_at": now, "source_message": str(text or "")}})
     _state(db, event["_id"], COMPLETED, "property_resolved_and_routed", now)
-    return db[COLLECTION].find_one({"_id": event["_id"]})
+    completed = db[COLLECTION].find_one({"_id": event["_id"]})
+    _release_visit_alert(db, completed)
+    return completed

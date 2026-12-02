@@ -12,7 +12,8 @@ from .pilot import run_search
 from .search_config import SearchConfig
 
 
-def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False) -> dict[str, Any]:
+def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
+                           resume: bool = False) -> dict[str, Any]:
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -31,6 +32,18 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     out.mkdir(parents=True, exist_ok=True)
     search = replace(search, batch_id=batch, output_dir=str(out))
     journal = out / f"yapo_operational_{batch}_checkpoint.jsonl"
+    from .local_recovery import load_verified_records, scope_key
+    manifest = out / f"yapo_operational_{batch}_manifest.json"
+    recovered = {}
+    if resume:
+        if not manifest.is_file() or not journal.is_file():
+            raise RuntimeError("No existe un checkpoint con manifiesto para reanudar.")
+        if json.loads(manifest.read_text(encoding="utf-8")).get("scope") != scope_key(search):
+            raise RuntimeError("Los filtros no coinciden con el lote guardado.")
+        recovered = load_verified_records(journal)
+    elif manifest.exists() or journal.exists():
+        raise RuntimeError("El lote ya existe; usa --resume tras confirmar acceso autorizado o un ID nuevo.")
+    manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
     store = MongoStore(config)
     counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
               "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
@@ -81,11 +94,14 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
+            **({"resume_records": recovered} if resume else {}),
         )
     except Exception as exc:
         summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
                    "operational_error_type": type(exc).__name__}
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
+    summary["resume_requested"] = resume
+    summary["resume_eligible_records"] = len(recovered)
 
     expected = int(summary.get("ads_discovered_unique") or 0)
     accounted = counts["staged_candidates"] + counts["removed"] + counts["outside_filter"] + counts["pending"]
@@ -195,13 +211,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", default="")
     parser.add_argument("--batch-id", default="")
     parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
+    parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
         property_type=args.tipo, price_min=args.precio_min, price_max=args.precio_max,
         price_currency=args.moneda, output_dir=args.output_dir, batch_id=args.batch_id, live=True,
     )
-    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run)
+    if args.resume and not args.batch_id:
+        parser.error("--resume requiere --batch-id del lote anterior")
+    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run, resume=args.resume)
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2
 

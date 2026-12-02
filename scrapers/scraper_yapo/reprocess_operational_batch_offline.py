@@ -300,7 +300,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     profile_counts = {
         stage: len({str(row.get("seller_profile_id")) for row in rows
                     if (row.get("classification") or {}).get("classification_filter") == stage and row.get("seller_profile_id")})
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
     }
     changed = sum(
         str((row.get("classification_previous") or {}).get("state") or "") != str((row.get("classification") or {}).get("state") or "")
@@ -351,7 +351,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     report["human_review_sample_path"] = str(review_sample_path)
     report["human_review_sample_size"] = sum(
         review_sample_counts.get(stage, 0)
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
     )
     report["human_review_sample_strata"] = review_sample_counts
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

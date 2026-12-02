@@ -7,6 +7,7 @@ Fecha de ejecución: 2026-12-02. Alcance: lote `operational_maipu_casa_uf3000_60
 - Filtro 1 consulta el registro de identidades de corredores en `URLS.broker_identities` en modo de solo lectura.
 - Filtro 2 atribuye varias publicaciones inmobiliarias al mismo perfil, admite nombres de una palabra y descarta republicaciones mediante identificadores de inmueble distintos.
 - Filtro 3 se mantuvo sin cambios funcionales. El reproceso no habilitó ni ejecutó IA.
+- La rama remota recibió cambios posteriores que sustituían el Filtro 3 por reglas V13. Se conservaron fuera de esta integración para respetar la instrucción de no modificar ese filtro; el código final mantiene el comportamiento previo.
 - El acceso directo del escritorio ya apunta a este worktree y ejecuta la interfaz local que llama al flujo operativo actualizado.
 
 ## Reclasificación offline

@@ -20,6 +20,8 @@ FLAG = "PROCASA_VISIT_PILOT_ENABLED"
 COLLECTION = "crm_visit_pilot_cases"
 ADMIN_ID = "69796bc4bbebf240378eb739"
 ADMIN_PHONE = "+56983219804"
+TEST_RUT = "99999999-9"
+TERMINAL = {"cancelled", "manual_review", "order_sent", "alternatives_required", "closed"}
 
 
 def scope():
@@ -28,11 +30,13 @@ def scope():
     phone = os.getenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", "").strip()
     email = os.getenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "").strip().lower()
     code = os.getenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "").strip()
+    drive_parent = os.getenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "").strip()
     if (phone == ADMIN_PHONE or not valid_client_field("phone", phone)
             or not valid_client_field("email", email)
-            or not re.fullmatch(r"[0-9]{1,15}", code)):
+            or not re.fullmatch(r"[0-9]{1,15}", code)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{10,128}", drive_parent)):
         return None
-    return {"phone": phone, "email": email, "property_code": code, "actor_id": ADMIN_ID}
+    return {"phone": phone, "email": email, "property_code": code, "actor_id": ADMIN_ID, "drive_parent": drive_parent}
 
 
 def authorized_actor(db, config):
@@ -60,6 +64,14 @@ def open_case(db, *, username, owner_outcome="available", now=None):
         {"phone_normalized": {"$in": variants}},
     ]}, {"_id": 1}):
         raise ValueError("pilot_phone_has_commercial_record")
+    if db["usuarios"].find_one({"$or": [{"telefono": {"$in": variants}}, {"phone": {"$in": variants}}]}, {"_id": 1}):
+        raise ValueError("pilot_phone_is_staff")
+    if db["universo_cartera_prop360"].find_one({"$or": [
+        {"datos_propietario.telefono": {"$in": variants}}, {"datos_propietario.fono_1": {"$in": variants}},
+        {"datos_propietario.fono_2": {"$in": variants}}, {"datos_propietario.fono_3": {"$in": variants}},
+        {"datos_propietario.telefonos": {"$in": variants}},
+    ]}, {"_id": 1}):
+        raise ValueError("pilot_phone_is_owner")
     now = now or datetime.now(timezone.utc)
     doc = {"_id": config["phone"], "case_id": uuid4().hex, **config,
         "username": username, "session_id": str(actor["wasender"]["session_id"]),
@@ -67,10 +79,23 @@ def open_case(db, *, username, owner_outcome="available", now=None):
         "opened_at": now, "expires_at": now + timedelta(hours=2), "revision": 0,
         "values": {"phone": config["phone"]}, "outstanding_fields": [],
         "schedule_question_pending": False, "inbox": [], "history": []}
-    try:
-        db[COLLECTION].insert_one(doc)
-    except DuplicateKeyError:
-        raise ValueError("pilot_case_already_exists")
+    previous = db[COLLECTION].find_one({"_id": config["phone"]})
+    if previous:
+        if previous.get("state") not in TERMINAL:
+            raise ValueError("pilot_case_already_exists")
+        archive = {**previous, "_id": previous["case_id"]}
+        try:
+            db["crm_visit_pilot_history"].insert_one(archive)
+        except DuplicateKeyError:
+            pass
+        if db[COLLECTION].replace_one({"_id": previous["_id"], "case_id": previous["case_id"],
+                "state": previous["state"]}, doc).modified_count != 1:
+            raise ValueError("pilot_case_changed")
+    else:
+        try:
+            db[COLLECTION].insert_one(doc)
+        except DuplicateKeyError:
+            raise ValueError("pilot_case_already_exists")
     return {"case_id": doc["case_id"], "state": doc["state"]}
 
 
@@ -85,7 +110,7 @@ def capture_inbound(db, *, session, phone, parsed, now=None):
         return False
     now = now or datetime.now(timezone.utc)
     row = db[COLLECTION].find_one({"_id": phone, "session_id": str(session.get("session_id")),
-        "state": {"$in": ["waiting_intent", "collecting", "processing"]},
+        "state": {"$in": ["waiting_intent", "collecting", "processing", "dispatching"]},
         "expires_at": {"$gt": now}})
     if not scope_matches(row, config):
         return False
@@ -101,7 +126,7 @@ def capture_inbound(db, *, session, phone, parsed, now=None):
         return True
     db[COLLECTION].update_one({"_id": phone, "case_id": row["case_id"],
         "inbox.provider_id": {"$ne": pid}, "history.provider_id": {"$ne": pid},
-        "expires_at": {"$gt": now}, "state": {"$in": ["waiting_intent", "collecting", "processing"]}},
+        "expires_at": {"$gt": now}, "state": {"$in": ["waiting_intent", "collecting", "processing", "dispatching"]}},
         {"$push": {"inbox": {"provider_id": pid, "text": text, "occurred_at": occurred}}})
     return True
 
@@ -118,19 +143,22 @@ def reduce_turn(row, event, *, now):
     flags = parsed["flags"]
     if flags.get("status") == "cancelled" or flags.get("contact_allowed") is False:
         return {"state": "cancelled"}, None
-    if flags or parsed["review"]:
-        # In the pilot, ambiguous responses always stop rather than guessing.
+    if flags:
         return {"state": "manual_review"}, None
     if previous == "waiting_intent":
         t = normalized(text)
-        if not re.search(r"\b(?:quiero|quisiera|me gustaria|podemos|puedo|deseo)\b.*\b(?:visitar|visita|agendar|coordinar|conocer)\b", t):
+        if re.search(r"\b(?:no|nunca|quizas|tal vez|otra|otro)\b", t) or not re.search(r"\b(?:quiero|quisiera|me gustaria|podemos|puedo|deseo)\b.*\b(?:visitar|visita|agendar|coordinar|conocer)\b", t):
             return {"state": "waiting_intent"}, None
         if row["owner_outcome"] != "available":
             return {"state": "alternatives_required"}, {"kind": "admin_alert", "reason": row["owner_outcome"]}
-    elif previous != "collecting":
+    elif previous != "collecting" or parsed["review"]:
         return {"state": "manual_review"}, None
     values = dict(row.get("values") or {})
     new = parsed["values"]
+    if new.get("rut") and re.sub(r"[.\-\s]", "", new["rut"]).upper() != TEST_RUT.replace("-", ""):
+        return {"state": "manual_review"}, None
+    if new.get("nombre") and "prueba" not in normalized(new["nombre"]).split():
+        return {"state": "manual_review"}, None
     if new.get("email") and new["email"].lower() != row["email"]:
         return {"state": "manual_review"}, None
     # Never accept an unexpected correction to a previously verified identity.

@@ -133,3 +133,5 @@ scrapers/scraper_yapo/tests/*
 # Source tests, not runtime artifacts
 !scrapers/scraper_yapo/tests/test_operational_search.py
 !scrapers/scraper_yapo/tests/test_local_recovery.py
+
+!scrapers/scraper_yapo/tests/test_operational_classifier.py

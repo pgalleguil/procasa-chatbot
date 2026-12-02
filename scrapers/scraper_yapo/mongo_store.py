@@ -174,7 +174,10 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        from .classification_pipeline import CLASSIFIER_VERSION
+        try:
+            from .classification_pipeline import CLASSIFIER_VERSION
+        except ImportError:  # direct script execution
+            from classification_pipeline import CLASSIFIER_VERSION
         classification.setdefault("classifier_version", CLASSIFIER_VERSION)
         classification.setdefault("deepseek_status", "disabled")
         classification.setdefault("deepseek_call_executed", False)

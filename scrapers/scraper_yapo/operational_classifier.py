@@ -75,7 +75,21 @@ def _route_broker(result, source, reason, evidence, stage):
 
 def classify_operational_batch(records, *, adjudicator=None):
     """Only unresolved, verified text records reach the optional IA adjudicator."""
-    rows = list(records)
+    # Persisted and checkpoint rows may carry the original seller rail only
+    # inside details. Never let a missing/empty flattened field erase it.
+    rows = []
+    for record in records:
+        details = record.get("details")
+        row = dict(details) if isinstance(details, dict) else {}
+        row.update({k: v for k, v in record.items() if k != "details" and v not in (None, "", [], {})})
+        nested_rail = details.get("publisher_more_ads") if isinstance(details, dict) else None
+        rail = row.get("publisher_more_ads")
+        if isinstance(nested_rail, dict) and (not isinstance(rail, dict) or not rail.get("real_estate_listing_ids")):
+            nested_id = str(nested_rail.get("publisher_profile_id") or "")
+            row_id = str(row.get("seller_profile_id") or "")
+            if nested_id and nested_id == row_id:
+                row["publisher_more_ads"] = nested_rail
+        rows.append(row)
     results = [None] * len(rows)
     groups = defaultdict(list)
     for i, row in enumerate(rows):

@@ -1,4 +1,4 @@
-"""PROCASA operational routing: publisher identity -> ads -> text/IA.
+"""PROCASA operational routing: publisher identity -> ads -> deterministic text.
 
 The secure broker label is an operational exclusion from owner capture, not
 a claim of legally verified occupation. Preserve old evidence separately.
@@ -16,10 +16,10 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v12-registry-and-ads"
+VERSION = "yapo-operational-v13-rules-only"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
-TEXT = "3_TITLE_DESCRIPTION_IA"
+TEXT = "3_TITLE_DESCRIPTION_RULES"
 TERMS = {"propiedad", "propiedades", "inmobiliaria", "inmobiliarias",
          "inmobiliario", "inmobiliarios", "corredor", "corredora", "corredores",
          "corretaje", "broker", "brokers", "casa", "casas", "realty"}
@@ -108,7 +108,7 @@ def multiple_ads_gate(row):
 
 
 def classify_operational_batch(records, *, adjudicator=None):
-    """Only unresolved, verified text records reach the optional IA adjudicator."""
+    """Three sequential rules-only gates. The legacy adjudicator is never invoked."""
     # Persisted and checkpoint rows may carry the original seller rail only
     # inside details. Never let a missing/empty flattened field erase it.
     rows = []
@@ -165,42 +165,10 @@ def classify_operational_batch(records, *, adjudicator=None):
             _route_broker(result, "operational_multiple_publisher_ads", result["reason"], result.get("evidence") or [], MULTIPLE)
             result["requires_review"] = True
             continue
-        result = _classify_yapo_listing_evidence(row) or result
+        from .text_rules import classify_text
+        result = classify_text(row)
+        result.update(classification_filter=TEXT, classifier_version=VERSION)
         results[i] = result
-        result.update(classification_filter=TEXT, classifier_version=VERSION,
-                      deepseek_required=True, deepseek_call_executed=False,
-                      deepseek_status="PENDING_IA", assignment_ready=False,
-                      exclude_from_assignment=True, requires_review=True)
-        old_state = result.get("state")
-        result["pre_ia_state"] = old_state
-        # No false owner confirmation if IA is disabled or unavailable.
-        result.update(state="INCIERTO", classification_state="INCIERTO", commercial_route="REVISION",
-                      reason="Sin decisión final: requiere análisis IA de título y descripción.",
-                      classification_reason="Sin decisión final: requiere análisis IA de título y descripción.")
-        if adjudicator is None or row.get("filter_status") in {"FUERA_DE_FILTRO", "PENDIENTE_VALIDACION"}:
-            continue
-        answer = adjudicator(row)
-        result.update(deepseek_status=answer.get("status", "ERROR"),
-                      deepseek_call_executed=bool(answer.get("executed")),
-                      deepseek_cache_hit=bool(answer.get("cached")))
-        if answer.get("status") != "VALID":
-            continue
-        evidence = [v for v in answer.get("evidence", []) if isinstance(v, dict) and v.get("source_field") in {"title", "description"}]
-        result["deepseek_structured_evidence"] = evidence
-        codes = {v.get("code") for v in evidence}
-        # A confirmed broker identity never reaches this stage. Text signals
-        # may still show brokerage, but an unsupported label cannot promote ownership.
-        if codes & BROKER_CODES:
-            state = "CORREDOR_PROBABLE"
-        elif codes & OWNER_CODES and old_state == "DUEÑO_PROBABLE" and not result.get("contradictions"):
-            state = "DUEÑO_PROBABLE"
-        else:
-            state = "INCIERTO"
-        reason = "Análisis IA de texto con citas verificadas; no acredita titularidad legal."
-        result.update(state=state, classification_state=state, reason=reason,
-                      classification_reason=reason, deepseek_required=False,
-                      commercial_route="CANJE_POTENCIAL" if state.startswith("CORREDOR") else "CAPTACION_POTENCIAL" if state.startswith("DUEÑO") else "REVISION")
-        result["evidence"] = list(dict.fromkeys([*(result.get("evidence") or []), *(str(v.get("quote")) for v in evidence if v.get("quote"))]))
     return results
 
 

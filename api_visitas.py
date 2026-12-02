@@ -166,7 +166,8 @@ async def _pilot_access(contract, request):
             ensure_document_valid(contract)
         return
     username, _ = await _get_request_user(get_async_db(), request)
-    actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), visit_pilot.scope())
+    config = visit_pilot.scope()
+    actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), config) if config else None
     if not actor or username != actor.get("username") or username != contract.get("created_by"):
         raise HTTPException(404, "Documento de prueba no disponible")
 
@@ -1280,8 +1281,12 @@ async def request_otp(token: str, request: Request, background_tasks: Background
     ua = request.headers.get("user-agent", "")
     server_timestamp = SecurityContracts.generate_server_timestamp()
     
-    await _visit_docs(adb, token=token).update_one(
-        {"visita_code": contract["visita_code"]},
+    otp_guard = {"visita_code": contract["visita_code"]}
+    if contract.get("pilot_test"):
+        otp_guard.update({"security.last_otp_request": contract["security"].get("last_otp_request"),
+                          "security.token_used": {"$ne": True}})
+    otp_write = await _visit_docs(adb, token=token).update_one(
+        otp_guard,
         {
             "$set": {
                 "status": "otp_requested",
@@ -1312,6 +1317,9 @@ async def request_otp(token: str, request: Request, background_tasks: Background
         }
     )
     
+    if contract.get("pilot_test") and otp_write.modified_count != 1:
+        raise HTTPException(429, "Ya existe una solicitud de código en curso")
+
     mensaje = f"""Código de verificación: *{otp}*
 
 ⏳ Válido por 5 minutos.
@@ -1660,6 +1668,10 @@ async def accept_contract(token: str, request: Request, background_tasks: Backgr
         )
         if not signed_drive_id or signed_drive_id == "mock_file_id":
             raise RuntimeError("No se pudo archivar el PDF firmado en Drive")
+        if contract.get("pilot_test"):
+            archived_signed = await run_in_threadpool(document_drive.download_file, signed_drive_id)
+            if not archived_signed or not hmac.compare_digest(SecurityContracts.hash_document(archived_signed), signed_hash):
+                raise RuntimeError("pilot_signed_archive_hash_mismatch")
 
         # 5. Confirmar estado firmado y guardar evidencia final.
         await _db_call(
@@ -2300,9 +2312,15 @@ async def visita_dashboard(request: Request):
 
     visitas_cursor = adb["visitas"].find(query).sort("created_at", -1).limit(100)
     contracts = await visitas_cursor.to_list(length=100)
-    contracts.extend(await _pilot_dashboard_rows(adb, username))
-    contracts.sort(key=lambda c: (c.get("created_at") or datetime.min).replace(tzinfo=timezone.utc).timestamp(), reverse=True)
-    contracts = contracts[:100]
+    from chatbot import visit_pilot
+    pilot_config = visit_pilot.scope()
+    pilot_actor = await _run_blocking(visit_pilot.authorized_actor, get_db(), pilot_config) if pilot_config else None
+    pilot_enabled = bool(pilot_actor and pilot_actor.get("username") == username)
+    pilot_rows = await _pilot_dashboard_rows(adb, username) if pilot_enabled else []
+    if pilot_rows:
+        contracts.extend(pilot_rows)
+        contracts.sort(key=lambda c: (c.get("created_at") or datetime(1970, 1, 1)).replace(tzinfo=timezone.utc).timestamp(), reverse=True)
+        contracts = contracts[:100]
 
     for c in contracts:
         c["signature_complete"] = _signature_evidence_complete(c)
@@ -2357,7 +2375,8 @@ async def visita_dashboard(request: Request):
         "user_username": username or "",
         "user_display_name": user_name_map.get(username or "", username or ""),
         "executives": executives,
-        "executive_filter": executive_filter
+        "executive_filter": executive_filter,
+        "pilot_enabled": pilot_enabled
     })
 
 @router.get("/api/test_gdrive")

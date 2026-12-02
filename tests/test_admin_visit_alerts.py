@@ -25,7 +25,8 @@ def new(previous, ledger):
 
 def lead():
     return {"_id": LEAD_ID, "prospecto": {"nombre": "Cliente de prueba"},
-            "codigo": "6639", "comuna": "Chillán",
+            "codigo": "6639", "comuna": "Chillán", "phone": "+56911112222",
+            "operacion": "V", "tipo": "CASA",
             "lifecycle": {"current_assignment_cycle_id": "cycle",
                           "assigned_to_user_id": "owner",
                           "assigned_to_display_name": "Ejecutivo de prueba"},
@@ -57,7 +58,10 @@ def test_message_and_stale_assignment():
     doc = lead()
     msg = alerts._message(doc, OID)
     assert "VISITA SOLICITADA" in msg
-    assert "6639" in msg
+    assert "https://www.procasa.cl/6639" in msg
+    assert "Teléfono: +56911112222" in msg
+    assert "Operación: Venta" in msg
+    assert "Tipo de propiedad: CASA" in msg
     assert LEAD_ID in msg
     doc["lifecycle"]["current_assignment_cycle_id"] = "new"
     assert alerts._message(doc, OID) is None
@@ -102,3 +106,33 @@ async def test_uncertain_send_is_not_retried(monkeypatch):
                                      recipient_lookup=lambda _: "admin-test") == ["delivery_unknown"]
     assert states == ["delivery_unknown"]
     sender.assert_awaited_once()
+
+
+def test_published_currency_and_operation_are_preserved():
+    doc = lead()
+    listing = {"codigo": "6639", "tipo_operacion": {
+        "tipo": "Casa",
+        "precio_venta": {"moneda_publicada": "CLP", "precio_publicado": 175000000,
+                         "precio_uf": 4261.5},
+        "precio_arriendo": {"moneda_publicada": "UF", "precio_publicado": 35.5},
+    }}
+    msg = alerts._message(doc, OID, listing)
+    assert "Precio: $175.000.000" in msg
+    assert "Tipo de propiedad: Casa" in msg
+    assert "UF 35,5" not in msg
+    doc["operacion"] = "A"
+    assert "Precio: UF 35,5" in alerts._message(doc, OID, listing)
+    assert "$175.000.000" not in alerts._message(doc, OID, listing)
+
+
+def test_missing_listing_and_invalid_phone_are_explicit():
+    doc = lead()
+    doc["prospecto"]["precio_uf"] = 4261.5
+    assert "Precio: UF 4.261,5 (referencia del lead)" in alerts._message(doc, OID)
+    doc["phone"] = "invalid"
+    doc["codigo"] = "https://untrusted.example/"
+    msg = alerts._message(doc, OID, {"codigo": "other", "tipo_operacion": {
+        "precio_venta": {"moneda_publicada": "CLP", "precio_publicado": 1}}})
+    assert "Teléfono: No informado" in msg
+    assert "Propiedad: No disponible" in msg
+    assert "untrusted.example" not in msg

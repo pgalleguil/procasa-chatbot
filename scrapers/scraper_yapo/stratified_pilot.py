@@ -533,6 +533,9 @@ def run_stratified_pilot(
         }
     else:
         profile_metrics = enrich_batch_publisher_profiles(records, config, batch_id=batch_id)
+        if profile_metrics.get("stopped_on_profile_block"):
+            stopped_on_portal_block = True
+            failures.append("portal_blocked:profile_enrichment")
     classifiable = [row for row in records if str(row.get("html_validation_status") or "").upper() not in {"BLOCKED", "INVALID", "LISTING_REMOVED"}]
     classifications = classify_yapo_batch([row.get("details") or row for row in classifiable])
     for row, classification in zip(classifiable, classifications):

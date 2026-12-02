@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import logging
 import os
 import re
@@ -64,7 +65,8 @@ def _claim(db, lead_id, oid):
         {"$set": {FIELD + ".$.status": "reserved",
                   FIELD + ".$.reserved_at": datetime.now(timezone.utc)}},
         projection={"_id": 1, "prospecto": 1, "codigo": 1,
-                    "codigo_propiedad": 1, "comuna": 1,
+                    "codigo_propiedad": 1, "comuna": 1, "phone": 1,
+                    "operacion": 1, "tipo": 1, "precio_uf": 1, "precio_clp": 1,
                     "lifecycle": 1, "ejecutivo_asignado": 1,
                     "commercial_intelligence.opportunities": 1},
         return_document=ReturnDocument.AFTER,
@@ -94,8 +96,79 @@ def _pending(db, limit):
     return pairs
 
 
-def _message(doc, oid):
-    """Use only canonical lead metadata; no conversation text in notifications."""
+def _property_code(doc):
+    prospect = doc.get("prospecto") or {}
+    code = str(doc.get("codigo_propiedad") or doc.get("codigo")
+               or prospect.get("codigo_propiedad") or prospect.get("codigo") or "").strip()
+    return code if re.fullmatch(r"[0-9]{1,15}", code) else None
+
+
+def _property(db, doc):
+    code = _property_code(doc)
+    if not code:
+        return {}
+    return db["universo_cartera_prop360"].find_one(
+        {"codigo": code},
+        {"_id": 0, "codigo": 1, "tipo_operacion": 1, "ubicacion.comuna": 1},
+    ) or {}
+
+
+def _operation(doc):
+    prospect = doc.get("prospecto") or {}
+    aliases = {"V": "Venta", "VENTA": "Venta", "A": "Arriendo",
+               "ARRIENDO": "Arriendo", "ALQUILER": "Arriendo"}
+    for value in (doc.get("operacion"), prospect.get("operacion"),
+                  prospect.get("operacion_fuente")):
+        label = aliases.get(str(value or "").strip().upper())
+        if label:
+            return label
+    return None
+
+
+def _amount(value, currency):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount <= 0 or amount > Decimal("1000000000000000"):
+            return None
+        raw = format(amount, ",.0f" if currency == "CLP" else ",.2f")
+        if currency == "UF":
+            raw = raw.rstrip("0").rstrip(".")
+        formatted = raw.replace(",", "\\x00").replace(".", ",").replace("\\x00", ".")
+        return ("$" if currency == "CLP" else "UF ") + formatted
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _price(doc, property_data, operation):
+    # Prefer the explicitly published amount for the requested operation,
+    # not a stale UF conversion or the other operation's price.
+    if operation not in ("Venta", "Arriendo"):
+        return "No informado"
+    ops = property_data.get("tipo_operacion") or {}
+    data = ops.get("precio_venta" if operation == "Venta" else "precio_arriendo") or {}
+    for currency_key, value_key in (("moneda_publicada", "precio_publicado"),
+                                    ("moneda_publicacion", "precio_publicado_original")):
+        currency = str(data.get(currency_key) or "").upper()
+        if currency in ("CLP", "UF"):
+            price = _amount(data.get(value_key), currency)
+            if price:
+                return price
+    prospect = doc.get("prospecto") or {}
+    for currency, key in (("CLP", "precio_clp"), ("UF", "precio_uf")):
+        price = _amount(data.get(key), currency)
+        if price:
+            return price + " (referencia)"
+    for currency, key in (("CLP", "precio_clp"), ("UF", "precio_uf")):
+        price = _amount(prospect.get(key) or doc.get(key), currency)
+        if price:
+            return price + " (referencia del lead)"
+    return "No informado"
+
+
+def _message(doc, oid, property_data=None):
+    """Only canonical CRM data, never untrusted chat text or owner contacts."""
     lead_id = str(doc["_id"])
     opportunity = next((x for x in (doc.get("commercial_intelligence") or {}).get("opportunities", [])
                         if x.get("opportunity_id") == oid), None)
@@ -111,12 +184,28 @@ def _message(doc, oid):
     prospect = doc.get("prospecto") or {}
     def clean(value):
         return " ".join(str(value or "No informado").split())[:160]
+    code = _property_code(doc)
+    property_data = property_data or {}
+    # Do not accidentally join metadata from another listing.
+    if not code or str(property_data.get("codigo")) != code:
+        property_data = {}
+    operation = _operation(doc)
+    ops = property_data.get("tipo_operacion") or {}
+    location = property_data.get("ubicacion") or {}
+    property_url = f"https://www.procasa.cl/{code}" if code else "No disponible"
+    phone = str(doc.get("phone") or "").strip()
+    if not re.fullmatch(r"\\+?[0-9]{7,15}", phone):
+        phone = "No informado"
     return ("🏠 PROCASA | VISITA SOLICITADA\n"
             f"Cliente: {clean(prospect.get('nombre'))}\n"
+            f"Teléfono: {phone}\n"
             f"Ejecutivo: {clean(life.get('assigned_to_display_name') or doc.get('ejecutivo_asignado'))}\n"
-            f"Propiedad: {clean(doc.get('codigo_propiedad') or doc.get('codigo') or prospect.get('codigo'))}\n"
-            f"Comuna: {clean(doc.get('comuna') or prospect.get('comuna'))}\n"
-            "Acción: coordinar visita con el cliente.\n"
+            f"Operación: {clean(operation)}\n"
+            f"Tipo de propiedad: {clean(ops.get('tipo') or prospect.get('tipo') or doc.get('tipo'))}\n"
+            f"Comuna: {clean(location.get('comuna') or doc.get('comuna') or prospect.get('comuna'))}\n"
+            f"Precio: {_price(doc, property_data, operation)}\n"
+            f"Propiedad: {property_url}\n"
+            "Estado: visita solicitada, pendiente de coordinación.\n"
             f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{lead_id}")
 
 
@@ -140,7 +229,12 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None):
             continue
         status, provider_id = "delivery_unknown", None
         try:
-            message = _message(doc, oid)
+            try:
+                property_data = await asyncio.to_thread(_property, db, doc)
+            except Exception as exc:
+                logger.warning("ADMIN_VISIT_ALERT property_lookup_error=%s", type(exc).__name__)
+                property_data = {}
+            message = _message(doc, oid, property_data)
             if message is None:
                 status = "stale_or_closed"
             else:

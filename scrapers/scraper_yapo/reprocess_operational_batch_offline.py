@@ -87,40 +87,38 @@ def parse_local_active(saved: list[dict[str, Any]], batch_id: str) -> tuple[list
 
 
 def read_only_registry_matches(rows: list[dict[str, Any]], config: AppConfig) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    candidates = []
-    for row in rows:
-        confirmed = _confirmed_identity_values(row)
-        publisher = next((value for key, value in confirmed.items() if key in {"publicador_visible", "contact_name", "seller_name", "seller_jsonld_name"}), "")
-        candidates.append({"portal": "yapo", "seller_profile_id": str(row.get("seller_profile_id") or ""), "publicador_visible": publisher})
+    """One read-only registry snapshot shared by live and offline classification."""
+    from scrapers.scraper_yapo.national_registry import read_registry, NATIONAL, TEAM
     profiles = len({str(row.get("seller_profile_id")) for row in rows if row.get("seller_profile_id")})
+    def unavailable(status, error_type=None):
+        metrics = {"status": status, "profiles_considered": profiles,
+                   "registry_matches": 0, "conflicts": 0, "mongo_writes": 0,
+                   "collections": [NATIONAL, TEAM]}
+        if error_type:
+            metrics["error_type"] = error_type
+        return ([{"available": False, "matched": False,
+                  "match_type": "REGISTRY_UNAVAILABLE"} for _ in rows], metrics)
     if not config.mongo_uri:
-        return ([{"available": False, "matched": False, "match_type": "REGISTRY_NOT_CONFIGURED"} for _ in rows],
-                {"status": "not_configured", "profiles_considered": profiles, "registry_matches": 0, "conflicts": 0, "mongo_writes": 0})
+        return unavailable("not_configured")
+    client = None
     try:
         from pymongo import MongoClient, ReadPreference
         from pymongo.read_concern import ReadConcern
-        from broker_registry import resolve_broker_identity_batch
-        client = MongoClient(config.mongo_uri, read_preference=ReadPreference.SECONDARY_PREFERRED,
+        client = MongoClient(config.mongo_uri, read_preference=ReadPreference.PRIMARY,
                              serverSelectionTimeoutMS=15000, connectTimeoutMS=10000,
                              appname="procasa-yapo-read-only-identity-audit")
-        db = client.get_database("URLS", read_preference=ReadPreference.SECONDARY_PREFERRED,
+        db = client.get_database("URLS", read_preference=ReadPreference.PRIMARY,
                                  read_concern=ReadConcern("majority"))
-        found = resolve_broker_identity_batch(db, candidates, include_alias=True)
-        safe = []
-        for item in found:
-            identity = item.get("identity") or {}
-            safe.append({"available": bool(item.get("available")), "matched": bool(item.get("matched")),
-                         "conflict": bool(item.get("conflict")), "match_type": str(item.get("match_type") or ""),
-                         "entity_type": str(identity.get("entity_type") or ""), "active": bool(identity.get("active"))})
-        client.close()
+        safe, snapshot = read_registry(db, rows)
         return safe, {"status": "read_only", "profiles_considered": profiles,
                       "registry_matches": sum(bool(x["matched"] and x["entity_type"] == "BROKER" and x["active"]) for x in safe),
-                      "conflicts": sum(bool(x["conflict"]) for x in safe), "read_preference": "secondaryPreferred",
-                      "collections": ["broker_identity_keys", "broker_identities"], "mongo_writes": 0}
+                      "conflicts": sum(bool(x["conflict"]) for x in safe),
+                      "read_preference": "primary", "mongo_writes": 0, **snapshot}
     except Exception as exc:
-        return ([{"available": False, "matched": False, "match_type": "REGISTRY_UNAVAILABLE"} for _ in rows],
-                {"status": "unavailable", "profiles_considered": profiles, "registry_matches": 0, "conflicts": 0,
-                 "error_type": type(exc).__name__, "mongo_writes": 0})
+        return unavailable("unavailable", type(exc).__name__)
+    finally:
+        if client is not None:
+            client.close()
 
 
 def _audit_html(rows: list[dict[str, Any]], path: Path, batch_id: str) -> None:

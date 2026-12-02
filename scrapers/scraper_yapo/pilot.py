@@ -986,6 +986,7 @@ def run_search(
     historical_control_limit: int = 0,
     balance_page_depth: bool = False,
     verify_current_availability: bool = False,
+    fresh_detail_only: bool = False,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1352,9 +1353,12 @@ def run_search(
                 })
                 records_out[-1].update(calculate_quality_score(records_out[-1]))
                 continue
-            summary["request_attempts"] += int(find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
+            summary["request_attempts"] += int(fresh_detail_only or find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
             try:
-                downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id)
+                if fresh_detail_only:
+                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id, force_refresh=True)
+                else:
+                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id)
                 if downloaded.fetch_source == "cache":
                     summary["cache_responses"] += 1
                 elif downloaded.fetch_source == "requests_proxy":

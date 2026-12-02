@@ -248,11 +248,13 @@ async def create_order(db, row, values):
         {"_id": row["case_id"], "whatsapp_invitation.state": "reserved"},
         {"$set": {"whatsapp_invitation.state": state,
                   "whatsapp_invitation.provider_message_id": pid,
-                  "whatsapp_invitation.reason": reason,
-                  **({"status": "sent"} if state == "accepted" else {})},
+                  "whatsapp_invitation.reason": reason},
          "$push": {"timeline": {"action": "visita_sent" if state == "accepted" else "pilot_send_unconfirmed",
                                 "server_timestamp": SecurityContracts.generate_server_timestamp(),
                                 "provider_message_id": pid}}})
+    if state == "accepted":
+        await asyncio.to_thread(db[DOCS].update_one, {"_id": row["case_id"], "status": "created",
+            "security.token_used": {"$ne": True}}, {"$set": {"status": "sent"}})
     return state, code
 
 

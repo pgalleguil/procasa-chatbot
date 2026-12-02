@@ -16,6 +16,7 @@ import re
 import unicodedata
 from zoneinfo import ZoneInfo
 
+from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
@@ -141,8 +142,35 @@ def bind_office_visits(db, *, lead, event):
     )
 
 
-def _reserve_shared(db, doc, oid, *, now=None):
-    """Exactly one reserved notification per canonical lead and property.
+def _delivery_key(doc, recipient_key):
+    return sha256(f"{doc['_id']}:{_property_code(doc)}:{recipient_key}".encode()).hexdigest()
+
+
+def _jorge_recipient(db):
+    from .whatsapp_client import normalize_whatsapp_recipient
+    user = db["usuarios"].find_one(
+        {"_id": ObjectId("69796bc4bbebf240378eb738"), "nombre": "Jorge Pablo Caro",
+         "rol": "supervisor", "is_active": True}, {"telefono": 1},
+    )
+    if not user:
+        return None
+    try:
+        phone = normalize_whatsapp_recipient(user.get("telefono"))
+    except (ValueError, TypeError):
+        return None
+    return phone if phone == "+56940904971" else None
+
+
+def _record_delivery(db, doc, recipient_key, status, provider_id):
+    db["crm_visit_admin_delivery_keys"].update_one(
+        {"_id": _delivery_key(doc, recipient_key), "status": "reserved"},
+        {"$set": {"status": status, "provider_message_id": provider_id,
+                  "result_at": datetime.now(timezone.utc)}},
+    )
+
+
+def _reserve_shared(db, doc, oid, *, now=None, recipient_key="pablo"):
+    """Exactly one reserved notification per canonical lead, property and recipient.
 
     Both ingress channels share this permanent unique key. An ambiguous
     provider result must not trigger another automatic attempt.
@@ -150,11 +178,12 @@ def _reserve_shared(db, doc, oid, *, now=None):
     code = _property_code(doc)
     if not code:
         return False
-    identity = sha256(f"{doc['_id']}:{code}".encode()).hexdigest()
+    identity = _delivery_key(doc, recipient_key)
     try:
         db["crm_visit_admin_delivery_keys"].insert_one(
             {"_id": identity, "lead_id": doc["_id"], "property_code": code,
-             "opportunity_id": oid, "reserved_at": now or datetime.now(timezone.utc)},
+             "opportunity_id": oid, "recipient_key": recipient_key,
+             "status": "reserved", "reserved_at": now or datetime.now(timezone.utc)},
         )
         return True
     except DuplicateKeyError:
@@ -399,20 +428,30 @@ def _message(doc, oid, property_data=None):
             f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{lead_id}")
 
 
-async def process_due(db, *, limit=3, send=None, recipient_lookup=None):
+async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
+                      supervisor_lookup=None):
     if not enabled():
         return []
     from .executive_session_admin_alerts import _pablo_recipient
     from .whatsapp_client import send_whatsapp_message_detailed
-    recipient_lookup = recipient_lookup or _pablo_recipient
+    # Explicit injected lookups support isolated dry tests; normal operation
+    # always uses the two verified, independently authorized destinations.
+    lookups = {"pablo": recipient_lookup or _pablo_recipient}
+    if supervisor_lookup is not None or recipient_lookup is None:
+        lookups["jorge"] = supervisor_lookup or _jorge_recipient
     sender = send or send_whatsapp_message_detailed
     outcomes = []
     for lead_id, oid in await asyncio.to_thread(_pending, db, limit):
-        # Verify destination before reserving an attempt. Leave pending if
-        # unavailable; a later worker pass may recover the verified recipient.
-        recipient = await asyncio.to_thread(recipient_lookup, db)
-        if not recipient:
-            logger.error("ADMIN_VISIT_ALERT recipient_unverified")
+        recipients = {}
+        for key, lookup in lookups.items():
+            try:
+                recipients[key] = await asyncio.to_thread(lookup, db)
+            except Exception:
+                recipients[key] = None
+        # Leave pending until both authorized destinations can be verified.
+        # Never silently omit a recipient or redirect to an unverified phone.
+        if not all(recipients.values()) or len(set(recipients.values())) != len(recipients):
+            logger.error("ADMIN_VISIT_ALERT recipient_unverified_or_duplicate")
             break
         doc = await asyncio.to_thread(_claim, db, lead_id, oid)
         if doc is None:
@@ -427,16 +466,37 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None):
             message = _message(doc, oid, property_data)
             if message is None:
                 status = "stale_or_closed"
-            elif not await asyncio.to_thread(_reserve_shared, db, doc, oid):
-                status = "duplicate_or_missing_context"
             else:
-                result = await sender(recipient, message)
-                provider_id = result.get("provider_message_id")
-                status = ("accepted" if result.get("success") is True and provider_id
-                          else "delivery_unknown" if result.get("provider_call_uncertain")
-                          or result.get("success") is True else "failed")
+                deliveries = []
+                for key, recipient in recipients.items():
+                    if not await asyncio.to_thread(_reserve_shared, db, doc, oid,
+                                                   recipient_key=key):
+                        deliveries.append("duplicate_or_missing_context")
+                        continue
+                    result_status, result_id = "delivery_unknown", None
+                    try:
+                        result = await sender(recipient, message)
+                        result_id = result.get("provider_message_id")
+                        result_status = (
+                            "accepted" if result.get("success") is True and result_id
+                            else "delivery_unknown" if result.get("provider_call_uncertain")
+                            or result.get("success") is True else "failed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.error("ADMIN_VISIT_ALERT recipient=%s send_error=%s",
+                                     key, type(exc).__name__)
+                    try:
+                        await asyncio.to_thread(_record_delivery, db, doc, key, result_status, result_id)
+                    except Exception as exc:
+                        logger.error("ADMIN_VISIT_ALERT recipient=%s result_write_error=%s",
+                                     key, type(exc).__name__)
+                        result_status = "delivery_unknown"
+                    deliveries.append(result_status)
+                    if result_id and not provider_id:
+                        provider_id = result_id
+                status = deliveries[0] if len(set(deliveries)) == 1 else "partial_delivery"
         except asyncio.CancelledError:
-            # A reservation must survive restart; do not retry an uncertain send.
             raise
         except Exception as exc:
             logger.error("ADMIN_VISIT_ALERT send_error=%s", type(exc).__name__)

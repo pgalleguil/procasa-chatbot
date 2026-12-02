@@ -716,3 +716,43 @@ def test_stale_internal_catalog_never_offered_even_if_prop360_marked_available()
     verification = {"status": "CURRENT", "identity_verified": True}
     assert _commercially_verified(candidate, verification, True, True) is False
     assert "no ofrecer" in classify_result(candidate, False)["estado"]
+
+
+@pytest.mark.parametrize("age,expected", [(1, "compatible"), (96.7, "review"), (None, "review")])
+def test_web_search_downgrades_stale_procasa_catalog_without_changing_match(age, expected, tmp_path, monkeypatch):
+    from chatbot.local_property_search_web import SearchRuntime
+    from chatbot.local_property_verifier import LocalAnnouncementVerifier
+    now = datetime.now(timezone.utc)
+    row = {**ROWS["listing-1"], "source_type": "PROCASA", "source_portal": "PROCASA",
+           "procasa_office": "Sucre", "price_currency": "CLP", "price_uf": None,
+           "price_valid": True, "internal_available": True, "source_update_fresh": True,
+           "internal_availability_state": "AVAILABLE_PER_PROP360", "operational_state": "ACTIVE"}
+    engine = FakeEngine()
+    engine.rows = {row["listing_key"]: row}
+    engine.args.operational_search = True
+    engine.catalog_report = {"last_successful_sync_at": (now - timedelta(hours=age)).isoformat() if age is not None else None}
+    def search_many(profiles, limit):
+        raw = LocalPropertyIndex([row]).search(profiles[0], limit=limit)
+        return [{**raw, "results": result_rows(raw, engine.rows), "elapsed_ms": 1,
+                 "catalog_sha256": "fixture", "as_of": now.isoformat()}]
+    engine.search_many = search_many
+    monkeypatch.setattr(LocalAnnouncementVerifier, "cached_status", lambda self, row: {
+        "status": "BLOCKED", "source_portal": "PROCASA", "detail": "fixture: portal público bloqueado"})
+    runtime = SearchRuntime(engine, tmp_path / "history.sqlite")
+    runtime.status["ready"] = True
+    profile = {"query": "departamento venta Las Condes", "operation": "venta",
+               "comunas": ["Las Condes"], "property_types": ["DEPARTAMENTO"],
+               "max_price_clp": 300_000_000}
+    try:
+        result = runtime._search(profile, 5, lambda *args: None)
+        assert len(result["results"]) == 1
+        card = result["results"][0]
+        assert card["grupo"] == expected
+        assert card["commercially_verified"] is (expected == "compatible")
+        assert card["availability_basis"] == "PROP360"
+        assert card["ad_status"] == "BLOCKED"
+        if expected == "review":
+            assert any(reason.startswith("CATALOG_SNAPSHOT_") for reason in card["review_reasons"])
+            assert card["source_update_fresh"] is False
+    finally:
+        runtime.executor.shutdown(wait=True)

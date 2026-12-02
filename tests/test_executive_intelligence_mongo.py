@@ -429,3 +429,46 @@ def test_visit_action_reservation_is_atomic(db):
     assert store.finish_action(db, key=key, status="accepted", reference="provider")
     assert not store.finish_action(db, key=key, status="accepted", reference="different")
     assert not store.reserve_action(db, case_id="case", action="ALERT_ADMIN_ALTERNATIVES", scope="revision-1")
+
+
+@pytest.mark.asyncio
+async def test_visit_pilot_real_mongo_capture_claim_and_effect_isolation(db, monkeypatch):
+    from chatbot import visit_pilot as p
+    from chatbot import visit_pilot_effects as effects
+    from unittest.mock import AsyncMock
+    phone = "+56900000000"
+    monkeypatch.setenv(p.FLAG, "1")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", phone)
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "qa@example.test")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "5544")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "synthetic-private-folder")
+    db.usuarios.insert_one({"_id":ObjectId(p.ADMIN_ID), "username":"qa-user",
+        "nombre":"Ejecutivo Prueba","rol":"agente","is_active":True,
+        "telefono":p.ADMIN_PHONE,"wasender":{"session_id":999}})
+    result = p.open_case(db,username="qa-user",now=NOW)
+    assert result["state"] == "waiting_intent"
+    session = {"user_id":p.ADMIN_ID,"session_id":"999"}
+    event = {"from_me":False,"timestamp_source":"provider","timestamp":NOW,
+        "provider_message_id":"qa-in-1","content":"Me gustaría visitar la propiedad"}
+    assert not p.capture_inbound(db,session=dict(session,user_id=str(OWNER)),phone=phone,parsed=event,now=NOW)
+    assert not p.capture_inbound(db,session=session,phone="+56911112222",parsed=event,now=NOW)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert all(pool.map(lambda _: p.capture_inbound(db,session=session,phone=phone,parsed=event,now=NOW),range(6)))
+    assert len(db[p.COLLECTION].find_one({"_id":phone})["inbox"]) == 1
+    send = AsyncMock(return_value=("accepted","synthetic-provider-id",None))
+    monkeypatch.setattr(effects,"_send",send)
+    assert await effects.process_due(db) == "collecting"
+    assert await effects.process_due(db) is None
+    assert send.await_count == 1
+    assert "RUT" in send.await_args.args[2]
+    assert db.leads.count_documents({}) == 0
+    assert db.visitas.count_documents({}) == 0
+    assert db.visitas_pilot.count_documents({}) == 0
+    assert p.capture_inbound(db,session=session,phone=phone,parsed=event,now=NOW)
+    assert await effects.process_due(db) is None
+    assert send.await_count == 1
+    refusal = dict(event,provider_message_id="qa-in-2",content="No quiero enviar mi RUT")
+    assert p.capture_inbound(db,session=session,phone=phone,parsed=refusal,now=NOW)
+    assert await effects.process_due(db) == "manual_review"
+    assert send.await_count == 1
+    assert db[p.COLLECTION].find_one({"_id":phone})["state"] == "manual_review"

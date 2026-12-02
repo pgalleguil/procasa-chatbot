@@ -13,7 +13,7 @@ from .search_config import SearchConfig
 
 
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
-                           resume: bool = False) -> dict[str, Any]:
+                           resume: bool = False, use_ai: bool = False) -> dict[str, Any]:
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -98,11 +98,14 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         if dry_run:
             counts["dry_run_candidates"] += 1
 
+    from .operational_classifier import TextAdjudicator
+    adjudicator = TextAdjudicator(config) if use_ai else None
     try:
         summary = run_search(
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
+            operational_priority=True, adjudicator=adjudicator,
             **({"resume_records": recovered} if resume else {}),
         )
     except Exception as exc:
@@ -110,6 +113,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                    "operational_error_type": type(exc).__name__}
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
     summary["resume_requested"] = resume
+    summary["text_ia_enabled"] = use_ai
+    summary["text_ia_calls"] = adjudicator.calls if adjudicator else 0
+    summary["text_ia_budget_reserved_usd"] = adjudicator.estimated_usd if adjudicator else 0
     summary["resume_eligible_records"] = len(recovered)
 
     expected = int(summary.get("ads_discovered_unique") or 0)
@@ -221,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-id", default="")
     parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
     parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
+    parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
@@ -229,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.resume and not args.batch_id:
         parser.error("--resume requiere --batch-id del lote anterior")
-    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run, resume=args.resume)
+    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run, resume=args.resume, use_ai=args.use_ai)
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2
 

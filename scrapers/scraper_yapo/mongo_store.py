@@ -72,6 +72,21 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
         payload["publisher_more_ads"] = {
             key: more_ads[key] for key in ("status", "publisher_name", "observed_listing_count", "profile_url") if key in more_ads
         }
+        # Preserve compact, auditable attribution, not just the count.
+        # Otherwise a Mongo-only replay cannot distinguish the seller rail
+        # from unrelated suggestions and may silently revert to INCIERTO.
+        payload["publisher_more_ads"].update({
+            key: more_ads[key] for key in ("publisher_profile_id", "heading_text", "source")
+            if key in more_ads
+        })
+        verified_ids = sorted({str(value) for value in more_ads.get("real_estate_listing_ids", [])
+                               if str(value).isdigit()})
+        attributed_ids = {str(value) for value in more_ads.get("listing_ids", [])
+                          if str(value).isdigit()}
+        verified_ids = [value for value in verified_ids if value in attributed_ids]
+        if verified_ids:
+            payload["publisher_more_ads"]["listing_ids"] = verified_ids
+            payload["publisher_more_ads"]["real_estate_listing_ids"] = verified_ids
         payload["publisher_more_ads"]["real_estate_listing_count"] = len(set(str(value) for value in ids if value))
     provenance = payload.get("publisher_field_provenance") or details.get("publisher_field_provenance")
     if isinstance(provenance, dict):

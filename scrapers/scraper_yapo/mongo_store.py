@@ -289,10 +289,14 @@ class MongoStore:
                             scheme=scheme, netloc=host, path=path + slash,
                         )))
         url_fields = ("url", "source_url", "canonical_url")
-        identity.extend({field: {"$in": sorted(exact_candidates)} for field in url_fields})
+        identity.extend([
+            {field: {"$in": sorted(exact_candidates)}} for field in url_fields
+        ])
         if listing_id:
             path_pattern = rf"^https?://(?:www\.)?yapo\.cl/(?:[^?#]*/)?{re.escape(listing_id)}(?:\.html)?/?(?:\?[^#]*)?$"
-            identity.extend({field: {"$regex": path_pattern, "$options": "i"} for field in url_fields})
+            identity.extend([
+                {field: {"$regex": path_pattern, "$options": "i"}} for field in url_fields
+            ])
         if not identity:
             raise ValueError("No se pudo construir una identidad Yapo verificable.")
         identity_query = identity[0] if len(identity) == 1 else {"$or": identity}

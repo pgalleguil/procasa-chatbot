@@ -1564,30 +1564,44 @@ def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
 
 
 def _apply_multiple_ads_policy(result: dict[str, Any], ids: list[str], provenance: str) -> dict[str, Any]:
-    """CORREDOR_SEGURO is a business routing label here, not proof of occupation."""
+    """Use publisher activity as a probable signal, never as broker proof."""
     if not ids or len(set(ids)) < 2:
         return result
     rule_id = "OPERATIONAL_BROKER_MULTIPLE_ADS"
     fragment = f"Mismo anunciante: {len(set(ids))} IDs inmobiliarios observados ({provenance})."
-    previous_state = result.get("state")
+    previous_state = str(result.get("state") or "INCIERTO")
     result.setdefault("underlying_evidence_state", previous_state)
     result.setdefault("underlying_evidence_source", result.get("source"))
-    result["state"] = result["classification_state"] = "CORREDOR_SEGURO"
     result["classification_filter"] = "1_MULTIPLE_PUBLISHER_ADS"
-    result["source"] = "operational_multiple_publisher_ads"
-    result["reason"] = result["classification_reason"] = (
-        "Regla comercial PROCASA: más de un anuncio inmobiliario atribuido al mismo anunciante. "
-        "Conservar para posibles canjes; no constituye verificación de profesión."
-    )
-    result["confidence"] = None
-    result["confidence_type"] = "operational_policy_not_calibrated_probability"
-    result["commercial_route"] = "CANJE_POTENCIAL"
+    has_owner_or_conflicting_signal = bool(result.get("owner_evidence") or result.get("contradictions"))
+    if previous_state == "CORREDOR_SEGURO":
+        # Keep a safe label only when the base classifier had independent
+        # first-party broker identity evidence before the activity rule ran.
+        result["commercial_route"] = "CANJE_POTENCIAL"
+    elif previous_state.startswith("DUEÑO"):
+        # Listing volume cannot erase a direct owner declaration or attribute.
+        result["commercial_route"] = "CAPTACION_POTENCIAL"
+    elif has_owner_or_conflicting_signal:
+        # Preserve conflicts for independent review rather than resolving them
+        # in favor of brokerage based on ad count.
+        result["commercial_route"] = "REVISION"
+    else:
+        result["state"] = result["classification_state"] = "CORREDOR_PROBABLE"
+        result["source"] = "operational_multiple_publisher_ads"
+        result["reason"] = result["classification_reason"] = (
+            "El anunciante publica más de un inmueble comparable; la multiplicidad es un indicio de corretaje, "
+            "no acredita que ejerza como corredor. Requiere revisión."
+        )
+        result["confidence"] = None
+        result["confidence_type"] = "operational_activity_signal_not_calibrated_probability"
+        result["evidence_strength"] = "MEDIA"
+        result["commercial_route"] = "CANJE_POTENCIAL"
     result["assignment_ready"] = False
     result["exclude_from_assignment"] = True
     result["requires_review"] = True
     result["review_reason"] = " ".join(filter(None, [
         str(result.get("review_reason") or ""),
-        "La multiplicidad es una regla comercial; puede corresponder a cartera propia o republicaciones.",
+        "La cantidad de anuncios es solo un indicio; puede corresponder a cartera propia o republicaciones.",
     ]))
     if not any(item.get("rule_id") == rule_id for item in result.get("broker_evidence", [])):
         result.setdefault("broker_evidence", []).append({

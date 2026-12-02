@@ -998,6 +998,8 @@ def run_search(
     verify_current_availability: bool = False,
     fresh_detail_only: bool = False,
     resume_records: dict[str, dict[str, Any]] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1076,6 +1078,7 @@ def run_search(
         "portal_block_reason": "",
         "skipped_after_portal_block": 0,
         "stopped_on_portal_block": False,
+        "stopped_by_user": False,
         "deepseek_calls": 0, "deepseek_enabled": False, "mongo_writes": 0,
         "assignment_runs": 0, "distribution_runs": 0, "notifications": 0,
         "uf_value_clp": config.uf_valor_clp, "uf_date": config.uf_fecha,
@@ -1090,12 +1093,30 @@ def run_search(
     }
     records_out: list[dict[str, Any]] = []
 
+    def notify_progress(event: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(event)
+        except Exception:
+            # Progress reporting is observability only and cannot fail a run.
+            pass
+
     def emit_staging_checkpoint(record: dict[str, Any], phase: str) -> None:
         if record_callback is None:
             return
         try:
             record_callback(record, phase)
             summary["staging_upsert_callbacks"] += 1
+            if phase == "preliminary":
+                notify_progress({
+                    "phase": "processing",
+                    "pages_visited": summary.get("pages_visited", 0),
+                    "properties_discovered": summary.get("ads_discovered_unique", 0),
+                    "processed": len(records_out),
+                    "total": summary.get("records_selected_for_processing", 0),
+                    "errors": len(summary.get("errors_or_blocks") or []),
+                })
         except Exception as exc:
             listing_id = str(record.get("listing_id") or "unknown")
             raise RuntimeError(f"yapo_staging_checkpoint_failed:{listing_id}:{type(exc).__name__}") from None
@@ -1136,6 +1157,8 @@ def run_search(
             config=config,
             proxy_manager=proxy_manager,
             page_filter_validator=_page_validator(search),
+            progress_callback=progress_callback,
+            should_stop=should_stop,
             **({"force_refresh": True} if fresh_detail_only else {}),
         )
     except Exception as exc:
@@ -1160,6 +1183,15 @@ def run_search(
         "request_attempts": int(discovery_report.get("request_attempts") or 0),
         "successful_downloads": int(discovery_report.get("successful_downloads") or 0),
         "cache_responses": int(discovery_report.get("cache_responses") or 0),
+        "stopped_by_user": bool(discovery_report.get("stopped_by_user")),
+    })
+    notify_progress({
+        "phase": "discovery_complete",
+        "pages_visited": summary["pages_visited"],
+        "properties_discovered": len(discovered),
+        "processed": 0,
+        "total": 0,
+        "errors": len(summary["errors_or_blocks"]),
     })
     discovery_was_blocked = any(
         str(page.get("status") or "").casefold() == "blocked" for page in pages
@@ -1351,11 +1383,24 @@ def run_search(
     }
     summary["new_ads"] = max(0, len(unique) - summary["mongo_existing"]) if summary["mongo_dedup_verified"] else None
     summary["records_selected_for_processing"] = len(new_records)
+    notify_progress({
+        "phase": "selected",
+        "pages_visited": summary.get("pages_visited", 0),
+        "properties_discovered": len(unique),
+        "processed": 0,
+        "total": len(new_records),
+        "errors": len(summary.get("errors_or_blocks") or []),
+    })
 
     availability_stop_due_to_block = False
     summary["reused_verified_details"] = 0
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
         for row in new_records:
+            if should_stop is not None and should_stop():
+                summary["stopped_by_user"] = True
+                summary["pagination_complete"] = False
+                summary["pagination_cause"] = "stopped_by_user"
+                break
             if resume_records and not availability_stop_due_to_block:
                 from .local_recovery import reuse_verified_record
                 saved = resume_records.get(str(row.get("listing_id") or ""))
@@ -1791,9 +1836,9 @@ def run_search(
                     item["details"]["publisher_history"] = rows
         except Exception as exc:
             summary["publisher_history_metrics"] = {"status": "unverified", "profiles": len(profile_ids), "error_type": type(exc).__name__}
-    if availability_stop_due_to_block:
+    if availability_stop_due_to_block or summary.get("stopped_by_user"):
         summary["publisher_profile_metrics"] = {
-            "mode": "skipped_after_portal_block",
+            "mode": "skipped_after_portal_block" if availability_stop_due_to_block else "skipped_after_user_stop",
             "profile_requests_attempted": 0,
             "profile_requests_failed": 0,
         }
@@ -1917,6 +1962,16 @@ def run_search(
     )
     summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
     summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
+    notify_progress({
+        "phase": "classification",
+        "pages_visited": summary.get("pages_visited", 0),
+        "properties_discovered": len(unique),
+        "processed": len(records_out),
+        "total": len(new_records),
+        "classification_counts": class_counts,
+        "errors": len(summary.get("errors_or_blocks") or []),
+        "stopped_by_user": bool(summary.get("stopped_by_user")),
+    })
     summary["files"] = _save_search_outputs(summary, records_out, output_dir)
     return summary
 

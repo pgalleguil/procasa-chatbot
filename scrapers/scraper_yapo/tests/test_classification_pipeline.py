@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import pytest
 from scrapers.scraper_yapo import classification_pipeline as pipeline
 
 from scrapers.scraper_yapo.classification_pipeline import (
@@ -236,6 +237,22 @@ def test_properties_name_without_intermediation_is_only_candidate_not_exclusion(
     assert result["contextual_analysis"]["unknown_business_identity_evidence"]
 
 
+@pytest.mark.parametrize("copy", [
+    "Ideal para una familia, patio amplio y buena conectividad.",
+    "Casa familiar luminosa, 3 dormitorios y jardín.",
+])
+def test_family_marketing_copy_is_not_owner_or_representation_evidence(copy):
+    result = classify_yapo_listing({
+        **_confirmed("María Soto"),
+        "listing_id": "12345678",
+        "title": "Casa familiar en Maipú",
+        "description": copy,
+    })
+    assert result["state"] == "INCIERTO"
+    assert result["owner_evidence"] == []
+    assert result["family_or_representative_signals"] == []
+
+
 def test_candidate_requires_explicit_verification_before_catalog_promotion(tmp_path):
     registry = tmp_path / "unknown.json"
     catalog = tmp_path / "brands.json"
@@ -406,11 +423,13 @@ def test_real_profile_broker_evidence_correlates_only_by_exact_yapo_profile_id()
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
     results = classify_yapo_batch([source, same_profile, unrelated])
-    assert results[0]["state"] == "CORREDOR_SEGURO"
-    assert results[1]["state"] == "CORREDOR_SEGURO"
+    assert results[0]["state"] == "CORREDOR_PROBABLE"
+    assert results[1]["state"] == "CORREDOR_PROBABLE"
     assert results[1]["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
     assert set(results[1]["observed_publisher_listing_ids"]) == {"32306422", "33208287"}
     assert results[1]["requires_review"] is True
+    assert results[1]["confidence"] is None
+    assert results[1]["confidence_type"] == "operational_activity_signal_not_calibrated_probability"
     assert results[2]["state"] == "INCIERTO"
 
 
@@ -432,9 +451,30 @@ def test_yapo_owner_listing_keeps_owner_evidence_under_multiple_ads_policy():
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
     result = classify_yapo_batch([source, owner_tag_sibling])[1]
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "INCIERTO"
     assert result["owner_evidence"]
     assert result["requires_review"] is True
+    assert result["commercial_route"] == "REVISION"
+    assert result["exclude_from_assignment"] is True
+
+
+def test_multiple_profile_ads_do_not_override_an_explicit_owner_declaration():
+    owner = {
+        **_confirmed("María Torres"),
+        "listing_id": "33208287", "title": "Casa propia en Maipú", "comuna": "Maipú",
+        "seller_profile_id": "13736569",
+        "description": "Vendo mi propia casa. Soy la dueña.",
+    }
+    another = {
+        **_confirmed("María Torres"),
+        "listing_id": "33208288", "title": "Departamento en arriendo", "comuna": "Pudahuel",
+        "seller_profile_id": "13736569",
+        "description": "Departamento en arriendo, contactar para coordinar visita.",
+    }
+    result = classify_yapo_batch([owner, another])[0]
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert any(item["rule_id"] == "OWNER_FIRST_PERSON_SELLS_OWN_HOME" for item in result["owner_evidence"])
 
 
 def test_contact_channel_text_is_not_misread_as_a_different_named_contact():

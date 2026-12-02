@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import AppConfig
 from .mongo_store import MongoStore
@@ -13,7 +13,9 @@ from .search_config import SearchConfig
 
 
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
-                           resume: bool = False) -> dict[str, Any]:
+                           resume: bool = False,
+                           stop_file: Path | None = None,
+                           progress_callback: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -59,6 +61,7 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
               "final_records": 0, "staged_candidates": 0, "dry_run_candidates": 0}
     errors: list[dict[str, str]] = []
     staged_payloads: list[dict[str, Any]] = []
+    written_listing_ids: list[str] = []
 
     def checkpoint(record: dict[str, Any], phase: str) -> None:
         # Persist local recovery evidence before touching Mongo. Do not write
@@ -103,6 +106,8 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
+            progress_callback=progress_callback,
+            should_stop=(lambda: stop_file is not None and stop_file.exists()),
             **({"resume_records": recovered} if resume else {}),
         )
     except Exception as exc:
@@ -190,17 +195,71 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                 counts["inserted"] += int(result.get("upserted_id") is not None)
                 counts["matched"] += int(result.get("matched_count") or 0)
                 counts["modified"] += int(result.get("modified_count") or 0)
+                written_listing_ids.append(str(payload.get("listing_id") or ""))
+                if progress_callback is not None:
+                    try:
+                        progress_callback({
+                            "phase": "persistence",
+                            "mongo_saved": counts["writes"],
+                            "mongo_inserted": counts["inserted"],
+                            "mongo_matched": counts["matched"],
+                            "mongo_modified": counts["modified"],
+                            "processed": counts["final_records"],
+                            "total": expected,
+                            "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+                        })
+                    except Exception:
+                        pass
             except Exception as exc:
                 counts["write_errors"] += 1
                 errors.append({"listing_id": str(payload.get("listing_id") or ""), "error_type": type(exc).__name__})
                 break
 
+    reconciliation = {
+        "status": "not_applicable_dry_run" if dry_run else "not_applicable_no_writes",
+        "requested": 0, "confirmed": 0, "missing": 0, "duplicate_write_ids": 0,
+    }
+    if not dry_run and written_listing_ids:
+        unique_written_ids = sorted(set(written_listing_ids))
+        reconciliation.update({
+            "requested": len(unique_written_ids),
+            "duplicate_write_ids": len(written_listing_ids) - len(unique_written_ids),
+        })
+        try:
+            persisted_ids = {str(value) for value in store.existing_listing_ids(unique_written_ids)}
+            reconciliation["confirmed"] = len(set(unique_written_ids) & persisted_ids)
+            reconciliation["missing"] = len(set(unique_written_ids) - persisted_ids)
+            reconciliation["status"] = "confirmed" if reconciliation["missing"] == 0 else "mismatch"
+        except Exception as exc:
+            reconciliation["status"] = "readback_error"
+            reconciliation["error_type"] = type(exc).__name__
+    summary["write_reconciliation"] = reconciliation
+
     summary["mongo_writes"] = counts["writes"]
     summary["persistence"] = counts
     summary["persistence_errors"] = errors
+    if progress_callback is not None:
+        try:
+            progress_callback({
+                "phase": "persistence",
+                "mongo_saved": counts["writes"],
+                "mongo_inserted": counts["inserted"],
+                "mongo_matched": counts["matched"],
+                "mongo_modified": counts["modified"],
+                "processed": counts["final_records"],
+                "total": expected,
+                "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+                "stopped_by_user": bool(summary.get("stopped_by_user")),
+            })
+        except Exception:
+            pass
     summary["checkpoint_path"] = str(journal)
+    reconciliation_complete = bool(
+        dry_run or not counts["writes"] or reconciliation.get("status") == "confirmed"
+    )
     summary["operational_complete"] = bool(
         ready_for_persistence and not counts["write_errors"]
+        and reconciliation_complete
         and (dry_run or counts["writes"] + counts["removed"] + counts["outside_filter"] == expected)
     )
     path = out / f"yapo_operational_{batch}_summary.json"
@@ -221,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-id", default="")
     parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
     parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
+    parser.add_argument("--stop-file", default="", help="Archivo local de cancelación cooperativa.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
@@ -229,7 +289,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.resume and not args.batch_id:
         parser.error("--resume requiere --batch-id del lote anterior")
-    summary = run_operational_search(search, AppConfig(), dry_run=args.dry_run, resume=args.resume)
+    def progress(event: dict[str, Any]) -> None:
+        print(json.dumps({"event": "yapo_progress", **event}, ensure_ascii=False), flush=True)
+    summary = run_operational_search(
+        search, AppConfig(), dry_run=args.dry_run, resume=args.resume,
+        stop_file=Path(args.stop_file) if args.stop_file else None,
+        progress_callback=progress,
+    )
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2
 

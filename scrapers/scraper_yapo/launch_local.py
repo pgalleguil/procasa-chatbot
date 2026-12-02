@@ -5,6 +5,9 @@ import subprocess
 import sys
 import threading
 import queue
+import json
+import os
+import uuid
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
@@ -44,16 +47,32 @@ def main():
     ttk.Checkbutton(frame, text="Validación sin escrituras en MongoDB", variable=dry).grid(row=10, column=0, columnspan=2, sticky="w")
     ttk.Label(frame, text="Todas las páginas · FlashProxy autorizado · HTML local · sin teléfonos").grid(row=11, column=0, columnspan=2, sticky="w", pady=6)
     controls = ttk.Frame(frame)
-    controls.grid(row=12, column=0, columnspan=2, sticky="ew", pady=6)
+    controls.grid(row=13, column=0, columnspan=2, sticky="ew", pady=6)
     log = tk.Text(frame, wrap="word", height=12, state="disabled")
-    log.grid(row=13, column=0, columnspan=2, sticky="nsew")
+    progress = tk.StringVar(value="Páginas: 0 · Publicaciones: 0 · Procesadas: 0/0 · Mongo: 0 · Errores: 0\nClasificación: pendiente")
+    ttk.Label(frame, textvariable=progress, justify="left", wraplength=730).grid(row=12, column=0, columnspan=2, sticky="w", pady=6)
+    log.grid(row=14, column=0, columnspan=2, sticky="nsew")
     frame.columnconfigure(1, weight=1)
-    frame.rowconfigure(13, weight=1)
+    frame.rowconfigure(14, weight=1)
     events = queue.Queue()
     process = None
+    stop_file = None
+    metrics = {"pages_visited": 0, "properties_discovered": 0, "processed": 0,
+               "total": 0, "mongo_saved": 0, "errors": 0,
+               "classification_counts": {}, "phase": "idle"}
+
+    def render_progress():
+        classes = metrics.get("classification_counts") or {}
+        classes_text = ", ".join(f"{name}: {count}" for name, count in sorted(classes.items())) or "pendiente"
+        phase = metrics.get("phase") or "idle"
+        progress.set(
+            f"Estado: {phase} · Páginas: {metrics['pages_visited']} · Publicaciones: {metrics['properties_discovered']} · "
+            f"Procesadas: {metrics['processed']}/{metrics['total']} · Mongo: {metrics['mongo_saved']} · "
+            f"Errores: {metrics['errors']}\nClasificación: {classes_text}"
+        )
 
     def start(resume=False):
-        nonlocal process
+        nonlocal process, stop_file
         if process is not None and process.poll() is None:
             return
         v = {key: var.get().strip() for key, var in fields.items()}
@@ -68,7 +87,7 @@ def main():
         if resume and not v["batch-id"]:
             messagebox.showerror("Reanudar", "Indica el ID del lote anterior.")
             return
-        if resume and not messagebox.askyesno("Acceso autorizado", "¿Está restablecido el acceso autorizado al portal? No se debe reanudar ante un bloqueo vigente."):
+        if not messagebox.askyesno("Acceso autorizado", "¿Confirmas que el acceso autorizado a Yapo está restablecido? Si aparece un 403 o bloqueo, se detendrá sin reintentar ni eludirlo."):
             return
         if not dry.get() and not messagebox.askyesno("Guardar fichas verificadas", "Se escribirán fichas verificadas en MongoDB, bajo retención de revisión. ¿Continuar?"):
             return
@@ -83,6 +102,15 @@ def main():
             cmd.append("--dry-run")
         if resume:
             cmd.append("--resume")
+        local_root = Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "PROCASA" / "Yapo"
+        stop_dir = local_root / "local_runtime" / "stop_requests"
+        stop_dir.mkdir(parents=True, exist_ok=True)
+        stop_file = stop_dir / f"stop_{uuid.uuid4().hex}.flag"
+        cmd.extend(["--stop-file", str(stop_file)])
+        metrics.update({"pages_visited": 0, "properties_discovered": 0, "processed": 0,
+                        "total": 0, "mongo_saved": 0, "errors": 0,
+                        "classification_counts": {}, "phase": "starting"})
+        render_progress()
         try:
             process = subprocess.Popen(cmd, cwd=Path(__file__).resolve().parents[2],
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -98,8 +126,11 @@ def main():
         threading.Thread(target=read, daemon=True).start()
 
     def stop():
-        if process is not None and process.poll() is None and messagebox.askyesno("Detener", "Se conservarán los checkpoints ya escritos. ¿Detener?"):
-            process.terminate()
+        if process is not None and process.poll() is None and stop_file is not None:
+            if messagebox.askyesno("Detener", "Se completará la solicitud actual, se guardarán checkpoints y fichas verificadas, y luego se detendrá."):
+                stop_file.write_text("stop requested", encoding="utf-8")
+                metrics["phase"] = "detención solicitada"
+                render_progress()
 
     def refresh():
         while True:
@@ -107,6 +138,18 @@ def main():
                 line = events.get_nowait()
             except queue.Empty:
                 break
+            raw_line = line.rstrip("\r\n")
+            try:
+                payload = json.loads(raw_line)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("event") == "yapo_progress":
+                metrics.update({key: value for key, value in payload.items() if key in metrics or key in {
+                    "pages_visited", "properties_discovered", "processed", "total", "mongo_saved",
+                    "errors", "classification_counts", "phase",
+                }})
+                render_progress()
+                continue
             log.configure(state="normal")
             log.insert("end", line)
             log.see("end")
@@ -117,7 +160,18 @@ def main():
         if process is not None and process.poll() is None:
             if not messagebox.askyesno("Salir", "¿Detener la ejecución y cerrar?"):
                 return
-            process.terminate()
+            if stop_file is not None:
+                stop_file.write_text("stop requested", encoding="utf-8")
+            metrics["phase"] = "detención solicitada"
+            render_progress()
+            root.after(250, close_when_finished)
+            return
+        root.destroy()
+
+    def close_when_finished():
+        if process is not None and process.poll() is None:
+            root.after(250, close_when_finished)
+            return
         root.destroy()
 
     ttk.Button(controls, text="Iniciar", command=lambda: start()).pack(side="left", padx=4)

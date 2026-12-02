@@ -30,7 +30,7 @@ def _ad():
 
 def test_diverse_exact_profile_is_operational_broker_for_canje():
     result = classify_yapo_listing(_ad())
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "CORREDOR_PROBABLE"
     assert result["commercial_route"] == "CANJE_POTENCIAL"
     assert result["requires_review"] is True
     assert "PROFILE_DIVERSE_PROPERTY_ADS" in result["classification_rule_ids"]
@@ -40,7 +40,7 @@ def test_owner_claim_with_multiple_ads_keeps_conflict_for_review():
     ad = _ad()
     ad["listing_advertiser_type"] = "Propietario"
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "INCIERTO"
     assert result["owner_evidence"]
     assert result["requires_review"] is True
 
@@ -76,7 +76,7 @@ def test_repeated_brokerage_cues_retained_under_operational_rule():
     ads[0]["commercial_text_cues"] = ["corretaje"]
     ads[1]["commercial_text_cues"] = ["corredor"]
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "CORREDOR_PROBABLE"
     assert result["evidence_strength"] == "MEDIA"
     assert "PROFILE_REPEATED_BROKERAGE_CUES" in result["classification_rule_ids"]
 
@@ -221,7 +221,7 @@ def test_targeted_audit_uses_existing_batch_without_network_or_mutation(monkeypa
     summary, rows = audit_uncertain_profiles.audit_profiles(records)
     assert records == old
     assert summary["uncertain_records"] == 1
-    assert summary["transitions"] == [{"before": "INCIERTO", "after": "CORREDOR_SEGURO", "count": 1}]
+    assert summary["transitions"] == [{"before": "INCIERTO", "after": "CORREDOR_PROBABLE", "count": 1}]
     assert rows[0]["human_label"] == ""
     assert summary["mongo_writes"] == 0
 
@@ -244,7 +244,7 @@ def test_profile_audit_compares_all_states_and_merges_only_verified_live_rows():
         merged_live_summary={"profile_metrics": {"profile_requests_attempted": 2, "profile_requests_skipped_after_block": 48}},
     )
     assert summary["classification_counts_before"]["INCIERTO"] == 1
-    assert summary["classification_counts_after"]["CORREDOR_SEGURO"] == 1
+    assert summary["classification_counts_after"]["CORREDOR_PROBABLE"] == 1
     assert summary["changed_record_count"] == 1
     assert summary["merge_live_evidence_rows"] == 1
     assert summary["profile_metrics"]["profile_requests_skipped_after_block"] == 48
@@ -314,10 +314,10 @@ def test_saved_pilot_audit_uses_only_supplied_mongo_history_and_reports_filter_c
         [record], publisher_history_by_profile={"12345": history},
         publisher_history_metrics={"status": "completed_read_only_find", "profiles": 1, "writes": 0},
     )
-    assert rows[0]["after"] == "CORREDOR_SEGURO"
+    assert rows[0]["after"] == "CORREDOR_PROBABLE"
     assert rows[0]["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
     assert summary["classification_counts_by_filter_before"]["3_TITLE_DESCRIPTION_AND_CONTEXT"]["INCIERTO"] == 1
-    assert summary["classification_counts_by_filter_after"]["1_MULTIPLE_PUBLISHER_ADS"]["CORREDOR_SEGURO"] == 1
+    assert summary["classification_counts_by_filter_after"]["1_MULTIPLE_PUBLISHER_ADS"]["CORREDOR_PROBABLE"] == 1
     assert summary["publisher_history_metrics"]["writes"] == 0
 
 
@@ -327,7 +327,7 @@ def test_two_ads_in_same_commune_are_sufficient_for_operational_rule():
     rows[1]["comuna"] = rows[0]["comuna"]
     ad["publisher_profile_context"]["observed_listings"] = rows
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "CORREDOR_PROBABLE"
     assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
     assert result["commercial_route"] == "CANJE_POTENCIAL"
     assert result["confidence"] is None
@@ -352,7 +352,7 @@ def test_verified_seller_rail_is_sufficient_without_profile_page():
         },
     }
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "CORREDOR_PROBABLE"
     assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
     ad["publisher_more_ads"]["publisher_name"] = "Otra Persona"
     assert classify_yapo_listing(ad)["state"] == "INCIERTO"
@@ -375,7 +375,7 @@ def test_history_identifies_multiple_distinct_properties_without_live_profile():
         }],
     }
     result = classify_yapo_listing(ad)
-    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["state"] == "CORREDOR_PROBABLE"
     assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
     assert result["commercial_route"] == "CANJE_POTENCIAL"
 

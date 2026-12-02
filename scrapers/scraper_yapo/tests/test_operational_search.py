@@ -75,6 +75,9 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def existing_listing_ids(self, ids):
+            written_ids = {str(row["listing_id"]) for row in writes}
+            return written_ids & {str(value) for value in ids}
     monkeypatch.setattr(operational, "MongoStore", Store)
     def fake_search(search, config, **kwargs):
         assert search.max_pages is None and search.max_listings is None
@@ -99,6 +102,8 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
     assert len(writes) == (0 if dry_run else 3)
     assert len(validated) == 3
     assert all(row["manual_review_required"] for row in writes + validated)
+    assert result["write_reconciliation"]["status"] == ("not_applicable_dry_run" if dry_run else "confirmed")
+    assert result["write_reconciliation"]["confirmed"] == (0 if dry_run else 3)
 
 
 def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
@@ -117,6 +122,9 @@ def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def existing_listing_ids(self, ids):
+            written_ids = {str(row["listing_id"]) for row in writes}
+            return written_ids & {str(value) for value in ids}
     monkeypatch.setattr(operational, "MongoStore", Store)
     def incomplete_search(search, config, **kwargs):
         row = {"listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
@@ -152,6 +160,9 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def existing_listing_ids(self, ids):
+            written_ids = {str(row["listing_id"]) for row in writes}
+            return written_ids & {str(value) for value in ids}
     monkeypatch.setattr(operational, "MongoStore", Store)
     def complete_search(search, config, **kwargs):
         for listing_id, filter_status in (("12345678", "PASA"), ("22345678", "FUERA_DE_FILTRO")):
@@ -172,6 +183,53 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
     assert result["persistence"]["outside_filter"] == 1
     assert result["persistence"]["writes"] == 1
     assert result["operational_complete"]
+    assert result["write_reconciliation"]["confirmed"] == 1
+
+
+def test_write_readback_mismatch_prevents_operational_completion(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import proxy_manager
+    config = SimpleNamespace(mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion")
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    writes = []
+
+    class Store:
+        def __init__(self, config):
+            pass
+        def _sanitize_payload(self, payload):
+            return payload
+        def _yapo_identity_query(self, payload):
+            return {}
+        def upsert_listing(self, payload):
+            writes.append(payload)
+            return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
+        def existing_listing_ids(self, ids):
+            return set()
+
+    monkeypatch.setattr(operational, "MongoStore", Store)
+
+    def complete_search(search, config, **kwargs):
+        kwargs["record_callback"]({
+            "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+            "html_validation_status": "OK", "classification": {"state": "INCIERTO"},
+            "filter_status": "PASA", "title": "Casa", "description": "Casa luminosa",
+            "comuna": "Maipú", "html_path": "cached.html",
+        }, "final")
+        return {
+            "pagination_complete": True, "listing_selection_complete": True,
+            "search_filters_verified": True, "mongo_dedup_verified": True,
+            "detail_processing_complete": True, "records_selected_for_processing": 1,
+            "ads_discovered_unique": 1, "qa_verdict": "PASSED_QA",
+            "publisher_history_metrics": {"status": "read_only", "profiles": 1},
+            "uf_conversion_fresh": True, "uf_refresh_status": "SII_OFFICIAL",
+        }
+
+    monkeypatch.setattr(operational, "run_search", complete_search)
+    result = operational.run_operational_search(_search(tmp_path), config, dry_run=False)
+    assert len(writes) == 1
+    assert result["write_reconciliation"]["status"] == "mismatch"
+    assert result["write_reconciliation"]["missing"] == 1
+    assert result["operational_complete"] is False
 
 
 def test_mongo_existing_ids_are_yapo_scoped_and_match_integer_ids():
@@ -210,6 +268,11 @@ def test_mongo_identity_query_matches_id_or_legacy_url():
     assert "canonical_url" in query_text
     assert "source_url" in query_text
     assert "yapo" in query_text
+    identity_or = query["$and"][0]["$or"]
+    assert len(identity_or) > 1
+    assert all(isinstance(clause, dict) for clause in identity_or)
+    portal_or = query["$and"][1]["$or"]
+    assert all(isinstance(clause, dict) for clause in portal_or)
 
 
 def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
@@ -304,6 +367,9 @@ def test_partial_verified_records_are_retained_without_marking_batch_complete(mo
             return payload
         def _yapo_identity_query(self, payload):
             return {}
+        def existing_listing_ids(self, ids):
+            written_ids = {str(row["listing_id"]) for row in writes}
+            return written_ids & {str(value) for value in ids}
         def upsert_listing(self, payload):
             writes.append(payload)
             return {"upserted_id": "new"}
@@ -331,3 +397,34 @@ def test_partial_verified_records_are_retained_without_marking_batch_complete(mo
     assert result["persistence_gate"]["partial_write_allowed"]
     assert len(writes) == (0 if dry_run else 1)
     assert all(row["manual_review_required"] and row["operational_batch_incomplete"] for row in writes)
+
+
+def test_operational_forwards_progress_and_cooperative_stop(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import proxy_manager
+    config = SimpleNamespace(mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion")
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    stop_file = tmp_path / "stop.flag"
+    stop_file.write_text("stop", encoding="utf-8")
+    events = []
+
+    def stopped_search(search, config, **kwargs):
+        assert kwargs["should_stop"]()
+        kwargs["progress_callback"]({"phase": "discovery", "pages_visited": 1})
+        return {
+            "pagination_complete": False, "pagination_cause": "stopped_by_user",
+            "stopped_by_user": True, "listing_selection_complete": True,
+            "search_filters_verified": True, "mongo_dedup_verified": True,
+            "detail_processing_complete": False, "records_selected_for_processing": 0,
+            "ads_discovered_unique": 0,
+        }
+
+    monkeypatch.setattr(operational, "run_search", stopped_search)
+    result = operational.run_operational_search(
+        _search(tmp_path), config, dry_run=True, stop_file=stop_file,
+        progress_callback=events.append,
+    )
+    assert result["stopped_by_user"] is True
+    assert events[0] == {"phase": "discovery", "pages_visited": 1}
+    assert events[-1]["phase"] == "persistence"
+    assert events[-1]["mongo_saved"] == 0

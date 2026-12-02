@@ -463,6 +463,7 @@ def enrich_batch_publisher_profiles(
         "profile_requests_attempted": attempted,
         "profile_requests_failed": failed,
         "profile_requests_skipped_after_block": skipped_after_block,
+        "stopped_on_profile_block": stop_after_block,
         "profile_pages_observed": looked_up,
         "profile_limit": maximum,
         "profiles_with_complete_enumeration": sum(

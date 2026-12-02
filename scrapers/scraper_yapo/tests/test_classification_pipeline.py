@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import pytest
 from scrapers.scraper_yapo import classification_pipeline as pipeline
 
 from scrapers.scraper_yapo.classification_pipeline import (
@@ -62,6 +63,7 @@ def test_saved_yapo_listing_33216485_closing_signature_and_more_ads_are_determin
 
     result = classify_with_routing(extracted, max_calls=0, max_budget_usd=0)
     assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "3_TITLE_DESCRIPTION_AND_CONTEXT"
     assert result["source"] == "publisher_linked_commercial_closing_signature"
     assert result["classification_route"] == "deterministic_only"
     assert result["deepseek_call_executed"] is False
@@ -85,6 +87,7 @@ def test_saved_yapo_listing_33215229_reverse_signature_is_detected_without_profi
     assert extracted["publisher_more_ads"]["distinct_listing_count"] == 7
     result = classify_with_routing(extracted, max_calls=0, max_budget_usd=0)
     assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "3_TITLE_DESCRIPTION_AND_CONTEXT"
     assert result["source"] == "publisher_linked_commercial_closing_signature"
     assert result["classification_route"] == "deterministic_only"
     assert result["deepseek_call_executed"] is False
@@ -234,6 +237,22 @@ def test_properties_name_without_intermediation_is_only_candidate_not_exclusion(
     assert result["contextual_analysis"]["unknown_business_identity_evidence"]
 
 
+@pytest.mark.parametrize("copy", [
+    "Ideal para una familia, patio amplio y buena conectividad.",
+    "Casa familiar luminosa, 3 dormitorios y jardín.",
+])
+def test_family_marketing_copy_is_not_owner_or_representation_evidence(copy):
+    result = classify_yapo_listing({
+        **_confirmed("María Soto"),
+        "listing_id": "12345678",
+        "title": "Casa familiar en Maipú",
+        "description": copy,
+    })
+    assert result["state"] == "INCIERTO"
+    assert result["owner_evidence"] == []
+    assert result["family_or_representative_signals"] == []
+
+
 def test_candidate_requires_explicit_verification_before_catalog_promotion(tmp_path):
     registry = tmp_path / "unknown.json"
     catalog = tmp_path / "brands.json"
@@ -303,6 +322,19 @@ def test_direct_owner_claim_conflicts_with_yapo_agent_tag_and_stays_uncertain():
     assert result["requires_review"] is True
 
 
+def test_confirmed_broker_identity_conflicts_with_owner_advertiser_type_and_stays_uncertain():
+    result = classify_yapo_listing({
+        **_confirmed("Vivaqui Propiedades"),
+        "listing_advertiser_type": "Propietario",
+        "title": "Vendo mi casa en Maipú",
+        "description": "Soy propietario y vendo mi propia casa.",
+    })
+    assert result["state"] == "INCIERTO"
+    assert result["source"] == "contradictory_context"
+    assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
+    assert result["requires_review"] is True
+
+
 def test_real_yapo_owner_signoff_with_profile_professional_is_owner_probable():
     result = classify_yapo_listing({
         **_confirmed("Alejandro"),
@@ -315,7 +347,7 @@ def test_real_yapo_owner_signoff_with_profile_professional_is_owner_probable():
     assert any(item["rule_id"] == "OWNER_SIGNOFF_ATTESTS_OWNERSHIP" for item in result["owner_evidence"])
 
 
-def test_real_yapo_corredor_prefix_survives_conflicting_owner_badge_as_probable():
+def test_real_yapo_corredor_prefix_with_conflicting_owner_badge_stays_uncertain():
     result = classify_yapo_listing({
         **_confirmed("Corredor - Jorge Carreño"),
         "listing_id": "25980296",
@@ -323,7 +355,7 @@ def test_real_yapo_corredor_prefix_survives_conflicting_owner_badge_as_probable(
         "listing_advertiser_type": "Propietario",
         "description": "Agente inmobiliario vende la casa. Propiedades Carreño.",
     })
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "INCIERTO"
     assert any(item["rule_id"] == "LISTING_ADVERTISER_OWNER_TYPE" for item in result["owner_evidence"])
     assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
     assert result["requires_review"] is True
@@ -339,7 +371,7 @@ def test_real_yapo_corredora_signature_linked_to_publisher_is_probable():
     assert "BROKER_DESCRIPTION_EXPLICIT_ROLE_SIGNATURE" in result["classification_rule_ids"]
 
 
-def test_real_yapo_unknown_company_and_commission_are_probable_with_owner_conflict():
+def test_real_yapo_unknown_company_and_commission_with_owner_tag_stays_uncertain():
     result = classify_yapo_listing({
         **_confirmed("Muriel Angela Garcia Albornoz"),
         "listing_id": "25899595",
@@ -350,7 +382,7 @@ def test_real_yapo_unknown_company_and_commission_are_probable_with_owner_confli
             "Interesados contactar: TRIUNFO PROPIEDADES"
         ),
     })
-    assert result["state"] == "CORREDOR_PROBABLE"
+    assert result["state"] == "INCIERTO"
     assert any(item["rule_id"] == "BROKER_DESCRIPTION_COMPANY_FEE_SIGNATURE" for item in result["broker_evidence"])
     assert any(item["rule_id"] == "CONFLICT_OWNER_AND_BROKER_SIGNALS" for item in result["contradictions"])
     assert result["requires_review"] is True
@@ -372,6 +404,7 @@ def test_real_profile_broker_evidence_correlates_only_by_exact_yapo_profile_id()
     source = {
         **_confirmed("SAULING CHIONG ABE"),
         "listing_id": "32306422",
+        "title": "Casa con jardín", "comuna": "Pudahuel",
         "seller_profile_id": "13736569",
         "listing_advertiser_type": "Agente",
         "description": "Contacto SAULING CHIONG ABE. Corredora de Propiedades.",
@@ -379,6 +412,7 @@ def test_real_profile_broker_evidence_correlates_only_by_exact_yapo_profile_id()
     same_profile = {
         **_confirmed("SAULING CHIONG ABE"),
         "listing_id": "33208287",
+        "title": "Casa amplia", "comuna": "Maipú",
         "seller_profile_id": "13736569",
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
@@ -391,15 +425,19 @@ def test_real_profile_broker_evidence_correlates_only_by_exact_yapo_profile_id()
     results = classify_yapo_batch([source, same_profile, unrelated])
     assert results[0]["state"] == "CORREDOR_PROBABLE"
     assert results[1]["state"] == "CORREDOR_PROBABLE"
-    assert results[1]["profile_corroboration"]["source_listing_id"] == "32306422"
+    assert results[1]["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert set(results[1]["observed_publisher_listing_ids"]) == {"32306422", "33208287"}
     assert results[1]["requires_review"] is True
+    assert results[1]["confidence"] is None
+    assert results[1]["confidence_type"] == "operational_activity_signal_not_calibrated_probability"
     assert results[2]["state"] == "INCIERTO"
 
 
-def test_yapo_owner_listing_is_not_reclassified_from_sibling_broker_signal():
+def test_yapo_owner_listing_keeps_owner_evidence_under_multiple_ads_policy():
     source = {
         **_confirmed("SAULING CHIONG ABE"),
         "listing_id": "32306422",
+        "title": "Casa con jardín", "comuna": "Pudahuel",
         "seller_profile_id": "13736569",
         "listing_advertiser_type": "Agente",
         "description": "Contacto SAULING CHIONG ABE. Corredora de Propiedades.",
@@ -407,18 +445,43 @@ def test_yapo_owner_listing_is_not_reclassified_from_sibling_broker_signal():
     owner_tag_sibling = {
         **_confirmed("SAULING CHIONG ABE"),
         "listing_id": "33208287",
+        "title": "Casa amplia", "comuna": "Maipú",
         "seller_profile_id": "13736569",
         "listing_advertiser_type": "Propietario",
         "description": "Casa amplia en Maipú con 4 dormitorios.",
     }
     result = classify_yapo_batch([source, owner_tag_sibling])[1]
     assert result["state"] == "INCIERTO"
+    assert result["owner_evidence"]
+    assert result["requires_review"] is True
+    assert result["commercial_route"] == "REVISION"
+    assert result["exclude_from_assignment"] is True
+
+
+def test_multiple_profile_ads_do_not_override_an_explicit_owner_declaration():
+    owner = {
+        **_confirmed("María Torres"),
+        "listing_id": "33208287", "title": "Casa propia en Maipú", "comuna": "Maipú",
+        "seller_profile_id": "13736569",
+        "description": "Vendo mi propia casa. Soy la dueña.",
+    }
+    another = {
+        **_confirmed("María Torres"),
+        "listing_id": "33208288", "title": "Departamento en arriendo", "comuna": "Pudahuel",
+        "seller_profile_id": "13736569",
+        "description": "Departamento en arriendo, contactar para coordinar visita.",
+    }
+    result = classify_yapo_batch([owner, another])[0]
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert result["classification_filter"] == "1_MULTIPLE_PUBLISHER_ADS"
+    assert any(item["rule_id"] == "OWNER_FIRST_PERSON_SELLS_OWN_HOME" for item in result["owner_evidence"])
 
 
 def test_contact_channel_text_is_not_misread_as_a_different_named_contact():
     for description in (
         "Casa en venta. Contactar via whatsapp.",
         "Casa en venta. Contacto al fono.",
+        "Casa en venta. Contactarse para agendar visita.",
     ):
         result = classify_yapo_listing({
             **_confirmed("Yasna Valdivia"),

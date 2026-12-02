@@ -223,12 +223,19 @@ class SearchConfig:
     surface_max_m2: Decimal | int | str | None = None
     max_pages: int | None = None
     max_listings: int | None = None
+    candidate_pool_size: int | None = None
     output_dir: str = ""
     batch_id: str = ""
     live: bool = False
+    detail_filters: dict[str, Any] = field(default_factory=dict)
     region_slug: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        try:
+            from .detail_filters import normalize_filters
+        except ImportError:  # direct module execution
+            from detail_filters import normalize_filters
+        object.__setattr__(self, "detail_filters", normalize_filters(self.detail_filters))
         region_slug = normalize_region_slug(self.region)
         communes = _commune_values(self.communes)
         operation_key = normalize_commune_slug(self.operation) or ""
@@ -290,6 +297,13 @@ class SearchConfig:
             raise SearchConfigurationError("--max-pages debe ser al menos 1.")
         if self.max_listings is not None and self.max_listings < 1:
             raise SearchConfigurationError("--max-listings debe ser al menos 1.")
+        if self.candidate_pool_size is not None and self.candidate_pool_size < 1:
+            raise SearchConfigurationError("--candidate-pool-size debe ser al menos 1.")
+        if (
+            self.candidate_pool_size is not None and self.max_listings is not None
+            and self.candidate_pool_size < self.max_listings
+        ):
+            raise SearchConfigurationError("El pool de candidatos debe ser igual o mayor que --max-listings.")
         batch_id = str(self.batch_id or "").strip()
         if batch_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", batch_id):
             raise SearchConfigurationError("El identificador del lote solo admite letras, números, guion y guion bajo.")
@@ -355,9 +369,11 @@ class SearchConfig:
             "bathrooms_max": _fmt(self.bathrooms_max),
             "surface_min_m2": _fmt(self.surface_min_m2),
             "surface_max_m2": _fmt(self.surface_max_m2),
+            "detail_filters": self.detail_filters,
             "filter_tokens": list(self.filter_tokens()),
             "max_pages": self.max_pages,
             "max_listings": self.max_listings,
+            "candidate_pool_size": self.candidate_pool_size,
             "output_dir": str(Path(self.output_dir).expanduser()) if self.output_dir else "",
             "batch_id": self.batch_id,
             "mode": "live_read_only" if self.live else "offline_simulation",

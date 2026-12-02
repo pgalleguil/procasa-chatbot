@@ -38,6 +38,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--superficie-max-m2")
     parser.add_argument("--max-pages", type=int, help="Límite de páginas; si corta resultados, la corrida queda incompleta")
     parser.add_argument("--max-listings", type=int, help="Límite de anuncios conservados; la paginación continúa hasta el final o --max-pages y el informe marca la selección como truncada")
+    parser.add_argument("--candidate-pool-size", type=int,
+                        help="Tamaño de candidatos que se revisan en Mongo antes de seleccionar --max-listings")
+    parser.add_argument("--include-existing", action="store_true",
+                        help="Procesa también coincidencias históricas para una auditoría; MongoDB se consulta en modo solo lectura")
     parser.add_argument("--output-dir", default="", help="Carpeta de reportes; por defecto scrapers/scraper_yapo/reports/general_search")
     parser.add_argument("--batch-id", default="", help="Identificador corto del lote")
     parser.add_argument("--uf-valor-clp", help="Valor CLP por UF para comparar anuncios en moneda distinta")
@@ -70,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
             surface_max_m2=args.superficie_max_m2,
             max_pages=args.max_pages,
             max_listings=args.max_listings,
+            candidate_pool_size=args.candidate_pool_size,
             output_dir=args.output_dir,
             batch_id=args.batch_id,
             live=args.live,
@@ -87,10 +92,16 @@ def main(argv: list[str] | None = None) -> int:
         config.uf_fecha = args.uf_fecha
     if args.uf_fuente:
         config.uf_source = args.uf_fuente
-    result = run_search(search, config)
+    result = run_search(search, config, include_existing=True) if args.include_existing else run_search(search, config)
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-    complete_live_result = not search.live or bool(result.get("commercial_result_available"))
-    return 0 if not result.get("errors_or_blocks") and complete_live_result else 2
+    errors = list(result.get("errors_or_blocks") or [])
+    completed_audit_with_removed = bool(result.get("controlled_sample_complete")) and all(
+        str(error).startswith("listing_invalid_or_removed:") for error in errors
+    )
+    complete_live_result = not search.live or bool(
+        result.get("commercial_result_available") or completed_audit_with_removed
+    )
+    return 0 if (not errors or completed_audit_with_removed) and complete_live_result else 2
 
 
 if __name__ == "__main__":  # pragma: no cover

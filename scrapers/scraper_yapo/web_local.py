@@ -1,0 +1,326 @@
+"""Local loopback-only web launcher for PROCASA Yapo. No third-party web dependencies."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .search_config import SearchConfig, PROPERTY_CATEGORIES
+
+ROOT = Path(__file__).resolve().parents[2]
+UI = Path(__file__).with_name("web_ui")
+LOCAL = Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "PROCASA" / "Yapo"
+REPORTS = LOCAL / "reports" / "operational_search"
+HISTORY = LOCAL / "web_history.json"
+EVENT_PREFIX = "YAPO_PROGRESS "
+BATCH = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+SAFE_EVENT = {"stage", "pages", "found", "total", "done", "proxy_requests",
+              "classification_total", "classification_done", "classes", "storage_total",
+              "writes", "inserted", "matched", "modified", "complete", "blocked",
+              "block_reason", "pending", "outside", "removed", "dry_run",
+              "scope_index", "scope_count", "scope_page", "scope_total",
+              "deepseek_calls", "deepseek_cache_hits", "deepseek_errors",
+              "deepseek_prompt_tokens", "deepseek_completion_tokens",
+              "deepseek_cached_prompt_tokens", "deepseek_cached_completion_tokens",
+              "deepseek_actual_cost_usd", "deepseek_new_cost_usd", "deepseek_cached_cost_usd", "deepseek_reserved_usd",
+              "deepseek_max_calls", "deepseek_max_budget_usd"}
+
+
+def parse_request(body):
+    if not isinstance(body, dict):
+        raise ValueError("Solicitud inválida.")
+    allowed = {"region", "communes", "operation", "property_type", "currency",
+               "price_min", "price_max", "detail_filters", "dry_run", "resume",
+               "batch_id", "authorized", "use_ai", "ai_max_calls", "ai_max_budget_usd"}
+    if set(body) - allowed:
+        raise ValueError("Parámetros no permitidos.")
+    communes = body.get("communes")
+    if not isinstance(communes, list) or not 1 <= len(communes) <= 60 or any(not isinstance(c, str) or not c.strip() or len(c) > 80 for c in communes):
+        raise ValueError("Selecciona al menos una comuna válida.")
+    if body.get("authorized") is not True:
+        raise ValueError("Confirma acceso autorizado al portal.")
+    if type(body.get("dry_run")) is not bool or type(body.get("resume", False)) is not bool:
+        raise ValueError("Modo de ejecución inválido.")
+    use_ai = body.get("use_ai", False)
+    if type(use_ai) is not bool:
+        raise ValueError("Opción de IA inválida.")
+    ai_max_calls = body.get("ai_max_calls", 0)
+    ai_max_budget_usd = body.get("ai_max_budget_usd", 0)
+    if isinstance(ai_max_budget_usd, bool):
+        raise ValueError("El presupuesto IA debe ser numérico.")
+    if type(ai_max_calls) is not int or not 0 <= ai_max_calls <= 187:
+        raise ValueError("El límite de llamadas IA debe estar entre 0 y 187.")
+    try:
+        ai_max_budget_usd = float(ai_max_budget_usd)
+    except (TypeError, ValueError):
+        raise ValueError("El presupuesto IA debe ser numérico.") from None
+    if not 0 <= ai_max_budget_usd <= 3.74:
+        raise ValueError("El presupuesto IA debe estar entre USD 0 y USD 3,74.")
+    if use_ai and (ai_max_calls < 1 or ai_max_budget_usd <= 0):
+        raise ValueError("La IA requiere límites positivos de llamadas y presupuesto.")
+    from .detail_filters import normalize_filters
+    detail_filters = normalize_filters(body.get("detail_filters", {}))
+    rooms = detail_filters.get("bedrooms", [None, None])
+    search = SearchConfig(region=body.get("region") or "Región Metropolitana",
+                          communes=tuple(communes), operation=body.get("operation") or "",
+                          property_type=body.get("property_type") or "",
+                          price_currency=body.get("currency") or None,
+                          price_min=body.get("price_min") or None,
+                          price_max=body.get("price_max") or None,
+                          bedrooms_min=rooms[0], bedrooms_max=rooms[1] if rooms[0] is not None else None,
+                          detail_filters=detail_filters, live=True)
+    resume = body.get("resume", False)
+    batch = body.get("batch_id") if resume else datetime.now().strftime("yapo_%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
+    if not isinstance(batch, str) or not BATCH.fullmatch(batch):
+        raise ValueError("ID de lote inválido.")
+    return search, batch, resume, body["dry_run"], use_ai, ai_max_calls, ai_max_budget_usd
+
+
+def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max_calls=0, ai_max_budget_usd=0):
+    if not BATCH.fullmatch(batch):
+        raise ValueError("ID inválido.")
+    cmd = [sys.executable, "-u", "-m", "scrapers.scraper_yapo.run_operational_search",
+           "--region", search.region, "--operacion", search.operation, "--tipo", search.property_type,
+           "--batch-id", batch, "--output-dir", str(REPORTS), "--progress-json",
+           "--stop-file", str(stop_path), "--detail-filters-json", json.dumps(search.detail_filters, ensure_ascii=False)]
+    for commune in search.communes:
+        cmd += ["--comuna", commune]
+    if search.price_currency:
+        cmd += ["--moneda", search.price_currency]
+    if search.price_min is not None:
+        cmd += ["--precio-min", str(search.price_min)]
+    if search.price_max is not None:
+        cmd += ["--precio-max", str(search.price_max)]
+    if search.bedrooms_min is not None:
+        cmd += ["--dormitorios-min", str(search.bedrooms_min)]
+    if search.bedrooms_max is not None:
+        cmd += ["--dormitorios-max", str(search.bedrooms_max)]
+    if dry:
+        cmd.append("--dry-run")
+    if resume:
+        cmd.append("--resume")
+    if use_ai:
+        cmd += ["--use-ai", "--ai-max-calls", str(ai_max_calls),
+                "--ai-max-budget-usd", str(ai_max_budget_usd)]
+    return cmd
+
+
+class Jobs:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = {"status": "idle"}
+        self.process = None
+        self.stop_path = None
+        self.history = []
+        try:
+            rows = json.loads(HISTORY.read_text(encoding="utf-8"))
+            if isinstance(rows, list):
+                self.history = rows[-100:]
+        except (OSError, ValueError):
+            pass
+
+    def snapshot(self):
+        with self.lock:
+            state = dict(self.state)
+            now = time.time()
+            if state.get("started"):
+                state["elapsed"] = max(0, (state.get("ended") or now) - state["started"])
+            if state.get("stage_started"):
+                state["stage_elapsed"] = max(0, (state.get("ended") or now) - state["stage_started"])
+            return state
+
+    def start(self, body):
+        search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd = parse_request(body)
+        with self.lock:
+            if self.process is not None and self.process.poll() is None:
+                raise ValueError("Ya existe una ejecución activa.")
+            if resume:
+                previous = next((item for item in reversed(self.history) if item.get("batch_id") == batch), None)
+                if not previous or previous.get("status") not in {"incomplete", "stopped", "failed"}:
+                    raise ValueError("Selecciona un lote incompleto del historial.")
+                if previous.get("blocked") and body.get("authorized") is not True:
+                    raise ValueError("El acceso debe estar restablecido antes de reanudar.")
+                if not (REPORTS / ("yapo_operational_" + batch + "_manifest.json")).is_file():
+                    raise ValueError("No existe el manifiesto local del lote.")
+            REPORTS.mkdir(parents=True, exist_ok=True)
+            self.stop_path = REPORTS / ("yapo_operational_" + batch + ".stop")
+            self.stop_path.unlink(missing_ok=True)
+            cmd = build_command(search, batch, resume, dry, self.stop_path,
+                                use_ai=use_ai, ai_max_calls=ai_max_calls,
+                                ai_max_budget_usd=ai_max_budget_usd)
+            self.state = {"status": "running", "stage": "starting", "batch_id": batch,
+                          "dry_run": dry, "started": time.time(), "stage_started": time.time(),
+                          "filters": {k: v for k, v in body.items() if k not in {"authorized", "resume", "batch_id"}},
+                          "pages": 0, "found": 0, "done": 0, "writes": 0, "classes": {},
+                          "last_event": time.time(), "stop_requested": False}
+            try:
+                self.process = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                                                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                                errors="replace", env={**os.environ, "PYTHONUTF8": "1"})
+            except OSError:
+                self.state.update(status="failed", ended=time.time(), error="No se pudo iniciar Python.")
+                raise ValueError("No se pudo iniciar el motor.") from None
+            process = self.process
+            threading.Thread(target=self._read, args=(process,), daemon=True).start()
+            return self.snapshot()
+
+    def _read(self, process):
+        try:
+            for line in process.stdout:
+                if not line.startswith(EVENT_PREFIX):
+                    # Raw logs may contain credentials or property details.
+                    continue
+                try:
+                    event = json.loads(line[len(EVENT_PREFIX):])
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                with self.lock:
+                    if process is not self.process:
+                        return
+                    update = {k: v for k, v in event.items() if k in SAFE_EVENT}
+                    if update.get("stage") != self.state.get("stage"):
+                        self.state["stage_started"] = time.time()
+                    self.state.update(update, last_event=time.time())
+            code = process.wait()
+        finally:
+            with self.lock:
+                if process is not self.process:
+                    return
+                code = process.poll()
+                if code == 0 and self.state.get("complete"):
+                    status = "complete"
+                elif code == 130 or self.state.get("stage") == "stopped":
+                    status = "stopped"
+                elif code == 2:
+                    status = "incomplete"
+                else:
+                    status = "failed"
+                self.state.update(status=status, return_code=code, ended=time.time())
+                self.history.append(dict(self.state))
+                self.history = self.history[-100:]
+                try:
+                    LOCAL.mkdir(parents=True, exist_ok=True)
+                    tmp = HISTORY.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(self.history, ensure_ascii=False, default=str), encoding="utf-8")
+                    tmp.replace(HISTORY)
+                except OSError:
+                    self.state["history_error"] = "No se pudo guardar historial local."
+
+    def stop(self):
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                return self.snapshot()
+            self.stop_path.touch()
+            self.state["stop_requested"] = True
+            return self.snapshot()
+
+
+def handler(jobs, token, port):
+    origin = "http://127.0.0.1:" + str(port)
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def response(self, status, body, mime="application/json; charset=utf-8"):
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def valid_host(self):
+            return self.headers.get("Host") == "127.0.0.1:" + str(port)
+
+        def authorized(self):
+            return self.valid_host() and secrets.compare_digest(self.headers.get("X-Local-Token", ""), token)
+
+        def do_GET(self):
+            if not self.valid_host():
+                return self.response(403, {"error": "Host no autorizado."})
+            path = urlsplit(self.path).path
+            if path == "/":
+                data = (UI / "index.html").read_text(encoding="utf-8").replace("__LOCAL_TOKEN__", token)
+                return self.response(200, data.encode("utf-8"), "text/html; charset=utf-8")
+            if path in {"/app.css", "/app.js"}:
+                mime = "text/css" if path.endswith(".css") else "application/javascript"
+                return self.response(200, (UI / path[1:]).read_bytes(), mime + "; charset=utf-8")
+            if not self.authorized():
+                return self.response(403, {"error": "Sesión local inválida."})
+            if path == "/api/status":
+                return self.response(200, jobs.snapshot())
+            if path == "/api/history":
+                with jobs.lock:
+                    return self.response(200, list(reversed(jobs.history)))
+            if path == "/api/options":
+                from .config import AppConfig
+                cfg = AppConfig()
+                return self.response(200, {
+                    "property_types": PROPERTY_CATEGORIES, "local_path": str(LOCAL),
+                    "deepseek_configured": bool(cfg.deepseek_api_key),
+                    "ai_max_calls": 187, "ai_max_budget_usd": 3.74,
+                })
+            return self.response(404, {"error": "Ruta desconocida."})
+
+        def do_POST(self):
+            if not self.authorized() or self.headers.get("Origin") != origin:
+                return self.response(403, {"error": "Origen no autorizado."})
+            path = urlsplit(self.path).path
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= size <= 32768:
+                    raise ValueError("Solicitud demasiado grande.")
+                body = json.loads(self.rfile.read(size) or b"{}")
+                if path == "/api/start":
+                    return self.response(200, jobs.start(body))
+                if path == "/api/stop":
+                    return self.response(200, jobs.stop())
+                return self.response(404, {"error": "Ruta desconocida."})
+            except (ValueError, TypeError, KeyError) as exc:
+                return self.response(400, {"error": str(exc)})
+            except OSError:
+                return self.response(500, {"error": "Error de almacenamiento local."})
+    return Handler
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1024 <= args.port <= 65535:
+        parser.error("Puerto inválido.")
+    jobs = Jobs()
+    url = "http://127.0.0.1:" + str(args.port)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(jobs, secrets.token_urlsafe(32), args.port)) as server:
+        print("PROCASA | Scraper local: " + url, flush=True)
+        if not args.no_browser:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            jobs.stop()
+            if jobs.process and jobs.process.poll() is None:
+                jobs.process.wait()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

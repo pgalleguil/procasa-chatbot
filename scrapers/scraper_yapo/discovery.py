@@ -663,6 +663,9 @@ def discover_listing_urls(
     config: AppConfig | None = None,
     proxy_manager: ProxyManager | None = None,
     page_filter_validator: Callable[[str, str], dict[str, Any]] | None = None,
+    force_refresh: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[dict]:
     config = config or AppConfig()
     config.ensure_layout()
@@ -673,10 +676,27 @@ def discover_listing_urls(
     target_norm = {_norm_commune(value) for value in (target_communes or []) if value}
     report = report if report is not None else {}
     report.update({"pages": [], "pagination_complete": True, "pagination_cause": "", "errors": [], "proxy_requests": 0, "request_attempts": 0, "successful_downloads": 0, "cache_responses": 0, "pagination_requests": [], "selection_truncated": False, "selection_dropped_count": 0})
+
+    def emit_page_progress(status: str = "") -> None:
+        if progress_callback is None:
+            return
+        page = report["pages"][-1] if report["pages"] else {}
+        try:
+            progress_callback({
+                "phase": "discovery",
+                "pages_visited": len(report["pages"]),
+                "properties_discovered": len(discovered),
+                "page_status": status or str(page.get("status") or ""),
+                "errors": len(report.get("errors") or []),
+            })
+        except Exception:
+            # Progress reporting must never change scraper behavior.
+            pass
+
     if not start_urls:
         start_urls = build_default_start_urls(config)
 
-    for start_url in start_urls:
+    for scope_index, start_url in enumerate(start_urls, 1):
         current_url = _normalize_url(start_url)
         if urlparse(current_url).hostname not in {"www.yapo.cl", "yapo.cl"}:
             report["pagination_complete"] = False
@@ -688,6 +708,12 @@ def discover_listing_urls(
         browser_navigator: _YapoClientPagination | None = None
         pending_browser_page: dict[str, Any] | None = None
         while True:
+            if should_stop is not None and should_stop():
+                report["pagination_complete"] = False
+                report["pagination_cause"] = "stopped_by_user"
+                report["stopped_by_user"] = True
+                emit_page_progress("stopped_by_user")
+                break
             if current_url in visited_page_urls and pending_browser_page is None:
                 report["pagination_complete"] = False
                 report["pagination_cause"] = "pagination_url_cycle"
@@ -725,15 +751,19 @@ def discover_listing_urls(
             else:
                 try:
                     cache_exists = html_path_for_url(current_url, config, batch_id=batch_id).exists()
-                    if not cache_exists and proxy_manager.has_proxies():
+                    if (force_refresh or not cache_exists) and proxy_manager.has_proxies():
                         report["request_attempts"] += 1
-                    download = download_html(current_url, config, proxy_manager, batch_id=batch_id)
+                    if force_refresh:
+                        download = download_html(current_url, config, proxy_manager, batch_id=batch_id, force_refresh=True)
+                    else:
+                        download = download_html(current_url, config, proxy_manager, batch_id=batch_id)
                 except Exception as exc:
                     message = str(exc)
                     report["pages"].append({"page_number": page_number, "url": current_url, "status": "blocked" if "BLOCKED" in message else "error", "listing_count": None, "duplicate_count": None, "error": message})
                     report["errors"].append(message)
                     report["pagination_complete"] = False
                     report["pagination_cause"] = "blocked_or_download_error"
+                    emit_page_progress(str(report["pages"][-1]["status"]))
                     break
             if download.fetch_source == "cache":
                 report["cache_responses"] += 1
@@ -753,6 +783,7 @@ def discover_listing_urls(
                     "validation": validation["status"],
                     "validation_reason": validation["reason"],
                 })
+                emit_page_progress(str(report["pages"][-1]["status"]))
                 report["pagination_complete"] = False
                 report["pagination_cause"] = f"html_{validation['status'].lower()}"
                 break
@@ -776,6 +807,7 @@ def discover_listing_urls(
                         "validation": validation["status"],
                         "filter_validation": filter_validation,
                     })
+                    emit_page_progress("filter_unverified")
                     report["pagination_complete"] = False
                     report["pagination_cause"] = "search_filter_verification_failed"
                     report["errors"].append(str(filter_validation.get("reason") or "search_filter_verification_failed"))
@@ -803,6 +835,18 @@ def discover_listing_urls(
                 discovered.append({**discovery_record, "url": url, "source_search_url": start_url, "source_page_url": current_url, "page_number": page_number, "discovered_at": _utcnow(), "batch_id": batch_id})
                 page_new += 1
             report["pages"].append({"page_number": page_number, "url": current_url, "status": "complete" if page_records else "empty", "listing_count": len(page_records), "duplicate_count": duplicate_count, "new_count": page_new, "anchors_total": anchors_total, "filter_validation": filter_validation, "html_path": str(download.html_path), "selection_truncated": bool(report["selection_truncated"])})
+            emit_page_progress(str(report["pages"][-1]["status"]))
+            if progress_callback:
+                _, known_total, _ = _pagination_metadata(BeautifulSoup(download.html, "html.parser"), download.html)
+                progress_callback({
+                    "phase": "discovery", "stage": "discovery",
+                    "pages": len(report["pages"]), "pages_visited": len(report["pages"]),
+                    "found": len(discovered), "properties_discovered": len(discovered),
+                    "proxy_requests": report["proxy_requests"],
+                    "scope_index": scope_index, "scope_count": len(start_urls),
+                    "scope_page": page_number,
+                    "scope_total": known_total if known_total and known_total >= page_number else None,
+                })
             next_url, terminal_verified, evidence = _pagination_state(download.html, current_url)
             report["pages"][-1]["pagination_evidence"] = evidence
             if next_url:
@@ -870,6 +914,9 @@ def discover_listing_urls(
             break
         if browser_navigator is not None:
             browser_navigator.close()
+        # Never start another commune after an incomplete or blocked scope.
+        if not report["pagination_complete"]:
+            break
     if not report["pagination_cause"]:
         report["pagination_cause"] = "verified_end"
     return discovered

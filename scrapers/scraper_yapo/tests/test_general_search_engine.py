@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -159,12 +160,12 @@ def test_h_clp_listing_converts_to_uf_only_with_fresh_documented_rate(tmp_path):
         "price": "$ 140.000.000 CLP", "price_value": "140000000", "price_currency": "CLP",
     }
     fresh = pilot.validate_listing_filters(
-        search, listing, extracted, uf_value_clp=40000, uf_date="2026-11-03",
+        search, listing, extracted, uf_value_clp=40000, uf_date="2026-11-03", today=date(2026, 11, 3),
     )
     assert fresh["status"] == "PASA"
     assert fresh["checks"]["price"]["conversion"] == "CLP_to_UF_using_uf_40000_on_2026-11-03"
     stale = pilot.validate_listing_filters(
-        search, listing, extracted, uf_value_clp=40000, uf_date="2026-07-14",
+        search, listing, extracted, uf_value_clp=40000, uf_date="2026-07-14", today=date(2026, 11, 3),
     )
     assert stale["status"] == "PENDIENTE_VALIDACION"
 
@@ -353,6 +354,12 @@ def test_j_repeat_search_uses_read_only_database_dedup_and_keeps_full_descriptio
 
     schema_validation = _validate(first_records[0])
     assert first["new_ads"] == 1
+    # INCIERTO belongs to a commercial review pool, never the assignment queue.
+    assert first["commercial_candidate_count"] == 1
+    assert first["manual_review_count"] == 1
+    assert first["owner_probable_count"] == 0
+    assert first["assignment_ready_count"] == 0
+    assert first["commercial_candidate_semantics"] == "owner_or_uncertain_for_review_not_assignment"
     assert len(first_records[0]["description"]) > 1000
     assert first_records[0]["description"].endswith("detalles de la propiedad. ")
     assert first_records[0]["schema_version"] == "yapo_propiedades_v1"
@@ -404,3 +411,86 @@ def test_general_cli_returns_failure_for_incomplete_live_result(tmp_path, monkey
     ])
     assert code == 2
     assert json.loads(capsys.readouterr().out)["commercial_result_available"] is False
+
+
+def test_general_cli_accepts_complete_controlled_sample_with_removed_ads(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        "scrapers.scraper_yapo.ejecutar_busqueda.run_search",
+        lambda *_args, **_kwargs: {
+            "errors_or_blocks": ["listing_invalid_or_removed:12345678:LISTING_REMOVED"],
+            "commercial_result_available": False,
+            "controlled_sample_complete": True,
+        },
+    )
+    code = main([
+        "--region", "Región Metropolitana", "--comuna", "Maipú",
+        "--operacion", "venta", "--tipo", "casa",
+        "--precio-min", "3000", "--precio-max", "6000", "--moneda", "UF",
+        "--max-listings", "1", "--include-existing", "--output-dir", str(tmp_path), "--live",
+    ])
+    assert code == 0
+    assert "LISTING_REMOVED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "fresh_status,fresh_availability,expected_stage",
+    [
+        ("OK", "ACTIVO", "processed"),
+        ("LISTING_REMOVED", "DESACTIVADO", "ad_removed"),
+        ("LISTING_REMOVED", "NO_VERIFICADO", "needs_rescrape"),
+        ("BLOCKED", "NO_VERIFICADO", "needs_rescrape"),
+    ],
+)
+def test_live_discovery_rechecks_cached_removal(
+    tmp_path, monkeypatch, fresh_status, fresh_availability, expected_stage,
+):
+    search = _search(tmp_path, batch="cached-removal-conflict")
+    listing = {
+        "url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-apartamentos/depto/12345678",
+        "listing_id": "12345678", "discovery_comuna": "Pudahuel",
+        "source_search_url": search.start_urls()[0][0], "page_number": 1,
+    }
+    _install_live_mocks(monkeypatch, tmp_path, rows=[listing])
+
+    class Store:
+        def __init__(self, _config): pass
+        def existing_listing_ids(self, _ids): return set()
+        def existing_listing_urls(self, _urls): return set()
+
+    monkeypatch.setattr(pilot, "MongoStore", Store)
+    monkeypatch.setattr(pilot, "find_valid_cached_html_path", lambda *_a, **_k: tmp_path / "old.html")
+    calls = []
+
+    def download(url, *_args, force_refresh=False, **_kwargs):
+        calls.append(force_refresh)
+        return SimpleNamespace(
+            url=url, html="fresh" if force_refresh else "old",
+            status_code=200, fetch_source="requests_proxy" if force_refresh else "cache",
+            html_path=tmp_path / "detail.html",
+            blocked=force_refresh and fresh_status == "BLOCKED",
+            proxy_provider="flashproxy" if force_refresh else "cache",
+        )
+
+    monkeypatch.setattr(pilot, "download_html", download)
+    monkeypatch.setattr(pilot, "validate_html", lambda html: {
+        "status": fresh_status if html == "fresh" else "LISTING_REMOVED",
+        "reason": "fixture",
+    })
+    monkeypatch.setattr(pilot, "assess_yapo_availability", lambda html, **_kwargs: {
+        "availability_status": fresh_availability if html == "fresh" else "NO_VERIFICADO",
+        "availability_checked_at": "2026-11-30T15:00:00+00:00" if html == "fresh" else "",
+        "availability_source": "flashproxy" if html == "fresh" else "cache",
+        "availability_evidence": ["fixture"],
+    })
+    result = pilot.run_search(search, _config(tmp_path))
+    record = json.loads(Path(result["records_json"]).read_text(encoding="utf-8"))[0]
+    assert calls == [False, True]
+    assert result["cached_removal_rechecks"] == 1
+    assert record["scrape_stage"] == expected_stage
+    if expected_stage == "ad_removed":
+        assert record["classification"]["state"] == "AD_REMOVED"
+    else:
+        assert (record.get("classification") or {}).get("state") != "AD_REMOVED"
+    if fresh_status == "LISTING_REMOVED" and fresh_availability == "NO_VERIFICADO":
+        assert record["needs_rescrape"] is True
+        assert any(error.startswith("listing_removed_unverified:") for error in result["errors_or_blocks"])

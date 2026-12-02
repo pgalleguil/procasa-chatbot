@@ -203,7 +203,7 @@ def classify_with_deepseek(
     if not config.deepseek_enabled:
         return None
     if "pro" in config.deepseek_model.lower():
-        raise RuntimeError("Modelo DeepSeek Pro no permitido. Usar deepseek-v4-flash.")
+        raise RuntimeError("Modelo DeepSeek Pro no permitido. Usar deepseek-flash.")
     if not config.deepseek_api_key:
         return None
     if requests is None:

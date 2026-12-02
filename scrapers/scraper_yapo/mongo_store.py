@@ -32,6 +32,67 @@ except Exception:  # pragma: no cover
     MongoClient = None  # type: ignore
 
 
+_YAPO_COMPACT_DROP_FIELDS = {
+    "html", "raw_html", "details", "body_text", "body_text_excerpt", "raw_attributes",
+    "attributes", "publisher_history", "classification_previous", "classification_evidence",
+    "classification_debug", "publisher_identity_candidates", "description_sources",
+    "description_summary", "source_url", "source_page_url", "source_search_url", "discovery_title",
+    "discovery_seller", "discovery_commune_evidence", "filter_validation", "html_path",
+    "html_source_path", "image_urls", "enlaces_fotos", "main_image_url",
+}
+
+
+def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep CRM-facing fields and evidence; remove parser duplicates and cache artifacts."""
+    payload = dict(record)
+    if str(payload.get("source_portal") or payload.get("origen") or "yapo").casefold() != "yapo":
+        return payload
+    details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
+    context = payload.get("publisher_profile_context") or details.get("publisher_profile_context")
+    if isinstance(context, dict):
+        payload["publisher_profile_context"] = {
+            key: context[key] for key in (
+                "seller_profile_id", "status", "reason", "observed_listing_count", "distinct_listing_count",
+                "profile_enumeration_complete", "profile_observed_at", "local_batch_distinct_listing_count",
+                "observed_communes", "observed_operations", "observed_property_types",
+            ) if key in context
+        }
+    history = payload.get("publisher_history") or details.get("publisher_history")
+    if isinstance(history, list) and history:
+        payload["publisher_history_summary"] = {
+            "observed_records": len(history),
+            "distinct_listing_ids": len({str(row.get("listing_id") or "") for row in history if isinstance(row, dict) and row.get("listing_id")}),
+            "communes": sorted({str(row.get("comuna") or "") for row in history if isinstance(row, dict) and row.get("comuna")})[:30],
+            "operations": sorted({str(row.get("operation") or row.get("operacion") or "") for row in history if isinstance(row, dict) and (row.get("operation") or row.get("operacion"))}),
+            "property_types": sorted({str(row.get("property_type") or row.get("tipo_propiedad") or "") for row in history if isinstance(row, dict) and (row.get("property_type") or row.get("tipo_propiedad"))}),
+        }
+    more_ads = payload.get("publisher_more_ads") or details.get("publisher_more_ads")
+    if isinstance(more_ads, dict):
+        ids = more_ads.get("real_estate_listing_ids") or more_ads.get("listing_ids") or []
+        payload["publisher_more_ads"] = {
+            key: more_ads[key] for key in ("status", "publisher_name", "observed_listing_count", "profile_url") if key in more_ads
+        }
+        payload["publisher_more_ads"]["real_estate_listing_count"] = len(set(str(value) for value in ids if value))
+    provenance = payload.get("publisher_field_provenance") or details.get("publisher_field_provenance")
+    if isinstance(provenance, dict):
+        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "listing_advertiser") if key in provenance}
+        if keep:
+            payload["publisher_field_provenance"] = keep
+    for key in _YAPO_COMPACT_DROP_FIELDS:
+        payload.pop(key, None)
+    classification = payload.get("classification") if isinstance(payload.get("classification"), dict) else {}
+    images = payload.get("images") or []
+    if isinstance(images, str):
+        images = [images]
+    if classification.get("state") == "INCIERTO" and isinstance(images, list) and images:
+        first = images[0]
+        photo = first if isinstance(first, str) else next((first.get(k) for k in ("url", "src", "image_url") if first.get(k)), "") if isinstance(first, dict) else ""
+        payload["images"] = [photo] if isinstance(photo, str) and photo.startswith("https://") else []
+    else:
+        payload["images"] = []
+    return payload
+
+
 @dataclass(slots=True)
 class MongoStore:
     config: AppConfig
@@ -104,6 +165,57 @@ class MongoStore:
             "rule": "count_alone_never_classifies",
         }
 
+    def publisher_history_batch(self, profile_ids: list[str], window_days: int = 90) -> dict[str, list[dict[str, Any]]]:
+        """Read-only, bounded history of exact Yapo IDs; do not reuse predicted labels as proof."""
+        ids = sorted({str(value).strip() for value in profile_ids if str(value).strip().isdigit()})
+        result: dict[str, list[dict[str, Any]]] = {value: [] for value in ids}
+        if not ids:
+            return result
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=max(1, min(window_days, 90)))
+        projection = {
+            "_id": 0, "seller_profile_id": 1, "listing_id": 1,
+            "title": 1, "comuna": 1, "comuna_slug": 1, "operation": 1,
+            "operacion": 1, "property_type": 1, "tipo_propiedad": 1,
+            "direccion_exacta": 1, "processed_at": 1, "html_validation_status": 1,
+            "source_portal": 1, "origen": 1,
+        }
+        for offset in range(0, len(ids), 100):
+            chunk = ids[offset:offset + 100]
+            cursor = self.collection().find({
+                "seller_profile_id": {"$in": chunk},
+                "$or": [{"source_portal": "yapo"}, {"origen": "yapo"}],
+                "html_validation_status": "OK",
+            }, projection).limit(10000)
+            for doc in cursor:
+                profile_id = str(doc.get("seller_profile_id") or "")
+                ad_id = str(doc.get("listing_id") or "")
+                if profile_id not in result or not ad_id.isdigit():
+                    continue
+                stamp = doc.get("processed_at")
+                try:
+                    observed = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                    if observed.tzinfo is None:
+                        observed = observed.replace(tzinfo=timezone.utc)
+                    observed = observed.astimezone(timezone.utc)
+                except (ValueError, TypeError):
+                    continue
+                if not cutoff <= observed <= now + timedelta(minutes=5):
+                    continue
+                rows = result[profile_id]
+                if len(rows) >= 100 or any(row["listing_id"] == ad_id for row in rows):
+                    continue
+                rows.append({
+                    "listing_id": ad_id, "seller_profile_id": profile_id,
+                    "title": str(doc.get("title") or ""),
+                    "comuna": str(doc.get("comuna_slug") or doc.get("comuna") or ""),
+                    "operation": str(doc.get("operation") or doc.get("operacion") or ""),
+                    "property_type": str(doc.get("property_type") or doc.get("tipo_propiedad") or ""),
+                    "direccion_exacta": str(doc.get("direccion_exacta") or ""),
+                    "observed_at": observed.isoformat(),
+                })
+        return result
+
     def _sanitize_payload(self, record: dict[str, Any]) -> dict[str, Any]:
         payload = dict(record)
         payload.pop("html", None)
@@ -123,7 +235,11 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        classification.setdefault("classifier_version", "yapo-deterministic-v6")
+        try:
+            from .classification_pipeline import CLASSIFIER_VERSION
+        except ImportError:  # direct script execution
+            from classification_pipeline import CLASSIFIER_VERSION
+        classification.setdefault("classifier_version", CLASSIFIER_VERSION)
         classification.setdefault("deepseek_status", "disabled")
         classification.setdefault("deepseek_call_executed", False)
         canonical_state = {
@@ -181,39 +297,95 @@ class MongoStore:
             reasons.add("yapo_owner_probability_state_conflict")
             classification["assignment_block_reasons"] = sorted(reasons)
             payload["classification"] = classification
-        return payload
+        if payload.get("operational_collection_hold") is True:
+            payload["assignment_ready"] = False
+            payload["exclude_from_assignment"] = True
+            reasons = sorted(set([*(payload["classification"].get("assignment_block_reasons") or []),
+                                  "yapo_operational_collection_hold"]))
+            payload["assignment_block_reasons"] = reasons
+            payload["classification"]["assignment_ready"] = False
+            payload["classification"]["exclude_from_assignment"] = True
+            payload["classification"]["assignment_block_reasons"] = reasons
+        return compact_yapo_payload(payload)
+
+    @staticmethod
+    def _yapo_portal_query() -> dict[str, Any]:
+        return {"$or": [
+            {"origen": "yapo"}, {"source_portal": "yapo"},
+            {"url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
+            {"source_url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
+            {"canonical_url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
+        ]}
 
     @staticmethod
     def _yapo_identity_query(record: dict[str, Any]) -> dict[str, Any]:
-        """Match a Yapo listing only when both its ID and portal are proven."""
-        url = MongoStore.normalize_listing_url(str(record.get("canonical_url") or record.get("url") or ""))
-        if not url:
+        """Match a Yapo listing by its portal-scoped ID or any exact URL alias."""
+        raw_urls = [record.get(key) for key in ("url", "source_url", "canonical_url", "resolved_url")]
+        urls = list(dict.fromkeys(
+            normalized for normalized in (MongoStore.normalize_listing_url(str(value or "")) for value in raw_urls)
+            if normalized
+        ))
+        if not urls:
             raise ValueError("La URL del registro no pertenece a yapo.cl.")
-        listing_id = str(record.get("listing_id") or MongoStore._listing_id_from_url(url)).strip()
-        portal = {"$or": [
-            {"origen": "yapo"}, {"source_portal": "yapo"},
-            {"url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
-            {"canonical_url": {"$regex": r"^https?://(?:www\.)?yapo\.cl/", "$options": "i"}},
-        ]}
+        listing_id = str(record.get("listing_id") or next((
+            MongoStore._listing_id_from_url(url) for url in urls
+            if MongoStore._listing_id_from_url(url)
+        ), "")).strip()
+        identity: list[dict[str, Any]] = []
         if listing_id:
             alternatives: list[Any] = [listing_id]
             if listing_id.isdigit():
                 alternatives.append(int(listing_id))
-            identity = {"listing_id": {"$in": alternatives}}
-        else:
-            identity = {"$or": [{"url": url}, {"canonical_url": url}]}
-        return {"$and": [identity, portal]}
+            identity.append({"listing_id": {"$in": alternatives}})
+
+        exact_candidates: set[str] = set()
+        for url in urls:
+            exact_candidates.add(url)
+            parsed = urlparse(url)
+            path = parsed.path.rstrip("/") or "/"
+            for scheme in ("https", "http"):
+                for host in ("www.yapo.cl", "yapo.cl"):
+                    for slash in ("", "/"):
+                        exact_candidates.add(urlunparse(parsed._replace(
+                            scheme=scheme, netloc=host, path=path + slash,
+                        )))
+        url_fields = ("url", "source_url", "canonical_url")
+        identity.extend([
+            {field: {"$in": sorted(exact_candidates)}} for field in url_fields
+        ])
+        if listing_id:
+            path_pattern = rf"^https?://(?:www\.)?yapo\.cl/(?:[^?#]*/)?{re.escape(listing_id)}(?:\.html)?/?(?:\?[^#]*)?$"
+            identity.extend([
+                {field: {"$regex": path_pattern, "$options": "i"}} for field in url_fields
+            ])
+        if not identity:
+            raise ValueError("No se pudo construir una identidad Yapo verificable.")
+        identity_query = identity[0] if len(identity) == 1 else {"$or": identity}
+        return {"$and": [identity_query, MongoStore._yapo_portal_query()]}
 
     @staticmethod
-    def _human_confirmed_classification(classification: Any) -> bool:
+    def _human_confirmed_classification(classification: Any, document: Any = None) -> bool:
         if not isinstance(classification, dict):
             return False
-        source = str(classification.get("source") or classification.get("confirmed_by") or "").lower()
+        trace = classification.get("trace") if isinstance(classification.get("trace"), dict) else {}
+        review = classification.get("manual_review") if isinstance(classification.get("manual_review"), dict) else {}
+        root_review = document.get("manual_review") if isinstance(document, dict) and isinstance(document.get("manual_review"), dict) else {}
+        source = str(
+            classification.get("source") or classification.get("confirmed_by")
+            or classification.get("decision_source") or classification.get("state_source") or ""
+        ).strip().lower()
         return bool(
             classification.get("human_confirmed") is True
             or classification.get("confirmed_by_human") is True
             or classification.get("manual_confirmation") is True
-            or source in {"human", "manual", "crm_manual", "human_review"}
+            or classification.get("manual_review_approved") is True
+            or trace.get("manual_review_approved") is True
+            or review.get("approved") is True
+            or review.get("confirmed_by_human") is True
+            or root_review.get("approved") is True
+            or root_review.get("confirmed_by_human") is True
+            or source in {"human", "manual", "crm_manual", "human_review", "manual_scope_audit"}
+            or source.startswith(("manual_", "crm_manual_", "human_review_"))
         )
 
     def upsert_listing(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -223,7 +395,12 @@ class MongoStore:
             raise ValueError("El registro no contiene URL.")
         payload = self._sanitize_payload(record)
         query = self._yapo_identity_query({**record, "url": url})
-        existing = collection.find_one(query, {"_id": 1, "created_at": 1, "classification": 1})
+        existing = collection.find_one(query, {
+            "_id": 1, "created_at": 1, "classification": 1,
+            "fecha_publicacion": 1, "fecha_actualizacion": 1,
+            "contact_phone": 1, "contact_email": 1, "manual_review": 1,
+            "contact_whatsapp_url": 1, "manual_review_required": 1,
+        })
         protected = {
             "_id", "created_at", "gestion", "asignacion", "asignaciones", "executive_assignments",
             "assigned_to", "assigned_executive", "historial_gestion", "management_history",
@@ -234,8 +411,33 @@ class MongoStore:
         }
         if existing:
             protected |= {key for key in payload if key.startswith(("gestion_", "asignacion_", "executive_", "crm_"))}
-            if self._human_confirmed_classification(existing.get("classification")):
-                protected.add("classification")
+            if self._human_confirmed_classification(existing.get("classification"), existing):
+                preserved_classification = dict(existing.get("classification") or {})
+                if record.get("operational_collection_hold"):
+                    preserved_classification["assignment_ready"] = False
+                    preserved_classification["exclude_from_assignment"] = True
+                    preserved_classification["assignment_block_reasons"] = sorted(set([
+                        *(preserved_classification.get("assignment_block_reasons") or []),
+                        "yapo_operational_collection_hold",
+                    ]))
+                    payload["classification"] = preserved_classification
+                else:
+                    protected.add("classification")
+                protected.update({
+                    "classification_filter", "commercial_route",
+                    "review_priority", "classification_evidence", "classification_debug",
+                })
+            for date_field in ("fecha_publicacion", "fecha_actualizacion"):
+                if existing.get(date_field) and not payload.get(date_field):
+                    protected.update({
+                        date_field, f"{date_field}_raw", f"{date_field}_source",
+                        f"{date_field}_status", f"{date_field}_evidence",
+                    })
+            for key in ("contact_phone", "contact_email", "contact_whatsapp_url"):
+                if existing.get(key) and not payload.get(key):
+                    protected.add(key)
+                    prefix = key.removesuffix("_url")
+                    protected.update({prefix + "_available", prefix + "_data_available"})
             update = {key: value for key, value in payload.items() if key not in protected}
             result = collection.update_one(query, {"$set": update})
         else:
@@ -256,9 +458,15 @@ class MongoStore:
         clean = list(dict.fromkeys(str(value).strip() for value in listing_ids if str(value).strip()))
         if not clean:
             return set()
+        alternatives: list[Any] = list(clean)
+        alternatives.extend(int(value) for value in clean if value.isdigit())
+        query = {"$and": [
+            {"listing_id": {"$in": list(dict.fromkeys(alternatives))}},
+            self._yapo_portal_query(),
+        ]}
         return {
             str(doc.get("listing_id"))
-            for doc in self.collection().find({"listing_id": {"$in": clean}}, {"listing_id": 1, "_id": 0})
+            for doc in self.collection().find(query, {"listing_id": 1, "_id": 0})
         }
 
     @staticmethod

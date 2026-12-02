@@ -1,0 +1,99 @@
+import pytest
+import json
+import re
+from pathlib import Path
+from scrapers.scraper_yapo.operational_classifier import classify_operational_batch, IDENTITY, MULTIPLE, TEXT, TextAdjudicator
+
+def ad(**kwargs):
+    return {"listing_id":"33236076","seller_profile_id":"13723213","title":"Departamento en Santiago",
+            "description":"Departamento de un dormitorio.", "html_validation_status":"OK",
+            "filter_status":"PASA", "publicador_visible":"Vivaqui Propiedades",
+            "publisher_field_provenance":{"publicador_visible":{"status":"confirmed","relationship":"publisher","source":"listing"}},
+            **kwargs}
+
+def test_vivaqui_identity_wins_and_no_api():
+    row=ad(publisher_more_ads={"status":"extracted","publisher_name":"Vivaqui Propiedades",
+                              "listing_ids":["33236077"],"real_estate_listing_ids":["33236077"]})
+    result=classify_operational_batch([row],adjudicator=lambda _:pytest.fail("IA forbidden for identity match"))[0]
+    assert result["state"]=="CORREDOR_SEGURO"
+    assert result["classification_filter"]==IDENTITY
+    assert result["source"]=="catalog_match"
+    assert not result["deepseek_call_executed"]
+
+def test_name_terms_only_in_confirmed_identity():
+    row=ad(publicador_visible="Casa Urbana")
+    assert classify_operational_batch([row])[0]["classification_filter"]==IDENTITY
+    row=ad(publicador_visible="María Pérez", title="Casa con jardín")
+    assert classify_operational_batch([row])[0]["classification_filter"]==TEXT
+    row=ad(publicador_visible="Casa Urbana",publisher_field_provenance={})
+    assert classify_operational_batch([row])[0]["classification_filter"]==TEXT
+
+def test_attributed_second_ad_excludes_from_owner_capture():
+    row=ad(publicador_visible="María Pérez",publisher_more_ads={"status":"extracted","publisher_name":"María Pérez",
+              "listing_ids":["33236077"],"real_estate_listing_ids":["33236077"]})
+    result=classify_operational_batch([row],adjudicator=lambda _:pytest.fail("IA forbidden for multi-ad rule"))[0]
+    assert result["classification_filter"]==MULTIPLE
+    assert result["state"]=="CORREDOR_SEGURO"
+    assert result["distinct_property_metadata_incomplete"]
+    assert result["requires_review"]
+
+def test_unrelated_ads_do_not_count():
+    row=ad(publicador_visible="María Pérez",publisher_more_ads={"status":"extracted","publisher_name":"Otra persona",
+              "listing_ids":["33236077"],"real_estate_listing_ids":["33236077"]})
+    result=classify_operational_batch([row])[0]
+    assert result["classification_filter"]==TEXT
+    assert result["state"]=="INCIERTO" and result["deepseek_required"]
+
+def test_only_unresolved_text_calls_ia_and_failure_never_confirms_owner():
+    calls=[]
+    def adjudicate(row):
+        calls.append(row["listing_id"])
+        return {"status":"ERROR","executed":True}
+    rows=[ad(),ad(listing_id="33236078",seller_profile_id="99999",publicador_visible="María Pérez", description="Vendo mi departamento.")]
+    results=classify_operational_batch(rows,adjudicator=adjudicate)
+    assert calls==["33236078"]
+    assert results[1]["state"]=="INCIERTO" and results[1]["deepseek_required"]
+
+def test_ia_not_called_for_outside_filter():
+    row=ad(publicador_visible="María Pérez",filter_status="FUERA_DE_FILTRO")
+    result=classify_operational_batch([row],adjudicator=lambda _:pytest.fail("unnecessary IA"))[0]
+    assert result["classification_filter"]==TEXT
+    assert result["state"]=="INCIERTO"
+
+
+def test_family_marketing_is_not_owner_identity_evidence():
+    row=ad(publicador_visible="María Pérez", description="Casa familiar, ideal para una familia.")
+    result=classify_operational_batch([row])[0]
+    assert result["classification_filter"]==TEXT
+    assert result["state"]=="INCIERTO"
+    assert not result.get("owner_evidence")
+
+
+def test_only_active_nonconflicting_registry_identity_is_decisive():
+    row=ad(publicador_visible="María Pérez", broker_registry_match={
+        "available":True,"matched":True,"conflict":False,"entity_type":"BROKER","active":True,
+        "match_type":"EXACT_PROFILE_ID"})
+    result=classify_operational_batch([row])[0]
+    assert result["state"]=="CORREDOR_SEGURO"
+    assert result["classification_filter"]==IDENTITY
+    assert result["source"]=="broker_identity_registry"
+
+    row=ad(publicador_visible="María Pérez", broker_registry_match={
+        "available":True,"matched":True,"conflict":True,"entity_type":"BROKER","active":True})
+    result=classify_operational_batch([row])[0]
+    assert result["classification_filter"]==TEXT
+    assert result["state"]=="INCIERTO"
+
+
+def test_peak_uncached_flash_cost_uses_reported_token_usage():
+    assert TextAdjudicator._peak_uncached_cost({"prompt_tokens":1000,"completion_tokens":500}) == (1000,500,0.0009)
+
+
+def test_uaf_catalog_uses_latest_public_release_without_rut_values():
+    catalog_path=Path(__file__).resolve().parents[1]/"data"/"known_broker_brands.json"
+    catalog=json.loads(catalog_path.read_text(encoding="utf-8"))
+    metadata=catalog["catalog_metadata"]
+    assert metadata["uaf_latest_register_as_of"]=="2026-06-30"
+    assert "al_30.06.2026.xlsx" in metadata["sources"]["uaf"]
+    assert metadata["uaf_business_names_added"]==197
+    assert not any(re.search(r"\b\d{7,}-[\dkK]\b", str(name)) for name in catalog["brands"])

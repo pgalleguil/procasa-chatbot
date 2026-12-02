@@ -71,18 +71,26 @@ def _enrich_property_fields(parsed: dict[str, Any], url: str, uf_valor_clp: floa
     parsed["comuna"] = get_attr("comuna", "ubicacion", "localizacion", "ciudad") or parsed.get("discovery_comuna", "")
     parsed["region"] = get_attr("region")
     
-    parsed["fecha_publicacion_raw"] = get_attr("publicado", "fecha")
-    parsed["fecha_publicacion"] = "" # TODO map DD/MM/YYYY to YYYY-MM-DD
-    if parsed["fecha_publicacion_raw"]:
-        m = re.search(r'(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})', parsed["fecha_publicacion_raw"])
-        if m:
-            parsed["fecha_publicacion"] = f"{m.group(3)}-{m.group(2).zfill(2)}-{m.group(1).zfill(2)}"
+    # Never confuse update, construction, or scraping dates with publication.
+    from scrapers.scraper_yapo.publication_date import normalize_publication_date, normalize_update_date
+    candidates = list(parsed.get("publication_date_candidates") or [])
+    for label, value in attrs.items():
+        key = unicodedata.normalize("NFKD", str(label)).encode("ascii", "ignore").decode("ascii").lower().strip()
+        if key in {"publicado", "publicado el", "fecha de publicacion", "fecha publicacion", "publicacion", "fecha de publicado"}:
+            candidates.append({"raw": str(value), "source": "listing_attribute:" + key})
+    parsed.update(normalize_publication_date(candidates))
+    update_candidates = list(parsed.get("update_date_candidates") or [])
+    for label, value in attrs.items():
+        key = unicodedata.normalize("NFKD", str(label)).encode("ascii", "ignore").decode("ascii").lower().strip()
+        if key in {"actualizado", "actualizada", "actualizado el", "actualizada el", "fecha de actualizacion", "ultima actualizacion"}:
+            update_candidates.append({"raw": str(value), "source": "listing_attribute:" + key})
+    parsed.update(normalize_update_date(update_candidates))
 
     parsed["dormitorios"] = parse_int(get_attr("dormitorio", "habitación", "habitacion"))
     parsed["banos"] = parse_int(get_attr("baño", "bano"))
     parsed["estacionamientos"] = parse_int(get_attr("estacionamiento"))
-    parsed["m2_construidos"] = parse_float(get_attr("superficie construida", "m2 construido", "m² construido", "útil"))
-    parsed["m2_totales"] = parse_float(get_attr("superficie total", "m2 total", "m² total", "terreno"))
+    parsed["m2_construidos"] = parse_float(get_attr("superficie construida", "m2 construido", "m² construido", "útil", "área construida", "área útil"))
+    parsed["m2_totales"] = parse_float(get_attr("superficie total", "m2 total", "m² total", "terreno", "área total"))
     parsed["gastos_comunes"] = parse_int(get_attr("gasto común", "gastos comunes"))
     parsed["direccion_exacta"] = get_attr("dirección", "direccion exact")
 

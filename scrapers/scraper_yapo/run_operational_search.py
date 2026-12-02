@@ -1,0 +1,391 @@
+"""Exhaustive filtered Yapo collection; production writes are explicit by choosing this command."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import AppConfig
+from .mongo_store import MongoStore
+from .pilot import run_search
+from .search_config import SearchConfig
+
+
+def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
+                           resume: bool = False,
+                           stop_file: Path | None = None,
+                           progress_callback: Callable[[dict[str, Any]], None] | None = None,
+                           use_ai: bool = False,
+                           ai_max_calls: int | None = None,
+                           ai_max_budget_usd: float | None = None) -> dict[str, Any]:
+    if not search.live or any(value is not None for value in (
+        search.max_pages, search.max_listings, search.candidate_pool_size,
+    )):
+        raise ValueError("La ejecución operativa exige todas las páginas y todos los anuncios, sin cuotas.")
+    if not config.mongo_uri:
+        raise RuntimeError("MONGO_URI requerido.")
+    if (config.mongo_db, config.mongo_collection) != ("URLS", "propiedades_captacion"):
+        raise RuntimeError("Destino incorrecto: configura MONGO_DB=URLS y CAPTACION_COLLECTION_NAME=propiedades_captacion.")
+    from dataclasses import replace
+    from .proxy_manager import ProxyManager
+    proxy = ProxyManager.from_config(config)
+    if not proxy.has_proxies() or proxy.provider != "flashproxy":
+        raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    # Keep runtime artifacts outside the source checkout by default on Windows.
+    # Explicit external paths remain supported, including the historical cache.
+    import os
+    from .config import HTML_DUMPS_DIR, REPORTS_DIR
+    local_root = Path(os.getenv("LOCALAPPDATA") or (Path.home() / ".local" / "share")) / "PROCASA" / "Yapo"
+    if hasattr(config, "html_dumps_dir") and Path(config.html_dumps_dir) == HTML_DUMPS_DIR:
+        config.html_dumps_dir = local_root / "html_dumps"
+    if hasattr(config, "reports_dir") and Path(config.reports_dir) == REPORTS_DIR:
+        config.reports_dir = local_root / "reports"
+    batch = search.batch_id or config.generate_batch_id()
+    out = Path(search.output_dir or config.reports_dir / "operational_search")
+    out.mkdir(parents=True, exist_ok=True)
+    search = replace(search, batch_id=batch, output_dir=str(out))
+    journal = out / f"yapo_operational_{batch}_checkpoint.jsonl"
+    from .local_recovery import load_verified_records, scope_key
+    manifest = out / f"yapo_operational_{batch}_manifest.json"
+    recovered = {}
+    if resume:
+        if not manifest.is_file() or not journal.is_file():
+            raise RuntimeError("No existe un checkpoint con manifiesto para reanudar.")
+        if json.loads(manifest.read_text(encoding="utf-8")).get("scope") != scope_key(search):
+            raise RuntimeError("Los filtros no coinciden con el lote guardado.")
+        recovered = load_verified_records(journal)
+    elif manifest.exists() or journal.exists():
+        raise RuntimeError("El lote ya existe; usa --resume tras confirmar acceso autorizado o un ID nuevo.")
+    manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
+    store = MongoStore(config)
+    counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
+              "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
+              "final_records": 0, "staged_candidates": 0, "dry_run_candidates": 0}
+    errors: list[dict[str, str]] = []
+    staged_payloads: list[dict[str, Any]] = []
+    written_listing_ids: list[str] = []
+
+    detail_done = 0
+    classification_counts: dict[str, int] = {}
+    def progress(event):
+        if progress_callback:
+            progress_callback(event)
+
+    def checkpoint(record: dict[str, Any], phase: str) -> None:
+        nonlocal detail_done
+        # Persist local recovery evidence before touching Mongo. Do not write
+        # preliminary classification: the batch correlation is not finished.
+        with journal.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
+        if phase != "final":
+            detail_done += 1
+            progress({"phase": "processing", "stage": "details", "done": detail_done,
+                      "total": summary.get("records_selected_for_processing", 0)})
+            return
+        counts["final_records"] += 1
+        state = (record.get("classification") or {}).get("state") or "PENDIENTE"
+        classification_counts[state] = classification_counts.get(state, 0) + 1
+        progress({"stage": "classification", "classification_done": counts["final_records"], "classes": dict(classification_counts)})
+        classification = record.get("classification") or {}
+        if classification.get("state") == "AD_REMOVED" or record.get("scrape_stage") == "ad_removed":
+            if record.get("html_validation_status") == "LISTING_REMOVED" and not record.get("needs_rescrape"):
+                counts["removed"] += 1
+            else:
+                counts["pending"] += 1
+            return
+        if record.get("html_validation_status") != "OK" or record.get("needs_rescrape"):
+            counts["pending"] += 1
+            return
+        filter_status = str(record.get("filter_status") or "")
+        if filter_status == "FUERA_DE_FILTRO":
+            counts["outside_filter"] += 1
+            return
+        if filter_status != "PASA":
+            counts["pending"] += 1
+            return
+        payload = dict(record)
+        # Storage is separate from distribution: new records remain held
+        # for review until the CRM release workflow has been validated.
+        payload["operational_collection_hold"] = True
+        payload["manual_review_required"] = True
+        payload["mongo_write_executed"] = False
+        payload = store._sanitize_payload(payload)
+        store._yapo_identity_query(payload)
+        staged_payloads.append(payload)
+        counts["staged_candidates"] += 1
+        if dry_run:
+            counts["dry_run_candidates"] += 1
+
+    from .operational_classifier import TextAdjudicator
+    if use_ai:
+        config.deepseek_enabled = True
+        if ai_max_calls is not None:
+            config.deepseek_max_calls_per_session = int(ai_max_calls)
+        if ai_max_budget_usd is not None:
+            config.deepseek_max_budget_usd_per_session = float(ai_max_budget_usd)
+        if not 1 <= int(config.deepseek_max_calls_per_session) <= 187:
+            raise ValueError("IA requiere un límite explícito de 1 a 187 llamadas por sesión.")
+        if not 0 < float(config.deepseek_max_budget_usd_per_session) <= 3.74:
+            raise ValueError("IA requiere presupuesto explícito mayor a 0 y máximo USD 3,74.")
+        if not config.deepseek_api_key:
+            raise ValueError("La API de DeepSeek no está configurada.")
+    adjudicator = TextAdjudicator(config, on_update=progress) if use_ai else None
+    # The checkpoint callback runs while run_search is still active, before it
+    # has produced its final summary. Keep an empty summary available so early
+    # progress events cannot fail with an unbound local.
+    summary: dict[str, Any] = {}
+    try:
+        summary = run_search(
+            search, config, include_existing=True, prioritize_new_with_control=False,
+            balance_page_depth=False, verify_current_availability=True,
+            fresh_detail_only=True, record_callback=checkpoint,
+            should_stop=(lambda: stop_file is not None and stop_file.exists()),
+            operational_priority=True, adjudicator=adjudicator,
+            **({"resume_records": recovered} if resume else {}),
+            **({"progress_callback": progress} if progress_callback else {}),
+        )
+    except Exception as exc:
+        summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
+                   "operational_error_type": type(exc).__name__}
+    summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
+    summary["resume_requested"] = resume
+    summary["text_ia_enabled"] = use_ai
+    summary["text_ia_calls"] = adjudicator.calls if adjudicator else 0
+    summary["text_ia_cache_hits"] = adjudicator.cache_hits if adjudicator else 0
+    summary["text_ia_errors"] = adjudicator.errors if adjudicator else 0
+    summary["text_ia_prompt_tokens"] = adjudicator.prompt_tokens if adjudicator else 0
+    summary["text_ia_completion_tokens"] = adjudicator.completion_tokens if adjudicator else 0
+    summary["text_ia_estimated_actual_cost_usd_peak_uncached"] = round(adjudicator.estimated_actual_usd, 8) if adjudicator else 0
+    summary["text_ia_cached_prompt_tokens"] = adjudicator.cached_prompt_tokens if adjudicator else 0
+    summary["text_ia_cached_completion_tokens"] = adjudicator.cached_completion_tokens if adjudicator else 0
+    summary["text_ia_cached_estimated_cost_usd_peak_uncached"] = round(adjudicator.cached_estimated_usd, 8) if adjudicator else 0
+    summary["text_ia_budget_reserved_usd"] = round(adjudicator.reserved_usd, 4) if adjudicator else 0
+    summary["text_ia_call_limit"] = adjudicator.max_calls if adjudicator else 0
+    summary["text_ia_budget_limit_usd"] = adjudicator.max_budget if adjudicator else 0
+    summary["resume_eligible_records"] = len(recovered)
+
+    expected = int(summary.get("ads_discovered_unique") or 0)
+    accounted = counts["staged_candidates"] + counts["removed"] + counts["outside_filter"] + counts["pending"]
+    counts["unaccounted"] = max(0, expected - accounted)
+    history = summary.get("publisher_history_metrics") or {}
+    history_verified = not int(history.get("profiles") or 0) or history.get("status") == "read_only"
+    ignored_removed_errors = lambda error: (
+        str(error).startswith("listing_invalid_or_removed:")
+        and str(error).endswith(":LISTING_REMOVED")
+    )
+    blocking_errors = [error for error in (summary.get("errors_or_blocks") or []) if not ignored_removed_errors(error)]
+    if search.price_currency == "UF" and (search.price_min is not None or search.price_max is not None):
+        uf_verified = bool(summary.get("uf_conversion_fresh")) and summary.get("uf_refresh_status") == "SII_OFFICIAL"
+    else:
+        uf_verified = True
+    ready_for_persistence = bool(
+        summary.get("pagination_complete") and summary.get("listing_selection_complete")
+        and summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
+        and summary.get("detail_processing_complete") and not summary.get("stopped_on_portal_block")
+        and not blocking_errors and history_verified and uf_verified
+        and not counts["pending"] and counts["unaccounted"] == 0
+        and counts["final_records"] == expected
+        and summary.get("records_selected_for_processing") == expected
+        and accounted == expected
+        and (not expected or summary.get("qa_verdict") == "PASSED_QA")
+    )
+    summary["persistence_gate"] = {
+        "ready": ready_for_persistence,
+        "expected_discovered": expected,
+        "final_records": counts["final_records"],
+        "accounted_records": accounted,
+        "publisher_history_verified": history_verified,
+        "uf_verified": uf_verified,
+        "qa_verdict": summary.get("qa_verdict"),
+        "blocking_error_count": len(blocking_errors),
+        "reason": "complete_verified_batch" if ready_for_persistence else "incomplete_or_unverified_batch_no_writes",
+    }
+
+    # Full QA is a run-completion gate, not a reason to lose verified records.
+    # Partial writes retain a review hold. No failed or unknown detail is written.
+    partial_write_allowed = bool(
+        summary.get("search_filters_verified") and summary.get("mongo_dedup_verified")
+        and uf_verified and not summary.get("operational_error_type")
+    )
+    summary["persistence_gate"]["partial_write_allowed"] = partial_write_allowed
+    if not ready_for_persistence:
+        summary["persistence_gate"]["reason"] = (
+            "incomplete_batch_verified_records_only" if partial_write_allowed
+            else "incomplete_or_unverified_batch_no_writes"
+        )
+    progress({"stage": "storage", "storage_total": len(staged_payloads) if not dry_run else 0, "writes": 0, "inserted": 0, "matched": 0})
+    if (ready_for_persistence or partial_write_allowed) and not dry_run:
+        for payload in staged_payloads:
+            try:
+                if not ready_for_persistence and not (
+                    payload.get("availability_status") == "ACTIVO"
+                    and payload.get("availability_checked_at")
+                    and payload.get("classification", {}).get("state") in {
+                        "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
+                    }
+                    and str(payload.get("listing_id") or "").isdigit()
+                    and payload.get("title")
+                    and payload.get("description")
+                    and payload.get("comuna")
+                    and payload.get("html_path")
+                    and payload.get("quality_score") is not None
+                    and float(payload["quality_score"]) >= 75
+                ):
+                    counts["partial_rejected"] = counts.get("partial_rejected", 0) + 1
+                    continue
+                payload["mongo_write_executed"] = True
+                payload["operational_batch_incomplete"] = not ready_for_persistence
+                result = store.upsert_listing(payload)
+                with journal.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"phase": "persisted", "listing_id": payload.get("listing_id"),
+                                             "partial_batch": not ready_for_persistence}, ensure_ascii=False) + "\n")
+                counts["writes"] += 1
+                counts["inserted"] += int(result.get("upserted_id") is not None)
+                counts["matched"] += int(result.get("matched_count") or 0)
+                counts["modified"] += int(result.get("modified_count") or 0)
+                written_listing_ids.append(str(payload.get("listing_id") or ""))
+                progress({
+                    "phase": "persistence", "stage": "storage",
+                    "mongo_saved": counts["writes"], "writes": counts["writes"],
+                    "mongo_inserted": counts["inserted"], "inserted": counts["inserted"],
+                    "mongo_matched": counts["matched"], "matched": counts["matched"],
+                    "mongo_modified": counts["modified"], "modified": counts["modified"],
+                    "processed": counts["final_records"], "total": expected,
+                    "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+                })
+            except Exception as exc:
+                counts["write_errors"] += 1
+                errors.append({"listing_id": str(payload.get("listing_id") or ""), "error_type": type(exc).__name__})
+                break
+
+    reconciliation = {
+        "status": "not_applicable_dry_run" if dry_run else "not_applicable_no_writes",
+        "requested": 0, "confirmed": 0, "missing": 0, "duplicate_write_ids": 0,
+    }
+    if not dry_run and written_listing_ids:
+        unique_written_ids = sorted(set(written_listing_ids))
+        reconciliation.update({
+            "requested": len(unique_written_ids),
+            "duplicate_write_ids": len(written_listing_ids) - len(unique_written_ids),
+        })
+        try:
+            persisted_ids = {str(value) for value in store.existing_listing_ids(unique_written_ids)}
+            reconciliation["confirmed"] = len(set(unique_written_ids) & persisted_ids)
+            reconciliation["missing"] = len(set(unique_written_ids) - persisted_ids)
+            reconciliation["status"] = "confirmed" if reconciliation["missing"] == 0 else "mismatch"
+        except Exception as exc:
+            reconciliation["status"] = "readback_error"
+            reconciliation["error_type"] = type(exc).__name__
+    summary["write_reconciliation"] = reconciliation
+
+    summary["mongo_writes"] = counts["writes"]
+    summary["persistence"] = counts
+    summary["persistence_errors"] = errors
+    if progress_callback is not None:
+        try:
+            progress_callback({
+                "phase": "persistence",
+                "mongo_saved": counts["writes"],
+                "mongo_inserted": counts["inserted"],
+                "mongo_matched": counts["matched"],
+                "mongo_modified": counts["modified"],
+                "processed": counts["final_records"],
+                "total": expected,
+                "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+                "stopped_by_user": bool(summary.get("stopped_by_user")),
+            })
+        except Exception:
+            pass
+    summary["checkpoint_path"] = str(journal)
+    reconciliation_complete = bool(
+        dry_run or not counts["writes"] or reconciliation.get("status") == "confirmed"
+    )
+    summary["operational_complete"] = bool(
+        ready_for_persistence and not counts["write_errors"]
+        and reconciliation_complete
+        and (dry_run or counts["writes"] + counts["removed"] + counts["outside_filter"] == expected)
+    )
+    path = out / f"yapo_operational_{batch}_summary.json"
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    end_stage = "stopped" if summary.get("stopped_by_user") else "finished"
+    progress({"phase": "persistence", "stage": end_stage, "complete": summary["operational_complete"],
+              "blocked": bool(summary.get("stopped_on_portal_block")),
+              "block_reason": summary.get("portal_block_reason") or "",
+              "pages": summary.get("pages_visited", 0), "found": expected,
+              "mongo_saved": counts["writes"], "mongo_inserted": counts["inserted"],
+              "mongo_matched": counts["matched"], "mongo_modified": counts["modified"],
+              "processed": counts["final_records"], "total": expected,
+              "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
+              "stopped_by_user": bool(summary.get("stopped_by_user")),
+              "writes": counts["writes"], "inserted": counts["inserted"],
+              "matched": counts["matched"],
+              "pending": counts["pending"] + counts["unaccounted"],
+              "outside": counts["outside_filter"], "removed": counts["removed"],
+              "classes": classification_counts, "dry_run": dry_run})
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Yapo: búsqueda filtrada exhaustiva y almacenamiento en MongoDB.")
+    parser.add_argument("--region", default="Región Metropolitana")
+    parser.add_argument("--comuna", action="append", required=True)
+    parser.add_argument("--operacion", required=True)
+    parser.add_argument("--tipo", required=True)
+    parser.add_argument("--moneda", choices=["UF", "CLP"])
+    parser.add_argument("--precio-min")
+    parser.add_argument("--precio-max")
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--batch-id", default="")
+    parser.add_argument("--dry-run", action="store_true", help="Validar sin escribir en MongoDB.")
+    parser.add_argument("--resume", action="store_true", help="Reusar fichas recientes del mismo lote; solo tras restablecimiento del acceso autorizado.")
+    parser.add_argument("--stop-file", default="", help="Archivo local de cancelación cooperativa.")
+    parser.add_argument("--dormitorios-min")
+    parser.add_argument("--dormitorios-max")
+    parser.add_argument("--detail-filters-json", default="{}")
+    parser.add_argument("--progress-json", action="store_true")
+    parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
+    parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
+    parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
+    args = parser.parse_args(argv)
+    search = SearchConfig(
+        region=args.region, communes=tuple(args.comuna), operation=args.operacion,
+        property_type=args.tipo, price_min=args.precio_min, price_max=args.precio_max,
+        price_currency=args.moneda, output_dir=args.output_dir, batch_id=args.batch_id, live=True,
+        bedrooms_min=args.dormitorios_min, bedrooms_max=args.dormitorios_max,
+        detail_filters=json.loads(args.detail_filters_json),
+    )
+    if args.resume and not args.batch_id:
+        parser.error("--resume requiere --batch-id del lote anterior")
+    def progress(event: dict[str, Any]) -> None:
+        if not args.progress_json:
+            return
+        clean = dict(event)
+        if not clean.get("stage"):
+            clean["stage"] = {
+                "discovery": "discovery", "processing": "details", "selected": "details",
+                "persistence": "storage", "classification": "classification",
+            }.get(str(clean.get("phase") or ""), "details")
+        clean.setdefault("pages", clean.get("pages_visited", 0))
+        clean.setdefault("found", clean.get("properties_discovered", 0))
+        clean.setdefault("done", clean.get("processed", 0))
+        clean.setdefault("writes", clean.get("mongo_saved", 0))
+        clean.setdefault("inserted", clean.get("mongo_inserted", 0))
+        clean.setdefault("matched", clean.get("mongo_matched", 0))
+        if "classification_counts" in clean and "classes" not in clean:
+            clean["classes"] = clean["classification_counts"]
+        print("YAPO_PROGRESS " + json.dumps(clean, ensure_ascii=False), flush=True)
+    summary = run_operational_search(
+        search, AppConfig(), dry_run=args.dry_run, resume=args.resume,
+        stop_file=Path(args.stop_file) if args.stop_file else None,
+        progress_callback=progress,
+        use_ai=args.use_ai,
+        ai_max_calls=args.ai_max_calls,
+        ai_max_budget_usd=args.ai_max_budget_usd,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+    return 0 if summary.get("operational_complete") else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

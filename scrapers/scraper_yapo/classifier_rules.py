@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from functools import lru_cache
 from typing import Any, Iterable
@@ -437,6 +438,7 @@ _OWNER_DECLARATION_RULES = (
     ("OWNER_SALE_BY_OWNER", "owner_explicit", "ALTA", r"\b(?:vende|venden|vendemos|venta|se vende|vta)\s+(?:(?:directamente|directa|por|de|del|su|sus|el|la|los|las|legitimo|legitima|legitimos|legitimas)\s+){0,4}(?:propio\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|titulares)\b|\bpropiedad\s+(?:vendida|en venta)\s+(?:por|de)\s+(?:(?:su|el|la|sus|los|las)\s+)?(?:dueno|duena|propietario|propietaria|propietarios|duenos)\b|\b(?:casa|departamento|propiedad|vivienda|inmueble)\s+en venta\s+por\s+(?:(?:sus|su|el|la|los|las)\s+)?(?:duenos|dueno|duena|propietario|propietaria|propietarios)\b"),
     ("OWNER_SUBJECT_SELLS", "owner_explicit", "ALTA", r"\b(?:(?:el|la|los|las|su|sus)\s+)?(?:propio\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|titulares)\s+(?:directamente\s+)?(?:vende|venden|vendemos)\b"),
     ("OWNER_DIRECT_IDENTITY", "owner_explicit", "ALTA", r"\b(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias)\s+directo(?:s)?\b|\bdirecto\s+(?:el\s+|la\s+|su\s+)?(?:dueno|duena|propietario|propietaria)\b"),
+    ("OWNER_FIRST_PERSON_RENTS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:arriendo|arrendamos|alquilo|alquilamos|estoy arrendando|estamos arrendando|pongo en arriendo)\s+(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|terreno|terrenos)\b"),
     ("OWNER_FIRST_PERSON_IDENTITY", "owner_first_person", "ALTA", r"\b(?:soy|somos)\s+(?:(?:el|la|los|las)\s+)?(?:dueno|duena|duenos|duenas|propietario|propietaria|propietarios|propietarias|titular|copropietario|copropietaria)\b(?:\s+de\s+(?:(?:la|el|mi|esta|este|su)\s+)?(?:propiedad|casa|departamento|vivienda|inmueble|hogar|terreno|bien raiz))?"),
     ("OWNER_FIRST_PERSON_SELLS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:vendo|vendemos|estoy vendiendo|estamos vendiendo|me encuentro vendiendo|pongo en venta|pongo a la venta|ofrezco en venta)\s+(?:(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+)(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|hogar|hogares|terreno|terrenos|bien raiz|bienes raices)\b"),
     ("OWNER_FIRST_PERSON_SELLS_OWN_HOME", "owner_first_person", "ALTA", r"\b(?:ofrezco|ofrecemos)\s+(?:(?:mi|mis|nuestro|nuestra|nuestros|nuestras)\s+)(?:propio\s+|propia\s+)?(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|viviendas|inmueble|inmuebles|hogar|hogares|terreno|terrenos)\s+en venta\b"),
@@ -456,7 +458,10 @@ _OWNER_SUPPORT_RULES = (
 )
 
 _OWNER_FAMILY_RULES = (
-    ("FAMILY_OR_REPRESENTATIVE", "family_or_representative", "MEDIA", r"\b(?:familia(?:r)?|propiedad familiar|mis padres|los padres|mi madre|mi padre|herederos?|heredada|heredado|copropietarios?|copropietarias?|representante|familiar del dueno|mi porcentaje de propiedad)\b|\b(?:vendo|vendemos)\s+(?:la\s+)?(?:casa|propiedad)\s+de\s+(?:mis|los)\s+padres\b"),
+    # Treat only explicit agency/representation as an identity conflict.
+    # Marketing copy such as "casa familiar" or "ideal para una familia"
+    # says who the property suits, not who owns or publishes it.
+    ("EXPLICIT_FAMILY_REPRESENTATION", "family_or_representative", "MEDIA", r"\b(?:represento\s+(?:a\s+|al\s+)?(?:mi\s+)?(?:madre|padre|padres|familiar|propietario|dueno)|representamos\s+(?:a\s+|a\s+los\s+|a\s+las\s+|a\s+el\s+|al\s+|a\s+la\s+)?(?:propietarios|duenos|padres|dueno|duena|propietario|propietaria)|(?:soy|somos|actuo|actuamos)\s+(?:el\s+)?representante\s+(?:de|legal\s+de)|en\s+representacion\s+de|por\s+encargo\s+de|como\s+(?:apoderado|apoderada|mandatario|mandataria)\s+de)\b|\b(?:vendo|vendemos|estoy\s+vendiendo|estamos\s+vendiendo)\s+(?:la\s+)?(?:casa|propiedad|vivienda|inmueble)\s+de\s+(?:mis\s+padres|mi\s+(?:madre|padre)|los\s+padres)\b|\b(?:copropietario|copropietaria|copropietarios|copropietarias)\s+(?:de|junto\s+a)\b"),
 )
 
 _OWNER_NEGATION_RULES = (
@@ -736,6 +741,155 @@ def _publisher_more_ads_evidence(extracted: dict[str, Any]) -> list[dict[str, An
         "matched_publisher_field": matched_field,
         "publisher_profile_id": profile_id or current_profile_id,
         "listing_ids": ids,
+    }]
+
+
+def _fresh_exact_profile_context(extracted: dict[str, Any]) -> dict[str, Any] | None:
+    profile = extracted.get("publisher_profile_context") or {}
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
+    if (not isinstance(profile, dict) or not profile_id
+            or str(profile.get("seller_profile_id") or "") != profile_id
+            or profile.get("status") != "OBSERVED"
+            or profile.get("enumeration_scope") != "exact_seller_profile_page"):
+        return None
+    observed_at = str(profile.get("profile_observed_at") or "").strip()
+    try:
+        observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+        if observed.tzinfo is None:
+            observed = observed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    now = datetime.now(timezone.utc)
+    observed = observed.astimezone(timezone.utc)
+    if observed > now + timedelta(minutes=5) or observed < now - timedelta(days=30):
+        return None
+    return profile
+
+
+def _profile_listing_facts(extracted: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], list[list[str]]]:
+    """Normalize exact-profile cards and collapse only conservative exact duplicates."""
+    profile = _fresh_exact_profile_context(extracted)
+    current_id = str(extracted.get("listing_id") or "").strip()
+    if profile is None or not current_id:
+        return {}, []
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in profile.get("observed_listings") or []:
+        if not isinstance(item, dict):
+            continue
+        ad_id = str(item.get("listing_id") or "").strip()
+        title = normalize_text(str(item.get("title") or "")).strip()
+        location = normalize_text(str(item.get("comuna") or "")).strip()
+        if ad_id.isdigit() and title and location:
+            by_id.setdefault(ad_id, {
+                "listing_id": ad_id,
+                "title": title,
+                "comuna": location,
+                "operation": normalize_text(str(item.get("operation") or "")).strip(),
+                "property_type": normalize_text(str(item.get("property_type") or "")).strip(),
+                "commercial_text_cues": sorted({normalize_text(str(cue)) for cue in item.get("commercial_text_cues") or [] if cue}),
+                "owner_declaration_cues": sorted({str(cue) for cue in item.get("owner_declaration_cues") or [] if cue}),
+            })
+    if current_id not in by_id:
+        return {}, []
+
+    grouped: dict[tuple[str, str, str, str], list[str]] = {}
+    for ad_id, item in by_id.items():
+        fingerprint = (
+            item["title"], item["comuna"], item["operation"], item["property_type"],
+        )
+        grouped.setdefault(fingerprint, []).append(ad_id)
+    duplicate_groups = [sorted(ids) for ids in grouped.values() if len(set(ids)) > 1]
+    return by_id, duplicate_groups
+
+
+def _diverse_profile_property_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+    """Corroborate probable brokerage from diverse cards on the exact seller profile.
+
+    Raw ad count is not property count. Exact same-title cards at the same
+    location, operation and type are collapsed before diversity is measured.
+    The signal remains medium strength, requires review, and never proves a
+    brokerage identity or live availability by itself.
+    """
+    profile = _fresh_exact_profile_context(extracted)
+    if profile is None:
+        return []
+    by_id, duplicate_groups = _profile_listing_facts(extracted)
+    if not by_id:
+        return []
+    unique_cards: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for item in by_id.values():
+        key = (item["title"], item["comuna"], item["operation"], item["property_type"])
+        unique_cards.setdefault(key, item)
+    cards = list(unique_cards.values())
+    titles = {item["title"] for item in cards}
+    locations = {item["comuna"] for item in cards}
+    operations = {item["operation"] for item in cards if item["operation"]}
+    property_types = {item["property_type"] for item in cards if item["property_type"] and item["property_type"] != "desconocido"}
+    if len(cards) < 3 or len(titles) < 3 or len(locations) < 2:
+        return []
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
+    return [{
+        "evidence_id": f"PROFILE_DIVERSE_PROPERTY_ADS:{profile_id}",
+        "rule_id": "PROFILE_DIVERSE_PROPERTY_ADS",
+        "family": "publisher_linked_listing_activity",
+        "field": "publisher_profile_context",
+        "fragment": (
+            f"Perfil Yapo exacto: {len(by_id)} anuncios observados, "
+            f"{len(cards)} publicaciones distintas tras colapsar {sum(len(group) - 1 for group in duplicate_groups)} "
+            f"duplicados exactos, {len(locations)} comunas, {len(operations)} operaciones y "
+            f"{len(property_types)} tipos de inmueble; no acredita cartera profesional ni disponibilidad actual."
+        ),
+        "strength": "MEDIA",
+        "position_start": None, "position_end": None,
+        "provenance": "exact_seller_profile_page",
+        "publisher_profile_id": profile_id,
+        "listing_ids": sorted(by_id),
+        "distinct_property_candidate_count": len(cards),
+        "potential_exact_duplicate_groups": duplicate_groups,
+        "observed_communes": sorted(locations),
+        "observed_operations": sorted(operations),
+        "observed_property_types": sorted(property_types),
+        "profile_enumeration_complete": bool(profile.get("profile_enumeration_complete")),
+    }]
+
+
+def _profile_repeated_brokerage_cue_evidence(extracted: dict[str, Any]) -> list[dict[str, Any]]:
+    """Use brokerage text in multiple exact-profile ads as probable-only evidence."""
+    by_id, duplicate_groups = _profile_listing_facts(extracted)
+    if not by_id:
+        return []
+    duplicate_ids = {listing_id for group in duplicate_groups for listing_id in group}
+    seen_cards: set[tuple[str, str, str, str]] = set()
+    attributed_cards: list[dict[str, Any]] = []
+    strong_terms = {"corretaje", "corredor", "corredora", "inmobiliaria"}
+    all_cues: set[str] = set()
+    for ad_id, item in by_id.items():
+        key = (item["title"], item["comuna"], item["operation"], item["property_type"])
+        if key in seen_cards:
+            continue
+        seen_cards.add(key)
+        cues = {normalize_text(cue) for cue in item.get("commercial_text_cues") or []}
+        all_cues.update(cues)
+        if cues & strong_terms:
+            attributed_cards.append(item)
+    # Exact duplicate cards do not count as independent corroboration.
+    independent_cue_ids = {item["listing_id"] for item in attributed_cards if item["listing_id"] not in duplicate_ids}
+    if len(independent_cue_ids) < 2:
+        return []
+    profile_id = str(extracted.get("seller_profile_id") or "").strip()
+    return [{
+        "evidence_id": f"PROFILE_REPEATED_BROKERAGE_CUES:{profile_id}",
+        "rule_id": "PROFILE_REPEATED_BROKERAGE_CUES",
+        "family": "publisher_linked_commercial_activity",
+        "field": "publisher_profile_context",
+        "fragment": f"En al menos dos publicaciones distintas del perfil exacto aparecen señales inmobiliarias: {', '.join(sorted(all_cues & strong_terms))}.",
+        "strength": "MEDIA",
+        "position_start": None,
+        "position_end": None,
+        "provenance": "exact_seller_profile_page_listing_cards",
+        "publisher_profile_id": profile_id,
+        "listing_ids": sorted(independent_cue_ids),
+        "profile_enumeration_complete": bool((_fresh_exact_profile_context(extracted) or {}).get("profile_enumeration_complete")),
     }]
 
 
@@ -1156,7 +1310,7 @@ def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, st
         return None
     description = re.sub(r"<[^>]+>", " ", str(extracted.get("description") or extracted.get("descripcion") or ""))
     pattern = re.compile(
-        r"\b(?:contactar(?:\s+al)?|contacto|comunicarse\s+con)\s*(?:a|con)?\s*:?\s*"
+        r"\b(?:contactar\b(?:\s+al)?|contacto\b|comunicarse\b\s+con)\s*(?:a|con)?\s*:?\s*"
         r"([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:\s+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,3})",
         re.IGNORECASE,
     )
@@ -1209,6 +1363,11 @@ def classify_obvious_broker(extracted: dict[str, Any]) -> dict[str, Any] | None:
             "evidence": [*confirmed_company["company_like_evidence"], f"seller_type:{seller_type}"],
             "source": "confirmed_publisher_company_and_profile",
         }
+    # A confirmed broker brand in the publisher's own identity is decisive
+    # before examining a commercial signature in the ad description.
+    brand = known_broker_brand_in_strong_fields(extracted)
+    if brand and brand.get("state") == "CORREDOR_SEGURO":
+        return brand
     closing_signatures = _description_commercial_closing_signatures(extracted)
     if closing_signatures:
         more_ads = _publisher_more_ads_evidence(extracted)
@@ -1232,7 +1391,6 @@ def classify_obvious_broker(extracted: dict[str, Any]) -> dict[str, Any] | None:
             "evidence": evidence,
             "source": "publisher_linked_commercial_closing_signature",
         }
-    brand = known_broker_brand_in_strong_fields(extracted)
     if brand:
         return brand
     # Do not let an isolated PROFESSIONAL account tag create a broker state.
@@ -1296,7 +1454,205 @@ def classify_with_rules(extracted: dict[str, Any]) -> dict[str, Any] | None:
     return classify_yapo_listing(extracted)
 
 
+def _same_property_candidate(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Conservative duplicate detection: exact location and address or title."""
+    def norm(row, *keys):
+        return next((normalize_text(str(row.get(key) or "")).strip() for key in keys if row.get(key)), "")
+    location_left = norm(left, "comuna_slug", "comuna")
+    location_right = norm(right, "comuna_slug", "comuna")
+    if not location_left or location_left != location_right:
+        return False
+    address_left = norm(left, "direccion_exacta")
+    address_right = norm(right, "direccion_exacta")
+    if address_left and address_right:
+        return address_left == address_right
+    title_left = norm(left, "title", "titulo")
+    title_right = norm(right, "title", "titulo")
+    return bool(title_left and title_left == title_right)
+
+
+def _confirmed_distinct_property(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Unknown is not distinct. Require comparable location and title/address."""
+    def value(row, *keys):
+        return next((normalize_text(str(row.get(key) or "")).strip() for key in keys if row.get(key)), "")
+    l_loc, r_loc = value(left, "comuna_slug", "comuna"), value(right, "comuna_slug", "comuna")
+    l_title, r_title = value(left, "title", "titulo"), value(right, "title", "titulo")
+    l_address, r_address = value(left, "direccion_exacta"), value(right, "direccion_exacta")
+    if not l_loc or not r_loc:
+        return False
+    if _same_property_candidate(left, right):
+        return False
+    if l_address and r_address and l_address != r_address:
+        return True
+    if l_title and r_title:
+        return l_loc != r_loc or l_title != r_title
+    return False
+
+
+def _history_distinct_ads(extracted: dict[str, Any]) -> list[str]:
+    profile = str(extracted.get("seller_profile_id") or "")
+    current = str(extracted.get("listing_id") or "")
+    if not profile.isdigit() or not current.isdigit():
+        return []
+    # A historical observation is not evidence of current availability.
+    # Require comparable property metadata before using older ads.
+    title = str(extracted.get("title") or "")
+    comuna = str(extracted.get("comuna_slug") or extracted.get("comuna") or "")
+    if not title or not comuna:
+        return []
+    ids = [current]
+    now = datetime.now(timezone.utc)
+    for row in extracted.get("publisher_history") or []:
+        if not isinstance(row, dict) or str(row.get("seller_profile_id") or "") != profile:
+            continue
+        ad_id = str(row.get("listing_id") or "")
+        if not ad_id.isdigit() or ad_id in ids or not row.get("title") or not row.get("comuna"):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(row.get("observed_at") or "").replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                continue
+            if not now - timedelta(days=90) <= stamp <= now + timedelta(minutes=5):
+                continue
+        except (ValueError, TypeError):
+            continue
+        if _confirmed_distinct_property(extracted, row):
+            ids.append(ad_id)
+    return ids if len(ids) > 1 else []
+
+
+def _multiple_publisher_ads(extracted: dict[str, Any]) -> tuple[list[str], str]:
+    """Operational rule: one additional real-estate ad by the same publisher.
+
+    Missing/blocked profile data never means the publisher has only one ad.
+    Count real-estate IDs, not generic suggestions or repeated links.
+    """
+    current = str(extracted.get("listing_id") or "").strip()
+    if not current.isdigit():
+        return [], ""
+    rail = extracted.get("publisher_more_ads") or {}
+    if isinstance(rail, dict) and _publisher_more_ads_evidence(extracted):
+        attributed_ids = set(_publisher_more_ads_evidence(extracted)[0]["listing_ids"])
+        ids = sorted({
+            str(value).strip() for value in rail.get("real_estate_listing_ids") or []
+            if str(value).strip().isdigit() and str(value).strip() != current
+            and str(value).strip() in attributed_ids
+        })
+        cards_by_id = {
+            str(item.get("listing_id") or ""): item for item in rail.get("real_estate_listing_cards") or []
+            if isinstance(item, dict)
+        }
+        ids = [ad_id for ad_id in ids if _confirmed_distinct_property(extracted, cards_by_id.get(ad_id, {}))]
+        if ids:
+            return [current, *ids], "publisher_more_ads"
+    profile = _fresh_exact_profile_context(extracted)
+    if profile is None:
+        history = _history_distinct_ads(extracted)
+        return (history, "exact_profile_mongo_history_90d") if history else ([], "")
+    cards = {
+        str(item.get("listing_id") or "").strip(): item
+        for item in profile.get("observed_listings") or [] if isinstance(item, dict)
+        and str(item.get("listing_id") or "").strip().isdigit()
+    }
+    others = sorted(ad_id for ad_id, item in cards.items()
+                    if ad_id != current and current in cards
+                    and _confirmed_distinct_property(cards[current], item))
+    if others:
+        return [current, *others], "exact_seller_profile"
+    history = _history_distinct_ads(extracted)
+    return (history, "exact_profile_mongo_history_90d") if history else ([], "")
+
+
+def _apply_multiple_ads_policy(result: dict[str, Any], ids: list[str], provenance: str) -> dict[str, Any]:
+    """Use publisher activity as a probable signal, never as broker proof."""
+    if not ids or len(set(ids)) < 2:
+        return result
+    rule_id = "OPERATIONAL_BROKER_MULTIPLE_ADS"
+    fragment = f"Mismo anunciante: {len(set(ids))} IDs inmobiliarios observados ({provenance})."
+    previous_state = str(result.get("state") or "INCIERTO")
+    result.setdefault("underlying_evidence_state", previous_state)
+    result.setdefault("underlying_evidence_source", result.get("source"))
+    result["classification_filter"] = "1_MULTIPLE_PUBLISHER_ADS"
+    has_owner_or_conflicting_signal = bool(result.get("owner_evidence") or result.get("contradictions"))
+    if previous_state == "CORREDOR_SEGURO":
+        # Keep a safe label only when the base classifier had independent
+        # first-party broker identity evidence before the activity rule ran.
+        result["commercial_route"] = "CANJE_POTENCIAL"
+    elif previous_state.startswith("DUEÑO"):
+        # Listing volume cannot erase a direct owner declaration or attribute.
+        result["commercial_route"] = "CAPTACION_POTENCIAL"
+    elif has_owner_or_conflicting_signal:
+        # Preserve conflicts for independent review rather than resolving them
+        # in favor of brokerage based on ad count.
+        result["commercial_route"] = "REVISION"
+    else:
+        result["state"] = result["classification_state"] = "CORREDOR_PROBABLE"
+        result["source"] = "operational_multiple_publisher_ads"
+        result["reason"] = result["classification_reason"] = (
+            "El anunciante publica más de un inmueble comparable; la multiplicidad es un indicio de corretaje, "
+            "no acredita que ejerza como corredor. Requiere revisión."
+        )
+        result["confidence"] = None
+        result["confidence_type"] = "operational_activity_signal_not_calibrated_probability"
+        result["evidence_strength"] = "MEDIA"
+        result["commercial_route"] = "CANJE_POTENCIAL"
+    result["assignment_ready"] = False
+    result["exclude_from_assignment"] = True
+    result["requires_review"] = True
+    result["review_reason"] = " ".join(filter(None, [
+        str(result.get("review_reason") or ""),
+        "La cantidad de anuncios es solo un indicio; puede corresponder a cartera propia o republicaciones.",
+    ]))
+    if not any(item.get("rule_id") == rule_id for item in result.get("broker_evidence", [])):
+        result.setdefault("broker_evidence", []).append({
+            "evidence_id": rule_id, "rule_id": rule_id,
+            "family": "operational_publisher_activity",
+            "field": provenance, "fragment": fragment, "strength": "MEDIA",
+            "position_start": None, "position_end": None, "listing_ids": list(dict.fromkeys(ids)),
+        })
+    result["evidence"] = list(dict.fromkeys([*(result.get("evidence") or []), fragment]))
+    result["classification_rule_ids"] = list(dict.fromkeys([*(result.get("classification_rule_ids") or []), rule_id]))
+    result["observed_publisher_listing_ids"] = list(dict.fromkeys(ids))
+    return result
+
+
 def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
+    # Evidence is still collected for audit, even when filter 1 decides routing.
+    result = _classify_yapo_listing_evidence(extracted)
+    if result is None or result.get("state") == "AD_REMOVED":
+        return result
+    ids, provenance = _multiple_publisher_ads(extracted)
+    if ids:
+        return _apply_multiple_ads_policy(result, ids, provenance)
+    identity_sources = {
+        "rules_json", "catalog_unverified_identity", "unverified_saved_identity",
+        "confirmed_publisher_company_and_profile", "verified_candidate_profile_not_confirmed_brand",
+        "profile_correlation", "unknown_business_context",
+    }
+    result["classification_filter"] = (
+        "2_PUBLISHER_IDENTITY" if result.get("source") in identity_sources
+        else "3_TITLE_DESCRIPTION_AND_CONTEXT"
+    )
+    state = str(result.get("state") or "")
+    result["commercial_route"] = (
+        "CANJE_POTENCIAL" if state.startswith("CORREDOR") else
+        "CAPTACION_POTENCIAL" if state.startswith("DUEÑO") else "REVISION"
+    )
+    if state == "INCIERTO":
+        support = (result.get("contextual_analysis") or {}).get("owner_support_signals") or []
+        owner_indications = bool(result.get("owner_evidence") or any(
+            item.get("family") in {"no_intermediary", "no_commission", "direct_deal"} for item in support
+        ))
+        broker_indications = bool(result.get("broker_evidence"))
+        result["review_priority"] = (
+            "CONFLICTO_IDENTIDAD" if result.get("contradictions") or (owner_indications and broker_indications) else
+            "TENDENCIA_PROPIETARIO" if owner_indications else
+            "TENDENCIA_CORREDOR" if broker_indications else "INFORMACION_INSUFICIENTE"
+        )
+    return result
+
+
+def _classify_yapo_listing_evidence(extracted: dict[str, Any]) -> dict[str, Any] | None:
     """Classify seller identity while retaining owner, broker, and conflict evidence."""
     technical_status = str(extracted.get("html_validation_status") or extracted.get("validation_status") or "").upper()
     if technical_status in {"BLOCKED", "INVALID"}:
@@ -1387,6 +1743,34 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     for item in contextual["publisher_more_ads_evidence"]:
         broker_evidence.append(item)
         broker_rule_ids.append(item["rule_id"])
+    diverse_profile_evidence = _diverse_profile_property_evidence(extracted)
+    # A professional label is not proof on its own. Use it only with
+    # multiple explicitly attributed real-estate links in the seller rail.
+    more_ads = extracted.get("publisher_more_ads") or {}
+    professional_type = normalize_text(str(extracted.get("seller_type") or ""))
+    if isinstance(more_ads, dict) and contextual["publisher_more_ads_evidence"] and professional_type in {"profesional", "professional"}:
+        rail_ids = sorted({
+            str(value) for value in more_ads.get("real_estate_listing_ids", [])
+            if str(value).isdigit() and str(value) != str(extracted.get("listing_id") or "")
+        })
+        if len(rail_ids) >= 2:
+            diverse_profile_evidence.append({
+                "evidence_id": "PROFESSIONAL_WITH_MORE_PROPERTY_ADS:publisher_more_ads",
+                "rule_id": "PROFESSIONAL_WITH_MORE_PROPERTY_ADS",
+                "family": "publisher_linked_listing_activity",
+                "field": "publisher_more_ads",
+                "fragment": f"Cuenta profesional y {len(rail_ids)} avisos inmobiliarios adicionales atribuidos al publicador; requiere revisión.",
+                "strength": "MEDIA", "position_start": None, "position_end": None,
+                "provenance": "yapo_detail_html:more_ads_heading",
+                "listing_ids": rail_ids,
+            })
+    for item in diverse_profile_evidence:
+        broker_evidence.append(item)
+        broker_rule_ids.append(item["rule_id"])
+    profile_commercial_evidence = _profile_repeated_brokerage_cue_evidence(extracted)
+    for item in profile_commercial_evidence:
+        broker_evidence.append(item)
+        broker_rule_ids.append(item["rule_id"])
     for item in contextual["broker_role_signature_evidence"]:
         broker_evidence.append({
             "evidence_id": f"BROKER_DESCRIPTION_ROLE_SIGNATURE:{len(broker_evidence)}",
@@ -1439,14 +1823,23 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         "|strength:probable" in item for item in contextual["unknown_business_identity_evidence"]
     ) or listing_agent_type or bool(contextual["broker_role_signature_evidence"]) or bool(
         contextual["company_fee_signature_evidence"]
-    ) or bool(contextual["broker_business_signature_evidence"]) or bool(
-        contextual["publisher_fee_signal"] and not contextual["direct_deal_candidate"]
+    ) or bool(contextual["broker_business_signature_evidence"]) or bool(diverse_profile_evidence) or bool(profile_commercial_evidence)
+    confirmed_company_identity = bool(
+        company["company_like_suspected"]
+        and any(
+            _publisher_field_is_confirmed(extracted, item.split(":", 1)[0])
+            for item in company["company_like_evidence"]
+        )
     )
-    confirmed_company_identity = bool(company["company_like_suspected"] and any(
-        _publisher_field_is_confirmed(extracted, item.split(":", 1)[0])
-        for item in company["company_like_evidence"]
-    ))
-    commercial_conflict = bool(contextual["commercial_contradiction_signals"] or contextual["broker_self_declarations"])
+    # A brokerage fee can be paid by a third party and can appear in ordinary
+    # sale terms. Only first-party role/service evidence conflicts with an
+    # owner's declaration; fee text remains visible as audit evidence.
+    commercial_conflict = bool(
+        contextual["broker_self_declaration_confirmed"]
+        or contextual["broker_business_signature_evidence"]
+        or contextual["broker_role_signature_evidence"]
+        or contextual["company_fee_signature_evidence"]
+    )
     contradictions: list[dict[str, Any]] = []
     if owner_evidence and (strong_broker_identity or probable_broker or commercial_conflict or confirmed_company_identity):
         contradictions.append({
@@ -1470,14 +1863,40 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
             "named_contact": seller_contact_mismatch["named_contact"],
             "evidence": seller_contact_mismatch["fragment"],
         })
+    if owner_evidence and contextual["owner_negations"]:
+        contradictions.append({
+            "rule_id": "OWNER_DECLARATION_WITH_NEGATION",
+            "reason": "Coexisten una declaración de venta privada y una negación de titularidad; verificar quién publica.",
+            "evidence_ids": [f"{item['rule_id']}:{item['field']}:{item['position_start']}" for item in contextual["owner_negations"]],
+        })
+    if owner_evidence and contextual["family_or_representative_signals"]:
+        contradictions.append({
+            "rule_id": "OWNER_DECLARATION_WITH_REPRESENTATION",
+            "reason": "La publicación declara representación de otra persona; la identidad del dueño anunciante requiere revisión.",
+            "evidence_ids": [f"{item['rule_id']}:{item['field']}:{item['position_start']}" for item in contextual["family_or_representative_signals"]],
+        })
+    owner_attribution_conflict = bool(
+        seller_contact_mismatch
+        or contextual["owner_negations"]
+        or contextual["owner_third_party_mentions"]
+        or contextual["family_or_representative_signals"]
+    )
 
-    if strong_broker_identity:
+    if strong_broker_identity and not owner_evidence:
         state = "CORREDOR_SEGURO"
         reason = broker_identity.get("reason") if broker_identity else "La descripción identifica al anunciante con una firma y servicios inmobiliarios de primera parte."
         source = broker_identity.get("source") if broker_identity else "description_business_signature"
+    elif strong_broker_identity and owner_evidence:
+        state = "INCIERTO"
+        reason = "La identidad profesional del publicador contradice el atributo o declaración de propietario del aviso; requiere revisión."
+        source = "contradictory_context"
     elif explicit_owner_declaration and probable_broker:
         state = "INCIERTO"
         reason = "Una declaración atribuible de propietario coexiste con una señal de corretaje; requiere revisión de la contradicción."
+        source = "contradictory_context"
+    elif owner_evidence and probable_broker:
+        state = "INCIERTO"
+        reason = "El atributo de propietario del aviso contradice señales de corretaje probables; requiere revisión manual."
         source = "contradictory_context"
     elif probable_broker and not strong_owner:
         state = "CORREDOR_PROBABLE"
@@ -1485,15 +1904,20 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
         source = broker_identity.get("source") if broker_identity else (
             "unknown_business_context" if contextual["unknown_business_identity_evidence"] else "contextual_rules"
         )
+        if diverse_profile_evidence and not broker_identity:
+            reason = "La actividad inmobiliaria atribuida al publicador aporta un indicio de corretaje; requiere revisión."
+            source = "diverse_profile_activity"
     elif strong_owner and not (
         strong_broker_identity or probable_broker or commercial_conflict
-        or confirmed_company_identity or contextual["owner_third_party_mentions"]
-        or seller_contact_mismatch
+        or confirmed_company_identity or owner_attribution_conflict
     ):
         state = "DUEÑO_PROBABLE"
         reason = "Una declaración atribuible indica que vende su propia propiedad; no verifica titularidad legal."
         source = "owner_declaration_grammar"
-    elif private_party_declaration and not (strong_broker_identity or probable_broker or commercial_conflict or confirmed_company_identity):
+    elif private_party_declaration and not (
+        strong_broker_identity or probable_broker or commercial_conflict
+        or confirmed_company_identity or owner_attribution_conflict
+    ):
         state = "DUEÑO_PROBABLE"
         reason = "El anunciante se identifica como particular; es un indicio de venta privada, no acredita titularidad legal."
         source = "private_party_declaration"
@@ -1519,19 +1943,22 @@ def classify_yapo_listing(extracted: dict[str, Any]) -> dict[str, Any] | None:
     requires_review = bool(
         contradictions or contextual["family_or_representative_signals"]
         or missing_information or state == "INCIERTO"
+        or (state == "CORREDOR_PROBABLE" and bool(diverse_profile_evidence or profile_commercial_evidence))
     )
     review_reasons = []
+    if state == "CORREDOR_PROBABLE" and (diverse_profile_evidence or profile_commercial_evidence):
+        review_reasons.append("Confirmar actividad de corretaje del perfil y descartar anuncios duplicados o cartera propia.")
     if contradictions:
         review_reasons.extend(item["reason"] for item in contradictions)
     if contextual["family_or_representative_signals"]:
-        review_reasons.append("Se detectaron herencia, copropiedad o representación familiar; no acredita titularidad del anunciante.")
+        review_reasons.append("Se detectó una declaración explícita de representación; requiere verificar quién publica.")
     if missing_information:
         review_reasons.append("Falta información del publicador: " + ", ".join(missing_information) + ".")
     if state == "INCIERTO" and not review_reasons:
         review_reasons.append("Revisión manual: no se detectó una señal concluyente de propietario o corredor.")
 
     if strong_broker_identity or (
-        strong_owner and not contextual["owner_third_party_mentions"] and not seller_contact_mismatch
+        strong_owner and not owner_attribution_conflict and not commercial_conflict
     ):
         evidence_strength = "ALTA"
     elif probable_broker or owner_evidence or contextual["family_or_representative_signals"]:
@@ -1615,10 +2042,28 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
             profile_groups.setdefault(profile_id, []).append(index)
 
     for profile_id, indexes in profile_groups.items():
+        # Exact IDs in this batch can prove additional ads even when the
+        # public profile page was unavailable. Never infer from names alone.
+        eligible = [index for index in indexes if isinstance(results[index], dict)
+                    and results[index].get("state") != "AD_REMOVED"
+                    and str(records[index].get("listing_id") or "").isdigit()]
+        if profile_id.isdigit():
+            for index in eligible:
+                result = results[index]
+                if result.get("classification_filter") == "1_MULTIPLE_PUBLISHER_ADS":
+                    continue
+                current_id = str(records[index]["listing_id"])
+                ids = sorted({str(records[other]["listing_id"]) for other in eligible
+                              if other != index and str(records[other]["listing_id"]) != current_id
+                              and _confirmed_distinct_property(records[index], records[other])})
+                if ids:
+                    _apply_multiple_ads_policy(result, [current_id, *ids], "exact_profile_current_batch")
         evidence_sources = []
         for index in indexes:
             result = results[index]
-            if not isinstance(result, dict) or not result.get("profile_identity_signal"):
+            if (not isinstance(result, dict) or not result.get("profile_identity_signal")
+                    or result.get("state") not in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"}
+                    or result.get("contradictions") or result.get("owner_evidence")):
                 continue
             # A contradictory owner badge on the source ad cannot establish the
             # account-wide business identity for sibling listings.
@@ -1633,7 +2078,6 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
                     "BROKER_IDENTITY_CONFIRMED_PUBLISHER_COMPANY_AND_PROFILE",
                     "BROKER_IDENTITY_KNOWN_BROKER_BRAND",
                     "BROKER_IDENTITY_RULES_JSON",
-                    "BROKER_IDENTITY_UNVERIFIED_SAVED_IDENTITY",
                     "PUBLISHER_IDENTITY_COMPANY_SHAPE",
                 }
             ]
@@ -1648,7 +2092,9 @@ def classify_yapo_batch(extracted_records: Iterable[dict[str, Any]]) -> list[dic
             result = results[index]
             if not isinstance(result, dict) or result.get("state") != "INCIERTO":
                 continue
-            if result.get("owner_evidence"):
+            if result.get("owner_evidence") or result.get("contradictions"):
+                continue
+            if str(records[index].get("listing_id") or "") == source_id:
                 continue
             sibling_advertiser = normalize_text(str(records[index].get("listing_advertiser_type") or ""))
             if sibling_advertiser in {"propietario", "dueno", "particular"}:

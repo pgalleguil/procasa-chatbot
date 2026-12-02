@@ -14,7 +14,7 @@ DATA_DIR = ROOT_DIR / "data"
 HTML_DUMPS_DIR = ROOT_DIR / "html_dumps"
 LLM_CACHE_DIR = HTML_DUMPS_DIR / "llm_cache"
 REPORTS_DIR = ROOT_DIR / "reports"
-DEEPSEEK_FLASH_MODEL = "deepseek-v4-flash"
+DEEPSEEK_FLASH_MODEL = "deepseek-flash"
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -122,7 +122,9 @@ def _flashproxy_endpoint_from_env() -> str:
 class AppConfig:
     root_dir: Path = ROOT_DIR
     data_dir: Path = DATA_DIR
-    html_dumps_dir: Path = HTML_DUMPS_DIR
+    html_dumps_dir: Path = field(
+        default_factory=lambda: Path(os.getenv("YAPO_HTML_DUMPS_DIR", str(HTML_DUMPS_DIR)))
+    )
     llm_cache_dir: Path = LLM_CACHE_DIR
     reports_dir: Path = REPORTS_DIR
     yapo_search_url_template: str = field(
@@ -156,6 +158,11 @@ class AppConfig:
         default_factory=lambda: os.getenv("UF_FECHA", "2026-07-14")
     )
     uf_source: str = field(default_factory=lambda: os.getenv("UF_SOURCE", ""))
+    uf_retrieved_at: str = ""
+    uf_refresh_attempt_date: str = ""
+    uf_refresh_status: str = ""
+    uf_refresh_error: str = ""
+    uf_auto_refresh_on_live: bool = True
     request_timeout_seconds: int = field(default_factory=lambda: _env_int("REQUEST_TIMEOUT_SECONDS", 25))
     user_agent: str = field(
         default_factory=lambda: os.getenv(
@@ -199,6 +206,6 @@ class AppConfig:
 def get_config() -> AppConfig:
     cfg = AppConfig()
     if cfg.deepseek_model != DEEPSEEK_FLASH_MODEL:
-        raise RuntimeError("DeepSeek Pro no está permitido para el adjudicador; use deepseek-v4-flash.")
+        raise RuntimeError("DeepSeek Pro no está permitido para el adjudicador; use deepseek-flash.")
     cfg.ensure_layout()
     return cfg

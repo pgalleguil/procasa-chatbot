@@ -128,6 +128,7 @@ def test_pilot_uses_only_fake_read_only_mongo_and_never_calls_ai(tmp_path, monke
         generate_batch_id=lambda: "offline-test",
         reports_dir=tmp_path,
         data_dir=tmp_path / "data",
+        html_dumps_dir=tmp_path / "html",
         mongo_uri="mongodb://offline-mock",
         uf_valor_clp=40000,
         uf_fecha="2026-11-03",

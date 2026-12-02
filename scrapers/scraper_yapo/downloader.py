@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 try:
@@ -81,6 +82,7 @@ class DownloadResult:
     availability_checked_at: str = ""
     availability_source: str = ""
     availability_evidence: list[str] = field(default_factory=list)
+    resolved_url: str = ""
 
 
 def md5_url(url: str) -> str:
@@ -92,6 +94,34 @@ def html_path_for_url(url: str, config: AppConfig, batch_id: str | None = None) 
     if batch_id:
         return config.html_dumps_dir / batch_id / f"{fid}.html"
     return config.html_dumps_dir / f"{fid}.html"
+
+
+def find_valid_cached_html_path(
+    url: str,
+    config: AppConfig,
+    batch_id: str | None = None,
+) -> Path | None:
+    """Reuse a validated detail dump from an earlier batch without refetching it."""
+    current_path = html_path_for_url(url, config, batch_id=batch_id)
+    candidates = [current_path]
+    parsed = urlparse(url)
+    is_detail = bool(re.search(r"/\d{6,}/?$", parsed.path)) and "searchresult" not in parsed.path.lower()
+    if is_detail:
+        digest = f"{md5_url(url)}.html"
+        candidates.extend((config.html_dumps_dir / digest, *config.html_dumps_dir.glob(f"*/{digest}")))
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen or not candidate.is_file():
+            continue
+        seen.add(candidate)
+        try:
+            validation = validate_html(candidate.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if validation["status"] in {"OK", "LISTING_REMOVED"}:
+            return candidate
+    return None
 
 
 def _load_removed_patterns() -> list[str]:
@@ -175,6 +205,7 @@ def assess_yapo_availability(
     status_code: int | None = None,
     checked_at: str | None = None,
     flashproxy_verified: bool = False,
+    detail_page: bool = False,
 ) -> dict[str, Any]:
     """Assess only explicit primary-listing status; cached HTML is never current proof."""
     visible, status_nodes = _plain_primary_listing_text(source)
@@ -190,6 +221,8 @@ def assess_yapo_availability(
         )
     if not inactive_evidence:
         inactive_evidence = _configured_status_message(status_nodes)
+    if not inactive_evidence and validation_status == "LISTING_REMOVED":
+        inactive_evidence = "fresh_html_validation:listing_removed"
     active_evidence = next(
         (match for text in status_nodes if (match := _matched_original_text(text, _ACTIVE_STATUS_RE))),
         "",
@@ -228,11 +261,109 @@ def assess_yapo_availability(
             "availability_source": evidence_source,
             "availability_evidence": [active_evidence],
         }
+    if detail_page and validation_status == "OK" and status_code is not None and 200 <= status_code < 300:
+        return {
+            "availability_status": "ACTIVO",
+            "availability_checked_at": check_time,
+            "availability_source": evidence_source,
+            "availability_evidence": ["fresh_valid_yapo_detail_http_200_without_removed_marker"],
+        }
     return {
         "availability_status": "NO_VERIFICADO",
         "availability_checked_at": check_time,
         "availability_source": evidence_source,
         "availability_evidence": ["no_explicit_primary_listing_status"],
+    }
+
+
+def check_yapo_availability_live(
+    url: str,
+    config: AppConfig,
+    proxy_manager: ProxyManager | None = None,
+) -> dict[str, Any]:
+    """Check a listing with a fresh FlashProxy request without reading or writing HTML cache."""
+    no_result = {
+        "availability_status": "NO_VERIFICADO",
+        "availability_checked_at": "",
+        "availability_source": "flashproxy",
+        "availability_evidence": [],
+        "availability_http_status": None,
+        "availability_html_validation_status": "",
+        "availability_transport_error": "",
+        "current_resolved_url": "",
+        "current_canonical_url": "",
+        "availability_url_changed": False,
+        "availability_check_blocked": False,
+    }
+    if requests is None:
+        return {**no_result, "availability_transport_error": "requests_unavailable"}
+    if proxy_manager is None or not proxy_manager.has_proxies() or proxy_manager.provider != "flashproxy":
+        return {**no_result, "availability_transport_error": "flashproxy_unavailable"}
+
+    proxy = proxy_manager.next_proxy()
+    if proxy is None:
+        return {**no_result, "availability_transport_error": "flashproxy_unavailable"}
+
+    session = requests.Session()
+    session.trust_env = False
+    response = None
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            time.sleep(1.0)
+            response = session.get(
+                url, headers=_headers(config), proxies=_requests_proxies(proxy),
+                timeout=config.request_timeout_seconds,
+            )
+            last_error = None
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1.0 + attempt)
+    if last_error is not None:
+        return {**no_result, "availability_transport_error": type(last_error).__name__}
+    if response is None:
+        return {**no_result, "availability_transport_error": "empty_response"}
+
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    html = str(getattr(response, "text", "") or "")
+    final_url = str(getattr(response, "url", "") or url)
+    validation = validate_html(html) if 200 <= status_code < 400 else {"status": "INVALID", "reason": f"http_{status_code}"}
+    if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(final_url, url):
+        validation = {"status": "INVALID", "reason": "current_url_redirected_away_from_requested_listing"}
+    checked_at = datetime.now(timezone.utc).isoformat()
+    availability = assess_yapo_availability(
+        html,
+        fetch_source="flashproxy",
+        validation_status=str(validation.get("status") or "INVALID"),
+        status_code=status_code,
+        checked_at=checked_at,
+        flashproxy_verified=True,
+        detail_page=_same_yapo_listing_url(final_url, url),
+    )
+
+    canonical_url = ""
+    if BeautifulSoup is not None and html:
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+            canonical = soup.select_one("link[rel~='canonical'][href]")
+            canonical_url = str(canonical.get("href") or "").strip() if canonical else ""
+        except Exception:
+            canonical_url = ""
+    return {
+        **availability,
+        "availability_http_status": status_code,
+        "availability_html_validation_status": str(validation.get("status") or ""),
+        "availability_transport_error": "",
+        "current_resolved_url": final_url,
+        "current_canonical_url": canonical_url,
+        "availability_url_changed": bool(
+            (canonical_url and canonical_url.rstrip("/") != url.rstrip("/"))
+            or (final_url and final_url.rstrip("/") != url.rstrip("/"))
+        ),
+        "availability_check_blocked": status_code in {401, 403, 407, 429, 451}
+        or validation.get("status") == "BLOCKED",
     }
 
 
@@ -291,6 +422,18 @@ def _requests_proxies(proxy: ProxyChoice | None) -> dict[str, str] | None:
     return proxy.requests_proxies
 
 
+def _listing_id_from_url(url: str) -> str:
+    match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+    return match.group(1) if match else ""
+
+
+def _same_yapo_listing_url(candidate_url: str, requested_url: str) -> bool:
+    host = (urlparse(candidate_url).hostname or "").casefold()
+    requested_id = _listing_id_from_url(requested_url)
+    candidate_id = _listing_id_from_url(candidate_url)
+    return (host == "yapo.cl" or host.endswith(".yapo.cl")) and bool(requested_id and candidate_id == requested_id)
+
+
 def _write_response_diagnostic(html_path: Path, status_code: int | None, body: str) -> Path:
     """Persist only the response body under the batch-scoped hashed path.
 
@@ -312,19 +455,21 @@ def download_html(
 ) -> DownloadResult:
     html_path = html_path_for_url(url, config, batch_id=batch_id)
     html_path.parent.mkdir(parents=True, exist_ok=True)
-    if html_path.exists() and not force_refresh:
-        html = html_path.read_text(encoding="utf-8", errors="replace")
+    cached_path = None if force_refresh else find_valid_cached_html_path(url, config, batch_id=batch_id)
+    if cached_path is not None:
+        html = cached_path.read_text(encoding="utf-8", errors="replace")
         validation = validate_html(html)
         return DownloadResult(
             url=url,
             html=html,
             status_code=200,
             fetch_source="cache",
-            html_path=html_path,
+            html_path=cached_path,
             validation_status=validation["status"],
             validation_reason=validation["reason"],
             blocked=validation["status"] == "BLOCKED",
             proxy_provider="cache",
+            resolved_url=url,
             **assess_yapo_availability(html, fetch_source="cache", validation_status=validation["status"]),
         )
 
@@ -380,11 +525,16 @@ def download_html(
         response.raise_for_status()
         html = response.text
         validation = validate_html(html)
+        resolved_url = str(getattr(response, "url", "") or url)
+        if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(resolved_url, url):
+            validation = {"status": "INVALID", "reason": "detail_redirected_away_from_requested_listing"}
         if validation["status"] == "BLOCKED":
             # Keep the exact response in the batch directory for post-run
             # inspection, while leaving the canonical cache absent so a later
             # run is still allowed to retry the URL.
             html_path.with_suffix(".blocked.html").write_text(html, encoding="utf-8")
+        elif validation["status"] == "INVALID":
+            html_path.with_suffix(".invalid.html").write_text(html, encoding="utf-8")
         else:
             html_path.write_text(html, encoding="utf-8")
         return DownloadResult(
@@ -397,12 +547,14 @@ def download_html(
             validation_reason=validation["reason"],
             blocked=validation["status"] == "BLOCKED",
             proxy_provider=str(getattr(proxy_manager, "provider", "generic") or "generic"),
+            resolved_url=resolved_url,
             **assess_yapo_availability(
                 html,
                 fetch_source="requests_proxy",
                 validation_status=validation["status"],
                 status_code=response.status_code,
                 flashproxy_verified=str(getattr(proxy_manager, "provider", "")) == "flashproxy",
+                detail_page=bool(_listing_id_from_url(url)),
             ),
         )
 

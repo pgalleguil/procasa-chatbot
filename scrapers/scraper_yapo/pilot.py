@@ -822,7 +822,8 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
         "image_urls", "enlaces_fotos",
         "dormitorios", "banos", "estacionamientos", "m2_construidos", "m2_totales",
         "superficie_total", "superficie_util", "direccion_exacta", "attributes", "raw_attributes",
-        "details", "publisher_profile_context", "publisher_field_provenance",
+        "fecha_publicacion", "fecha_publicacion_raw", "fecha_publicacion_source", "fecha_publicacion_status",
+        "fecha_publicacion_evidence", "details", "publisher_profile_context", "publisher_field_provenance",
         "publisher_identity_candidates", "seller_type", "seller_profile_id", "seller_profile_url",
         "listing_advertiser", "listing_advertiser_type", "classification", "classification_evidence",
         "classification_state", "classification_reason", "classification_evidence_strength",
@@ -858,7 +859,7 @@ def _save_search_outputs(summary: dict[str, Any], records: list[dict[str, Any]],
                 "classification_contradictions", "assignment_block_reasons",
                 "gestion", "image_urls", "enlaces_fotos", "attributes", "raw_attributes", "details",
                 "publisher_profile_context", "publisher_field_provenance", "publisher_identity_candidates", "publisher_history",
-                "classification_debug", "region_evidence",
+                "classification_debug", "region_evidence", "fecha_publicacion_evidence",
                 "availability_evidence", "quality_score_components", "quality_score_weights",
             ):
                 row[field] = json.dumps(row.get(field), ensure_ascii=False, separators=(",", ":"))
@@ -1636,6 +1637,9 @@ def run_search(
                     "direccion_exacta": extracted.get("direccion_exacta"),
                     "fecha_publicacion": extracted.get("fecha_publicacion") or "",
                     "fecha_publicacion_raw": extracted.get("fecha_publicacion_raw") or "",
+                    "fecha_publicacion_source": extracted.get("fecha_publicacion_source") or "",
+                    "fecha_publicacion_status": extracted.get("fecha_publicacion_status") or "NO_DISPONIBLE",
+                    "fecha_publicacion_evidence": extracted.get("fecha_publicacion_evidence") or [],
                     "publisher_profile_context": extracted.get("publisher_profile_context") or {},
                     "publisher_field_provenance": extracted.get("publisher_field_provenance") or {},
                     "publisher_identity_candidates": extracted.get("publisher_identity_candidates") or [],
@@ -1747,6 +1751,10 @@ def run_search(
             config,
             batch_id=batch_id,
         )
+    profile_metrics = summary.get("publisher_profile_metrics") or {}
+    if profile_metrics.get("stopped_on_profile_block"):
+        summary["portal_blocked_count"] += 1
+        summary["stopped_on_portal_block"] = True
     _reclassify_batch_by_exact_profile(records_out)
     for item in records_out:
         emit_staging_checkpoint(item, "final")
@@ -1815,6 +1823,7 @@ def run_search(
         summary["availability_url_change_count"],
         sum(bool(item.get("availability_url_changed")) for item in records_out),
     )
+    summary["publication_date_counts"] = dict(Counter(str(item.get("fecha_publicacion_status") or "NO_DISPONIBLE") for item in records_out))
     summary["data_quality_coverage"] = _audit_coverage(records_out)
     summary["classification_audit_metrics"] = _classification_audit_metrics(records_out)
     summary.update(_quality_gate_summary(records_out, summary["errors_or_blocks"]))

@@ -113,6 +113,8 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         # Keep verified local evidence in staging; compact only once inside
         # upsert_listing. Premature compaction removed html_path, which the
         # partial persistence gate requires, and discarded seller rail IDs.
+        from copy import deepcopy
+        store._sanitize_payload(deepcopy(payload))  # validate proposed Mongo document without altering raw staging
         store._yapo_identity_query(payload)
         staged_payloads.append(payload)
         counts["staged_candidates"] += 1
@@ -275,7 +277,13 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             persisted_ids = {str(value) for value in store.existing_listing_ids(unique_written_ids)}
             reconciliation["confirmed"] = len(set(unique_written_ids) & persisted_ids)
             reconciliation["missing"] = len(set(unique_written_ids) - persisted_ids)
-            reconciliation["status"] = "confirmed" if reconciliation["missing"] == 0 else "mismatch"
+            expected_rows = [row for row in staged_payloads if str(row.get("listing_id") or "") in persisted_ids]
+            classification_check = store.verify_operational_readback(expected_rows)
+            reconciliation["classification"] = classification_check
+            reconciliation["status"] = (
+                "confirmed" if reconciliation["missing"] == 0 and classification_check["status"] == "confirmed"
+                else "mismatch"
+            )
         except Exception as exc:
             reconciliation["status"] = "readback_error"
             reconciliation["error_type"] = type(exc).__name__

@@ -1002,6 +1002,7 @@ def run_search(
     verify_current_availability: bool = False,
     fresh_detail_only: bool = False,
     resume_records: dict[str, dict[str, Any]] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1141,6 +1142,7 @@ def run_search(
             proxy_manager=proxy_manager,
             page_filter_validator=_page_validator(search),
             **({"force_refresh": True} if fresh_detail_only else {}),
+            **({"progress_callback": progress_callback} if progress_callback else {}),
         )
     except Exception as exc:
         discovered = []
@@ -1355,6 +1357,8 @@ def run_search(
     }
     summary["new_ads"] = max(0, len(unique) - summary["mongo_existing"]) if summary["mongo_dedup_verified"] else None
     summary["records_selected_for_processing"] = len(new_records)
+    if progress_callback:
+        progress_callback({"stage": "details", "pages": summary["pages_visited"], "found": len(unique), "total": len(new_records), "done": 0, "proxy_requests": summary["proxy_requests"]})
 
     availability_stop_due_to_block = False
     summary["reused_verified_details"] = 0
@@ -1778,6 +1782,8 @@ def run_search(
     commercial_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
     owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}
     summary["publisher_history_metrics"] = {"status": "not_requested", "profiles": 0, "matched_profiles": 0}
+    if progress_callback:
+        progress_callback({"stage": "profiles", "proxy_requests": summary["proxy_requests"]})
     profile_ids = sorted({str(row.get("seller_profile_id") or "") for row in records_out
                           if str(row.get("seller_profile_id") or "").isdigit()
                           and row.get("html_validation_status") == "OK"})
@@ -1812,6 +1818,8 @@ def run_search(
     if profile_metrics.get("stopped_on_profile_block"):
         summary["portal_blocked_count"] += 1
         summary["stopped_on_portal_block"] = True
+    if progress_callback:
+        progress_callback({"stage": "classification", "classification_total": len(records_out), "classification_done": 0})
     _reclassify_batch_by_exact_profile(records_out)
     for item in records_out:
         emit_staging_checkpoint(item, "final")

@@ -46,6 +46,49 @@ def _search(tmp_path, **kwargs):
                         live=True, output_dir=str(tmp_path), batch_id="test_full", **kwargs)
 
 
+def test_run_search_passes_discovery_progress_callback_once(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import pilot, proxy_manager
+    from scrapers.scraper_yapo.config import AppConfig
+
+    config = AppConfig()
+    config.data_dir = tmp_path / "data"
+    config.html_dumps_dir = tmp_path / "html"
+    config.llm_cache_dir = tmp_path / "llm"
+    config.reports_dir = tmp_path / "reports"
+    config.uf_auto_refresh_on_live = False
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda _config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    events = []
+    discovery_callbacks = []
+
+    def fake_discovery(_urls, **kwargs):
+        callback = kwargs["progress_callback"]
+        discovery_callbacks.append(callback)
+        assert kwargs.get("force_refresh") is not True
+        kwargs["report"].update({
+            "pages": [{"page_number": 1, "status": "empty", "listing_count": 0,
+                       "filter_validation": {"verified": True}}],
+            "pagination_complete": True,
+            "pagination_cause": "end_of_results",
+            "proxy_requests": 0,
+            "request_attempts": 0,
+            "successful_downloads": 0,
+            "cache_responses": 0,
+        })
+        callback({"phase": "discovery", "pages_visited": 1})
+        return []
+
+    monkeypatch.setattr(pilot, "discover_listing_urls", fake_discovery)
+    result = pilot.run_search(_search(tmp_path), config, progress_callback=events.append,
+                              fresh_detail_only=True)
+
+    assert discovery_callbacks == [events.append]
+    assert events[0] == {"phase": "discovery", "pages_visited": 1}
+    assert any(event.get("phase") == "discovery_complete" for event in events)
+    assert result["pagination_complete"] is True
+    assert result["ads_discovered_unique"] == 0
+
+
 def test_operational_refuses_caps_and_wrong_collection(tmp_path):
     config = SimpleNamespace(mongo_uri="configured", mongo_db="yapo", mongo_collection="propiedades_captacion")
     with pytest.raises(ValueError):
@@ -331,6 +374,147 @@ def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
     assert update["operational_collection_hold"] is True
     assert update["assignment_ready"] is False
     assert update["exclude_from_assignment"] is True
+
+
+def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore, _YAPO_COMPACT_DROP_FIELDS
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    existing = {
+        "_id": "existing", "created_at": "2024-01-02",
+        "details": {"raw": "cached parser data", "publicador": "CRM seller",
+                     "contact_phone": "+56911112222", "contact_email": "owner@example.test"},
+        "contact_email": "root@example.test",
+        "body_text": "duplicate body",
+        "image_urls": ["https://images.example/one.jpg", "https://images.example/two.jpg"],
+        "publisher_history": [
+            {"listing_id": "111", "comuna": "Maipú", "operation": "venta", "property_type": "casa"},
+            {"listing_id": "222", "comuna": "Pudahuel", "operacion": "arriendo", "tipo_propiedad": "departamento"},
+        ],
+        "manual_review": {"decision": "corredor"},
+        "manual_review_required": True,
+        "manual_review_batches": [{"batch": "local-audit"}],
+        "manual_audit_observations": [{"decision": "corredor"}],
+        "gestion": {"notas": ["contactado"]}, "asignacion": {"ejecutivo": "saved"},
+        "phone_original_value": "+56900000000",
+        "classification": {"state": "INCIERTO", "evidence": ["human-reviewed"]},
+    }
+    class Collection:
+        update = None
+        def find_one(self, query, projection):
+            return dict(existing)
+        def update_one(self, query, update):
+            self.update = update
+            return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    monkeypatch.setattr(MongoStore, "_sanitize_payload", lambda self, record: dict(record))
+    store = MongoStore(config, client=Client())
+
+    result = store.upsert_listing({
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "source_portal": "yapo", "classification": {"state": "CORREDOR_SEGURO"},
+        "yapo_batch_classification": {"state": "CORREDOR_SEGURO", "batch_id": "batch-test"},
+        "publicador": "stale scrape name", "contact_phone": "+56900000000",
+        "images": [], "quality_score": 90, "manual_review_required": False,
+    }, compact_legacy_yapo=True)
+
+    assert result["matched_count"] == 1
+    assert "$unset" in collection.update
+    unset = collection.update["$unset"]
+    assert {"details", "body_text", "image_urls", "main_image_url", "enlaces_fotos"} <= set(unset)
+    assert not (set(unset) & {"manual_review", "manual_review_batches", "manual_audit_observations",
+                              "gestion", "asignacion", "phone_original_value"})
+    update = collection.update["$set"]
+    assert "classification" not in update
+    assert update["yapo_batch_classification"]["state"] == "CORREDOR_SEGURO"
+    assert update["publicador"] == "CRM seller"
+    assert update["contact_phone"] == "+56911112222"
+    assert "contact_email" not in update
+    assert "contact_email" not in unset
+    assert "manual_review_required" not in update
+    assert update["images"] == []
+    assert update["publisher_history_summary"] == {
+        "observed_records": 2, "distinct_listing_ids": 2,
+        "communes": ["Maipú", "Pudahuel"], "operations": ["arriendo", "venta"],
+        "property_types": ["casa", "departamento"],
+    }
+    assert "gestion" not in update and "asignacion" not in update
+    assert set(unset) <= _YAPO_COMPACT_DROP_FIELDS
+
+
+def test_manual_classification_is_preserved_while_machine_uncertain_and_first_photo_are_saved(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    existing = {
+        "_id": "existing", "classification": {"state": "DUEÑO_PROBABLE", "evidence": ["human"]},
+        "manual_review": {"approved": True}, "images": [],
+    }
+    class Collection:
+        update = None
+        def find_one(self, query, projection):
+            return dict(existing)
+        def update_one(self, query, update):
+            self.update = update
+            return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    monkeypatch.setattr(MongoStore, "_sanitize_payload", lambda self, record: dict(record))
+    store = MongoStore(config, client=Client())
+    store.upsert_listing({
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "source_portal": "yapo", "classification": {"state": "INCIERTO"},
+        "yapo_batch_classification": {"state": "INCIERTO", "batch_id": "batch-test"},
+        "images": ["https://photos.example/first.jpg", "https://photos.example/second.jpg"],
+    }, compact_legacy_yapo=True)
+    update = collection.update["$set"]
+    assert "classification" not in update
+    assert update["yapo_batch_classification"]["state"] == "INCIERTO"
+    assert update["images"] == ["https://photos.example/first.jpg"]
+
+
+def test_non_uncertain_batch_state_removes_photos_even_when_manual_state_is_uncertain(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    existing = {
+        "_id": "existing", "classification": {"state": "INCIERTO"},
+        "manual_review": {"approved": True},
+        "images": ["https://photos.example/old.jpg"],
+    }
+    class Collection:
+        update = None
+        def find_one(self, query, projection):
+            return dict(existing)
+        def update_one(self, query, update):
+            self.update = update
+            return SimpleNamespace(matched_count=1, modified_count=1, upserted_id=None)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    monkeypatch.setattr(MongoStore, "_sanitize_payload", lambda self, record: dict(record))
+    MongoStore(config, client=Client()).upsert_listing({
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "source_portal": "yapo", "classification": {"state": "CORREDOR_SEGURO"},
+        "yapo_batch_classification": {"state": "CORREDOR_SEGURO", "batch_id": "batch-test"},
+        "images": ["https://photos.example/current.jpg"],
+    }, compact_legacy_yapo=True)
+    update = collection.update["$set"]
+    assert "classification" not in update
+    assert update["yapo_batch_classification"]["state"] == "CORREDOR_SEGURO"
+    assert update["images"] == []
 
 
 def test_mongo_payload_compaction_keeps_crm_fields_and_applies_photo_policy():

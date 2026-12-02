@@ -42,6 +42,30 @@ _YAPO_COMPACT_DROP_FIELDS = {
 }
 
 
+def _publisher_history_summary(history: Any) -> dict[str, Any]:
+    rows = history if isinstance(history, list) else []
+
+    def unique_values(primary: str, alternate: str | None = None, *, limit: int | None = None) -> list[str]:
+        values = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            value = row.get(primary) or (row.get(alternate) if alternate else None)
+            normalized = str(value or "").strip()
+            if normalized:
+                values.add(normalized)
+        ordered = sorted(values)
+        return ordered[:limit] if limit is not None else ordered
+
+    return {
+        "observed_records": len(rows),
+        "distinct_listing_ids": len(unique_values("listing_id")),
+        "communes": unique_values("comuna", limit=30),
+        "operations": unique_values("operation", "operacion"),
+        "property_types": unique_values("property_type", "tipo_propiedad"),
+    }
+
+
 def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
     """Keep CRM-facing fields and evidence; remove parser duplicates and cache artifacts."""
     payload = dict(record)
@@ -59,13 +83,7 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
         }
     history = payload.get("publisher_history") or details.get("publisher_history")
     if isinstance(history, list) and history:
-        payload["publisher_history_summary"] = {
-            "observed_records": len(history),
-            "distinct_listing_ids": len({str(row.get("listing_id") or "") for row in history if isinstance(row, dict) and row.get("listing_id")}),
-            "communes": sorted({str(row.get("comuna") or "") for row in history if isinstance(row, dict) and row.get("comuna")})[:30],
-            "operations": sorted({str(row.get("operation") or row.get("operacion") or "") for row in history if isinstance(row, dict) and (row.get("operation") or row.get("operacion"))}),
-            "property_types": sorted({str(row.get("property_type") or row.get("tipo_propiedad") or "") for row in history if isinstance(row, dict) and (row.get("property_type") or row.get("tipo_propiedad"))}),
-        }
+        payload["publisher_history_summary"] = _publisher_history_summary(history)
     more_ads = payload.get("publisher_more_ads") or details.get("publisher_more_ads")
     nested_ads = details.get("publisher_more_ads")
     if isinstance(nested_ads, dict) and (not isinstance(more_ads, dict) or not more_ads.get("real_estate_listing_ids")):
@@ -266,6 +284,21 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
+        if yapo_state and not isinstance(payload.get("yapo_batch_classification"), dict):
+            evidence = classification.get("evidence") or []
+            if isinstance(evidence, str):
+                evidence = [evidence]
+            payload["yapo_batch_classification"] = {
+                "state": yapo_state,
+                "classification_filter": classification.get("classification_filter") or payload.get("classification_filter") or "",
+                "reason": classification.get("reason") or classification.get("classification_reason") or "",
+                "evidence": evidence[:8] if isinstance(evidence, list) else [],
+                "source": classification.get("source") or "",
+                "classifier_version": classification.get("classifier_version") or classification.get("version") or "",
+                "confidence": classification.get("confidence"),
+                "batch_id": payload.get("batch_id") or payload.get("run_id") or "",
+                "classified_at": classification.get("classified_at") or payload.get("processed_at") or payload.get("updated_at"),
+            }
         try:
             from .classification_pipeline import CLASSIFIER_VERSION
         except ImportError:  # direct script execution
@@ -419,28 +452,109 @@ class MongoStore:
             or source.startswith(("manual_", "crm_manual_", "human_review_"))
         )
 
-    def upsert_listing(self, record: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _has_manual_audit_evidence(document: dict[str, Any]) -> bool:
+        classification = document.get("classification") if isinstance(document.get("classification"), dict) else {}
+        return bool(
+            document.get("manual_review")
+            or document.get("manual_review_batches")
+            or document.get("manual_audit_observations")
+            or classification.get("manual_review")
+        )
+
+    def upsert_listing(self, record: dict[str, Any], *, compact_legacy_yapo: bool = False) -> dict[str, Any]:
+        """Upsert a listing; optionally remove parser-only fields from one Yapo batch.
+
+        Compaction is opt-in so a routine Yapo refresh cannot alter unrelated
+        historical records. The caller must scope the request to the intended
+        batch. CRM and human-review fields are always protected.
+        """
         collection = self.collection()
         url = record.get("url") or record.get("source_url")
         if not url:
             raise ValueError("El registro no contiene URL.")
+        if compact_legacy_yapo and not self.normalize_listing_url(str(url)):
+            raise ValueError("La compactación solo admite anuncios Yapo identificados por URL.")
         payload = self._sanitize_payload(record)
         query = self._yapo_identity_query({**record, "url": url})
-        existing = collection.find_one(query, {
+        projection = {
             "_id": 1, "created_at": 1, "classification": 1,
             "fecha_publicacion": 1, "fecha_actualizacion": 1,
             "contact_phone": 1, "contact_email": 1, "manual_review": 1,
             "contact_whatsapp_url": 1, "manual_review_required": 1,
-        })
+            "manual_review_batches": 1, "manual_audit_observations": 1,
+            "images": 1, "image_urls": 1, "main_image_url": 1,
+            "publicador": 1, "vendedor_nombre": 1, "whatsapp_phone": 1,
+            "telefono": 1, "email": 1, "vendedor_email": 1,
+        }
+        if compact_legacy_yapo:
+            projection.update({
+                "details.publicador": 1, "details.contact_phone": 1,
+                "details.whatsapp_phone": 1, "details.telefono": 1, "details.phone": 1,
+                "details.contact_email": 1, "details.email": 1,
+                "details.vendedor_email": 1, "details.vendedor_nombre": 1,
+                "details.contact_whatsapp_url": 1, "details.whatsapp_url": 1,
+                "publisher_history": 1, "details.publisher_history": 1,
+                "publisher_history_summary": 1,
+                "publisher_profile_context": 1, "details.publisher_profile_context": 1,
+                "publisher_more_ads": 1, "details.publisher_more_ads": 1,
+                "publisher_field_provenance": 1, "details.publisher_field_provenance": 1,
+            })
+        existing = collection.find_one(query, projection)
+        protected_existing_contact_fields: set[str] = set()
+        promoted_nested_fields: set[str] = set()
         protected = {
             "_id", "created_at", "gestion", "asignacion", "asignaciones", "executive_assignments",
             "assigned_to", "assigned_executive", "historial_gestion", "management_history",
             "captacion_management_events", "captacion_management_date", "manual_review",
+            "manual_review_required",
             "telefono_normalizado", "phone_identity",
             "phone_identity_decision", "captacion_priority", "captacion_probability_sort",
             "captacion_comuna_sort", "captacion_price_sort", "captacion_sort_date",
         }
         if existing:
+            if compact_legacy_yapo:
+                old_details = existing.get("details") if isinstance(existing.get("details"), dict) else {}
+                if not payload.get("publisher_history_summary"):
+                    old_history = existing.get("publisher_history") or old_details.get("publisher_history")
+                    old_summary = existing.get("publisher_history_summary")
+                    if isinstance(old_summary, dict):
+                        payload["publisher_history_summary"] = old_summary
+                    elif isinstance(old_history, list):
+                        payload["publisher_history_summary"] = _publisher_history_summary(old_history)
+                for field in ("publisher_profile_context", "publisher_more_ads", "publisher_field_provenance"):
+                    if not payload.get(field):
+                        old_value = existing.get(field) or old_details.get(field)
+                        if isinstance(old_value, dict):
+                            payload[field] = old_value
+                nested_manual_fields = {
+                    "publicador": ("publicador",),
+                    "vendedor_nombre": ("vendedor_nombre",),
+                    "contact_phone": ("contact_phone", "telefono", "phone", "whatsapp_phone"),
+                    "whatsapp_phone": ("whatsapp_phone",),
+                    "telefono": ("telefono", "contact_phone"),
+                    "contact_email": ("contact_email", "email", "vendedor_email"),
+                    "email": ("email", "contact_email"),
+                    "vendedor_email": ("vendedor_email", "email", "contact_email"),
+                    "contact_whatsapp_url": ("contact_whatsapp_url", "whatsapp_url"),
+                }
+                for target, nested_keys in nested_manual_fields.items():
+                    root_value = existing.get(target)
+                    if root_value not in (None, "", [], {}):
+                        payload[target] = root_value
+                        protected_existing_contact_fields.add(target)
+                        continue
+                    old_value = next((old_details.get(key) for key in nested_keys
+                                      if old_details.get(key) not in (None, "", [], {})), None)
+                    if old_value is not None:
+                        payload[target] = old_value
+                        promoted_nested_fields.add(target)
+                for field in ("publicador", "vendedor_nombre", "contact_phone", "contact_email",
+                              "contact_whatsapp_url", "whatsapp_phone", "telefono", "email", "vendedor_email"):
+                    if field not in promoted_nested_fields and existing.get(field) not in (None, "", [], {}):
+                        payload[field] = existing[field]
+                        protected_existing_contact_fields.add(field)
+            protected.update(protected_existing_contact_fields)
             protected |= {key for key in payload if key.startswith(("gestion_", "asignacion_", "executive_", "crm_"))}
             if self._human_confirmed_classification(existing.get("classification"), existing):
                 preserved_classification = dict(existing.get("classification") or {})
@@ -458,6 +572,24 @@ class MongoStore:
                     "classification_filter", "commercial_route",
                     "review_priority", "classification_evidence", "classification_debug",
                 })
+            if self._has_manual_audit_evidence(existing):
+                protected.update({
+                    "classification", "classification_filter", "commercial_route",
+                    "review_priority", "classification_evidence", "classification_debug",
+                })
+            if "classification" in protected and "images" in payload:
+                existing_state = str((existing.get("classification") or {}).get("state") or "").upper()
+                batch_state = str((payload.get("yapo_batch_classification") or {}).get("state") or "").upper()
+                if batch_state == "INCIERTO":
+                    photos = payload.get("images") or existing.get("images") or existing.get("image_urls") or existing.get("main_image_url") or []
+                    if isinstance(photos, str):
+                        photos = [photos]
+                    first = photos[0] if isinstance(photos, list) and photos else ""
+                    if isinstance(first, dict):
+                        first = next((first.get(key) for key in ("url", "src", "image_url") if first.get(key)), "")
+                    payload["images"] = [first] if isinstance(first, str) and first.startswith("https://") else []
+                else:
+                    payload["images"] = []
             for date_field in ("fecha_publicacion", "fecha_actualizacion"):
                 if existing.get(date_field) and not payload.get(date_field):
                     protected.update({
@@ -470,7 +602,15 @@ class MongoStore:
                     prefix = key.removesuffix("_url")
                     protected.update({prefix + "_available", prefix + "_data_available"})
             update = {key: value for key, value in payload.items() if key not in protected}
-            result = collection.update_one(query, {"$set": update})
+            update_doc: dict[str, Any] = {"$set": update}
+            if compact_legacy_yapo:
+                unset = {
+                    key: "" for key in _YAPO_COMPACT_DROP_FIELDS
+                    if key not in protected and key not in update
+                }
+                if unset:
+                    update_doc["$unset"] = unset
+            result = collection.update_one(query, update_doc)
         else:
             insert_only = {key: value for key, value in payload.items() if key in {
                 "schema_version", "run_id", "batch_id", "source", "source_portal", "origen",

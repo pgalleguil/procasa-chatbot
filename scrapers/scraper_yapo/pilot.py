@@ -1182,8 +1182,6 @@ def run_search(
             page_filter_validator=_page_validator(search),
             progress_callback=progress_callback,
             should_stop=should_stop,
-            **({"force_refresh": True} if fresh_detail_only else {}),
-            **({"progress_callback": progress_callback} if progress_callback else {}),
         )
     except Exception as exc:
         discovered = []

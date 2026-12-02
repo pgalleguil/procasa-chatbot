@@ -151,6 +151,7 @@ def _audit_html(rows: list[dict[str, Any]], path: Path, batch_id: str) -> None:
                       "url": url, "profile_url": profile_url, "other_ads_count": max(0, int(count or 0)-1),
                       "title": row.get("title") or "", "description": row.get("description") or "",
                       "commune": row.get("comuna") or row.get("search_commune") or "",
+                      "page_number": row.get("page_number") or "",
                       "price": row.get("price_value") or row.get("price") or row.get("precio_raw") or "",
                       "currency": row.get("price_currency") or row.get("precio_moneda_original") or "",
                       "date": row.get("fecha_publicacion") or row.get("fecha_publicacion_raw") or "",
@@ -164,7 +165,7 @@ def _audit_html(rows: list[dict[str, Any]], path: Path, batch_id: str) -> None:
     page = f'''<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Auditoría Yapo</title><style>
 body{{font:15px system-ui;margin:0;background:#f1f5f9;color:#172033}}header{{background:#102344;color:white;padding:20px 5vw;position:sticky;top:0}}main{{max-width:1100px;margin:22px auto;padding:0 16px}}.card,.tools{{background:white;border:1px solid #d7e0eb;border-radius:12px;padding:16px;margin:12px 0}}.meta{{font-size:13px;color:#52657a}}.evidence{{background:#f6f8fb;border-left:3px solid #94a3b8;padding:8px;margin:6px 0}}.decision{{display:flex;gap:7px;flex-wrap:wrap}}button{{border:0;border-radius:7px;padding:9px 12px;cursor:pointer}}button.active{{background:#155e75;color:white}}textarea{{width:100%;min-height:60px}}a{{color:#075985}}</style>
 <header><h1>Auditoría humana independiente · PROCASA / Yapo</h1>{escaped_batch} · {len(cards)} fichas locales</header><main><section class="tools"><label>Clasificación <select id="filter"><option value="">Todas</option><option>CORREDOR_SEGURO</option><option>CORREDOR_PROBABLE</option><option>DUEÑO_PROBABLE</option><option>DUEÑO_SEGURO</option><option>INCIERTO</option></select></label> <button id="export">Exportar CSV</button><p>Decisiones guardadas localmente en este navegador. No modifica Mongo. La disponibilidad es la observación almacenada del piloto. Las fotos de inciertos se muestran como enlace y no se descargan durante esta auditoría.</p><b id="count"></b></section><section id="list"></section></main>
-<script>const rows={payload},key='procasa-yapo-audit-{escaped_batch}';function load(){{try{{return JSON.parse(localStorage.getItem(key)||'{{}}')}}catch{{return {{}}}}}}const esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}}[c]));function draw(){{let d=load(),f=document.getElementById('filter').value,root=document.getElementById('list');root.replaceChildren();for(const r of rows){{if(f&&f!==r.state)continue;let e=document.createElement('article');e.className='card';let link=r.url?`<a target="_blank" rel="noopener" href="${{esc(r.url)}}">Anuncio</a>`:'Enlace no disponible';let prof=r.profile_url?` · <a target="_blank" rel="noopener" href="${{esc(r.profile_url)}}">Perfil</a>`:'';let img=r.photo_url?`<p>Foto (solo incierto): <a target="_blank" rel="noopener" href="${{esc(r.photo_url)}}">abrir primera foto</a></p>`:'';let ev=(r.evidence||[]).map(x=>`<div class="evidence">${{esc(x)}}</div>`).join('');e.innerHTML=`<div class="meta">ID ${{esc(r.id)}} · ${{esc(r.commune)}} · ${{esc(r.price)}} ${{esc(r.currency)}} · disponibilidad ${{esc(r.availability)}} ${{esc(r.availability_checked_at)}}</div><h2>${{esc(r.title)}}</h2><div class="meta">Publicador: ${{esc(r.publisher)}} · otros anuncios observados: ${{esc(r.other_ads_count)}}<br>${{link}}${{prof}} · anterior: ${{esc(r.previous)}} · nueva: <b>${{esc(r.state)}}</b> · filtro ${{esc(r.filter)}} · ${{esc(r.date)}}</div><details><summary>Descripción y evidencia</summary><p>${{esc(r.description)}}</p><p><b>Motivo:</b> ${{esc(r.reason)}}</p>${{ev}}</details>${{img}}<div class="decision">${{['Propietario','Corredor','Incierto','No disponible',''].map(v=>`<button data-v="${{v}}" class="${{(d[r.id]||'')===v&&v?'active':''}}">${{v||'Limpiar'}}</button>`).join('')}}</div>`;e.onclick=x=>{{let b=x.target.closest('button[data-v]');if(!b)return;d=load();if(b.dataset.v)d[r.id]=b.dataset.v;else delete d[r.id];localStorage.setItem(key,JSON.stringify(d));draw();}};root.append(e);}}document.getElementById('count').textContent=Object.keys(d).length+' decisiones registradas de '+rows.length;}}document.getElementById('filter').onchange=draw;document.getElementById('export').onclick=()=>{{let d=load(),cols=['id','publisher','url','state','previous','filter','reason','decision'],q=v=>'"'+String(v??'').replaceAll('"','""')+'"';let csv=[cols.join(','),...rows.map(r=>cols.map(k=>q(k==='decision'?d[r.id]||'':r[k])).join(','))].join('\\r\\n'),a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+csv],{{type:'text/csv;charset=utf-8'}}));a.download='auditoria_yapo_decisiones.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}};draw();</script></html>'''
+<script>const rows={payload},key='procasa-yapo-audit-{escaped_batch}';function load(){{try{{return JSON.parse(localStorage.getItem(key)||'{{}}')}}catch{{return {{}}}}}}const esc=s=>String(s??'').replace(/[&<>\"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}}[c]));function draw(){{let d=load(),f=document.getElementById('filter').value,root=document.getElementById('list');root.replaceChildren();for(const r of rows){{if(f&&f!==r.state)continue;let e=document.createElement('article');e.className='card';let link=r.url?`<a target="_blank" rel="noopener" href="${{esc(r.url)}}">Anuncio</a>`:'Enlace no disponible';let prof=r.profile_url?` · <a target="_blank" rel="noopener" href="${{esc(r.profile_url)}}">Perfil</a>`:'';let img=r.photo_url?`<p>Foto (solo incierto): <a target="_blank" rel="noopener" href="${{esc(r.photo_url)}}">abrir primera foto</a></p>`:'';let ev=(r.evidence||[]).map(x=>`<div class="evidence">${{esc(x)}}</div>`).join('');e.innerHTML=`<div class="meta">Página ${{esc(r.page_number)}} · ID ${{esc(r.id)}} · ${{esc(r.commune)}} · ${{esc(r.price)}} ${{esc(r.currency)}} · disponibilidad ${{esc(r.availability)}} ${{esc(r.availability_checked_at)}}</div><h2>${{esc(r.title)}}</h2><div class="meta">Publicador: ${{esc(r.publisher)}} · otros anuncios observados: ${{esc(r.other_ads_count)}}<br>${{link}}${{prof}} · anterior: ${{esc(r.previous)}} · nueva: <b>${{esc(r.state)}}</b> · filtro ${{esc(r.filter)}} · ${{esc(r.date)}}</div><details><summary>Descripción y evidencia</summary><p>${{esc(r.description)}}</p><p><b>Motivo:</b> ${{esc(r.reason)}}</p>${{ev}}</details>${{img}}<div class="decision">${{['Propietario','Corredor','Incierto','No disponible',''].map(v=>`<button data-v="${{v}}" class="${{(d[r.id]||'')===v&&v?'active':''}}">${{v||'Limpiar'}}</button>`).join('')}}</div>`;e.onclick=x=>{{let b=x.target.closest('button[data-v]');if(!b)return;d=load();if(b.dataset.v)d[r.id]=b.dataset.v;else delete d[r.id];localStorage.setItem(key,JSON.stringify(d));draw();}};root.append(e);}}document.getElementById('count').textContent=Object.keys(d).length+' decisiones registradas de '+rows.length;}}document.getElementById('filter').onchange=draw;document.getElementById('export').onclick=()=>{{let d=load(),cols=['id','publisher','url','state','previous','filter','reason','decision'],q=v=>'"'+String(v??'').replaceAll('"','""')+'"';let csv=[cols.join(','),...rows.map(r=>cols.map(k=>q(k==='decision'?d[r.id]||'':r[k])).join(','))].join('\\r\\n'),a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\\ufeff'+csv],{{type:'text/csv;charset=utf-8'}}));a.download='auditoria_yapo_decisiones.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}};draw();</script></html>'''
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(page, encoding="utf-8")
 
@@ -189,7 +190,7 @@ def _coverage(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> dict[str, int]:
     """Deterministic triage sample; deliberately not treated as a precision sample."""
-    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_RULES": []}
+    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_IA": []}
     forced: dict[str, dict[str, Any]] = {}
     for row in rows:
         result = row.get("classification") or {}
@@ -199,24 +200,52 @@ def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> d
         if str(result.get("state") or "") in {"DUEÑO_PROBABLE", "DUEÑO_SEGURO", "INCIERTO"}:
             forced[str(row.get("listing_id") or "")] = row
     selected: dict[str, tuple[dict[str, Any], str]] = {}
-    for stage, candidates in strata.items():
-        ordered = sorted(candidates, key=lambda row: hashlib.sha256(
+    def stable_order(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(candidates, key=lambda row: hashlib.sha256(
             f"procasa-yapo-20261202|{row.get('listing_id') or ''}".encode("utf-8")
         ).hexdigest())
-        keep = len(ordered) if stage == "3_TITLE_DESCRIPTION_RULES" else min(10, len(ordered))
-        for row in ordered[:keep]:
+    def depth_group(row: dict[str, Any]) -> str:
+        try:
+            page_number = int(row.get("page_number") or 0)
+        except (TypeError, ValueError):
+            page_number = 0
+        for label, low, high in (("1-5", 1, 5), ("6-10", 6, 10), ("11-20", 11, 20), ("21-34", 21, 34)):
+            if low <= page_number <= high:
+                return label
+        return "other"
+
+    for stage, candidates in strata.items():
+        ordered = stable_order(candidates)
+        if stage == "3_TITLE_DESCRIPTION_IA":
+            chosen = ordered
+        else:
+            # Include every available depth band for each deterministic broker
+            # filter sample, with up to three per band, then backfill to 12.
+            chosen = []
+            for label in ("1-5", "6-10", "11-20", "21-34"):
+                chosen.extend([row for row in ordered if depth_group(row) == label][:3])
+            chosen_ids = {str(row.get("listing_id") or "") for row in chosen}
+            for row in ordered:
+                if len(chosen) >= 12:
+                    break
+                if str(row.get("listing_id") or "") not in chosen_ids:
+                    chosen.append(row)
+                    chosen_ids.add(str(row.get("listing_id") or ""))
+        for row in chosen:
             selected.setdefault(str(row.get("listing_id") or ""), (row, stage))
     for listing_id, row in forced.items():
         selected.setdefault(listing_id, (row, "all_owner_or_uncertain"))
     path.parent.mkdir(parents=True, exist_ok=True)
     counts = Counter()
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["listing_id", "stratum", "previous_state", "new_state", "decision", "url", "reason", "evidence"])
+        writer = csv.DictWriter(handle, fieldnames=["listing_id", "stratum", "page_number", "page_depth_group",
+                                                    "previous_state", "new_state", "decision", "url", "reason", "evidence"])
         writer.writeheader()
         for listing_id, (row, stratum) in sorted(selected.items()):
             classification = row.get("classification") or {}
             writer.writerow({
                 "listing_id": listing_id, "stratum": stratum,
+                "page_number": row.get("page_number") or "", "page_depth_group": depth_group(row),
                 "previous_state": (row.get("classification_previous") or {}).get("state") or "",
                 "new_state": classification.get("state") or "",
                 "decision": "", "url": row.get("canonical_url") or row.get("url") or "",

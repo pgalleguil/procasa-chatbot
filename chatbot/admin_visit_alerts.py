@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import logging
 import os
 import re
+import unicodedata
+from zoneinfo import ZoneInfo
 
 from pymongo import ReturnDocument
 
@@ -67,6 +69,8 @@ def _claim(db, lead_id, oid):
         projection={"_id": 1, "prospecto": 1, "codigo": 1,
                     "codigo_propiedad": 1, "comuna": 1, "phone": 1,
                     "operacion": 1, "tipo": 1, "precio_uf": 1, "precio_clp": 1,
+                    "canal_envio": 1, "origen": 1, "portal_origen": 1,
+                    "conversation_id": 1, "messages": {"$slice": 1}, "source_events": 1,
                     "lifecycle": 1, "ejecutivo_asignado": 1,
                     "commercial_intelligence.opportunities": 1},
         return_document=ReturnDocument.AFTER,
@@ -125,17 +129,19 @@ def _operation(doc):
     return None
 
 
-def _amount(value, currency):
+def _amount(value, currency, operation):
     if isinstance(value, bool) or value is None:
         return None
     try:
         amount = Decimal(str(value))
         if not amount.is_finite() or amount <= 0 or amount > Decimal("1000000000000000"):
             return None
-        raw = format(amount, ".0f" if currency == "CLP" else ".2f")
-        if currency == "UF":
+        integer = currency == "CLP" or operation == "Venta"
+        rounded = amount.quantize(Decimal("1" if integer else "0.01"), rounding=ROUND_HALF_UP)
+        raw = format(rounded, ",.0f" if integer else ",.2f")
+        if not integer:
             raw = raw.rstrip("0").rstrip(".")
-        formatted = raw.replace(".", ",")
+        formatted = raw.translate(str.maketrans(",.", ".,"))
         return ("$" if currency == "CLP" else "UF ") + formatted
     except (InvalidOperation, ValueError, TypeError):
         return None
@@ -152,7 +158,7 @@ def _price(doc, property_data, operation):
                                     ("moneda_publicacion", "precio_publicado_original")):
         currency = str(data.get(currency_key) or "").upper()
         if currency in ("CLP", "UF"):
-            price = _amount(data.get(value_key), currency)
+            price = _amount(data.get(value_key), currency, operation)
             if price:
                 published[currency] = price
                 break
@@ -161,12 +167,76 @@ def _price(doc, property_data, operation):
     for currency, key in (("CLP", "precio_clp"), ("UF", "precio_uf")):
         price = published.get(currency)
         if not price:
-            price = _amount(data.get(key), currency)
+            price = _amount(data.get(key), currency, operation)
             if not price and not published and not data:
-                price = _amount(prospect.get(key) or doc.get(key), currency)
+                price = _amount(prospect.get(key) or doc.get(key), currency, operation)
         if price:
             amounts.append(price)
     return " | ".join(amounts) or "No informado"
+
+
+def _source_key(value):
+    normalized = unicodedata.normalize("NFKD", str(value or "").lower())
+    return re.sub(r"[^a-z0-9]", "", normalized)
+
+
+def _portal(value):
+    return {
+        "mercadolibre": "Mercado Libre", "portal inmobiliario": "Portal Inmobiliario",
+        "portalinmobiliario": "Portal Inmobiliario", "yapo": "Yapo",
+        "proppit": "Proppit", "propit": "Proppit", "propoit": "Proppit",
+        "enlaceinmobiliario": "Enlace Inmobiliario",
+        "chilepropiedades": "ChilePropiedades", "sitioweb": "Sitio Web",
+        "procasa": "Sitio Web", "otro": "Otro", "toctoc": "TOCTOC",
+    }.get(_source_key(value))
+
+
+def _stamp(value):
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(
+            str(value).replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=ZoneInfo("America/Santiago")) if parsed.tzinfo is None else parsed
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _origin(doc):
+    """Distinguish acquisition channel from portal; prefer proven initial entry."""
+    prospect = doc.get("prospecto") or {}
+    raw = _source_key(doc.get("canal_envio"))
+    if raw.startswith("convecta"):
+        channel = "Convecta"
+    elif raw in {"leadmanual", "manual", "correo", "email", "correoelectronico"}:
+        channel = "Correo"
+    elif raw == "whatsapp":
+        channel = "WhatsApp"
+    else:
+        channel = None
+    original_portal = (_portal(prospect.get("portal_origen"))
+                       or _portal(doc.get("portal_origen"))
+                       or _portal(prospect.get("origen")))
+    first = next(iter(doc.get("messages") or []), {})
+    first_at = _stamp(first.get("timestamp"))
+    office_first = (doc.get("conversation_id") and first.get("role") == "user"
+                    and first.get("actor_type") in (None, "customer")
+                    and first.get("channel") in (None, "whatsapp", "office_whatsapp"))
+    events = [x for x in (doc.get("source_events") or []) if isinstance(x, dict)]
+    event_times = [t for x in events if (t := _stamp(x.get("contact_date"))) is not None]
+    # Later Convecta deduplication must not replace an earlier verified
+    # chatbot ingress. Never infer precedence from ingestion delay alone.
+    if (channel == "Convecta" and office_first and first_at and event_times
+            and all(first_at < t for t in event_times)
+            and (original_portal or _source_key(prospect.get("origen")) == "whatsapp")):
+        return "WhatsApp | " + (original_portal or "Sin portal identificado")
+    if channel is None and (office_first or _source_key(prospect.get("origen")) == "whatsapp"):
+        channel = "WhatsApp"
+    if channel in {"Convecta", "Correo"}:
+        portal = _portal(doc.get("origen")) or original_portal
+        if not portal and raw.startswith("convecta"):
+            portal = _portal(raw.removeprefix("convectaprop360"))
+    else:
+        portal = original_portal or _portal(doc.get("origen"))
+    return (channel or "Canal no informado") + " | " + (portal or "Sin portal identificado")
 
 
 def _message(doc, oid, property_data=None):
@@ -205,6 +275,7 @@ def _message(doc, oid, property_data=None):
             f"Cliente: {clean(prospect.get('nombre'))} | {phone}\n"
             f"{clean(operation)} | {property_type.capitalize()} | {commune}\n"
             f"Precio: {_price(doc, property_data, operation)}\n"
+            f"Origen: {_origin(doc)}\n"
             f"Propiedad: {property_url}")
 
 

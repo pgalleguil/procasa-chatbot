@@ -135,7 +135,7 @@ def _amount(value, currency):
         raw = format(amount, ",.0f" if currency == "CLP" else ",.2f")
         if currency == "UF":
             raw = raw.rstrip("0").rstrip(".")
-        formatted = raw.replace(",", "\\x00").replace(".", ",").replace("\\x00", ".")
+        formatted = raw.translate(str.maketrans(",.", ".,"))
         return ("$" if currency == "CLP" else "UF ") + formatted
     except (InvalidOperation, ValueError, TypeError):
         return None
@@ -194,7 +194,7 @@ def _message(doc, oid, property_data=None):
     location = property_data.get("ubicacion") or {}
     property_url = f"https://www.procasa.cl/{code}" if code else "No disponible"
     phone = str(doc.get("phone") or "").strip()
-    if not re.fullmatch(r"\\+?[0-9]{7,15}", phone):
+    if not re.fullmatch(r"\+?[0-9]{7,15}", phone):
         phone = "No informado"
     return ("🏠 PROCASA | VISITA SOLICITADA\n"
             f"Cliente: {clean(prospect.get('nombre'))}\n"

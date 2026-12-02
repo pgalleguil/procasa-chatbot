@@ -267,10 +267,13 @@ async def test_visit_alert_two_recipients_independent_delivery(monkeypatch):
     monkeypatch.setattr(alerts, "_reserve_shared", reserve)
     records = []
     monkeypatch.setattr(alerts, "_record_delivery", lambda *args: records.append(args[2:]))
+    pause = AsyncMock()
+    monkeypatch.setattr(alerts.asyncio, "sleep", pause)
     sender = AsyncMock(side_effect=[RuntimeError("synthetic failure"),
                                    {"success": True, "provider_message_id": "jorge-id"}])
     assert await alerts.process_due(object(), send=sender,
         recipient_lookup=lambda _: "pablo-test", supervisor_lookup=lambda _: "jorge-test") == ["partial_delivery"]
+    pause.assert_awaited_once_with(5)
     assert claims == ["pablo", "jorge"]
     assert [call.args[0] for call in sender.await_args_list] == ["pablo-test", "jorge-test"]
     assert sender.await_args_list[0].args[1] == sender.await_args_list[1].args[1]

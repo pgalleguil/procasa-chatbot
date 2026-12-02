@@ -941,6 +941,7 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]], *, ope
         "seller_jsonld_name", "contact_badges_text", "publisher_field_provenance",
         "publisher_profile_context", "publisher_history", "title", "description", "descripcion", "images", "image_urls",
         "comuna", "comuna_slug", "direccion_exacta", "operation", "property_type",
+        "filter_status", "html_validation_status", "availability_status",
     )
     for index, record in enumerate(records_out):
         details = record.get("details")
@@ -1812,6 +1813,7 @@ def run_search(
             records_out,
             config,
             batch_id=batch_id,
+            **({"skip_known_identity": True} if operational_priority else {}),
         )
     profile_metrics = summary.get("publisher_profile_metrics") or {}
     if profile_metrics.get("stopped_on_profile_block"):

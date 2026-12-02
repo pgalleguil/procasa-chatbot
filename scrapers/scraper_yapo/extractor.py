@@ -1062,9 +1062,13 @@ def extract_listing_fields(
     canonical_url = canonical.get("href", "").strip() if canonical else source_url
 
     descripcion_is_truncated = bool(description_summary) or _is_source_truncated(description, description_source, soup)
+    from scrapers.scraper_yapo.publication_date import publication_candidates, normalize_publication_date
+    publication = publication_candidates(soup, product_jsonld) if include_listing_details else []
 
     return {
         "source_url": source_url,
+        "publication_date_candidates": publication,
+        **normalize_publication_date(publication),
         "title": title,
         "title_source": title_source or "missing",
         "title_original_len": len(title),

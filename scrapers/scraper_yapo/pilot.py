@@ -930,7 +930,7 @@ def _apply_yapo_availability_hold(record: dict[str, Any]) -> None:
     record["assignment_block_reasons"] = classification["assignment_block_reasons"]
 
 
-def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> None:
+def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]], *, operational_priority=False, adjudicator=None) -> None:
     """Apply exact-profile evidence after every listing in the search batch is parsed."""
     indexes: list[int] = []
     classifier_inputs: list[dict[str, Any]] = []
@@ -955,7 +955,11 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
         indexes.append(index)
         classifier_inputs.append(extracted)
 
-    batch_results = classify_yapo_batch(classifier_inputs) if classifier_inputs else []
+    if operational_priority:
+        from .operational_classifier import classify_operational_batch
+        batch_results = classify_operational_batch(classifier_inputs, adjudicator=adjudicator)
+    else:
+        batch_results = classify_yapo_batch(classifier_inputs) if classifier_inputs else []
     for index, result in zip(indexes, batch_results):
         record = records_out[index]
         if isinstance(result, dict):
@@ -971,11 +975,14 @@ def _reclassify_batch_by_exact_profile(records_out: list[dict[str, Any]]) -> Non
                 "contradictions": result.get("contradictions") or [],
                 "requires_review": result.get("requires_review"),
                 "profile_corroboration": result.get("profile_corroboration"),
-                "deepseek_enabled": False,
-                "deepseek_call_executed": False,
+                "deepseek_enabled": adjudicator is not None,
+                "deepseek_call_executed": bool(result.get("deepseek_call_executed")),
             }
+            if operational_priority:
+                record["deepseek_call_executed"] = bool(result.get("deepseek_call_executed"))
+                record["deepseek_status"] = result.get("deepseek_status")
             record["pipeline_complete"] = bool(
-                not record.get("extraction_issues")
+                not result.get("deepseek_required") and not record.get("extraction_issues")
                 and result.get("state") in {
                     "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_SEGURO", "DUEÑO_PROBABLE",
                 }
@@ -998,6 +1005,8 @@ def run_search(
     verify_current_availability: bool = False,
     fresh_detail_only: bool = False,
     resume_records: dict[str, dict[str, Any]] | None = None,
+    operational_priority: bool = False,
+    adjudicator=None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
@@ -1808,7 +1817,7 @@ def run_search(
     if profile_metrics.get("stopped_on_profile_block"):
         summary["portal_blocked_count"] += 1
         summary["stopped_on_portal_block"] = True
-    _reclassify_batch_by_exact_profile(records_out)
+    _reclassify_batch_by_exact_profile(records_out, operational_priority=operational_priority, adjudicator=adjudicator)
     for item in records_out:
         emit_staging_checkpoint(item, "final")
     class_counts: dict[str, int] = {}

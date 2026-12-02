@@ -16,7 +16,7 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v11-identity-first"
+VERSION = "yapo-operational-v12-registry-and-ads"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
 TEXT = "3_TITLE_DESCRIPTION_IA"
@@ -38,8 +38,11 @@ def identity_gate(extracted):
             and registry.get("matched") is True and not registry.get("conflict")
             and registry.get("entity_type") == "BROKER" and registry.get("active") is True):
         match_type = str(registry.get("match_type") or "EXACT_REGISTRY_KEY")
-        return {"reason": "Perfil o alias coincidente con identidad de corredor confirmada en el registro interno.",
-                "evidence": ["broker_registry:" + match_type], "source": "broker_identity_registry"}
+        collection = str(registry.get("registry_collection") or "broker_identities")
+        ref = str(registry.get("registry_identity_id") or "")
+        return {"reason": "Identidad coincidente con corredor registrado en MongoDB.",
+                "evidence": ["broker_registry:" + match_type, "registry_collection:" + collection] + (["registry_identity_id:" + ref] if ref else []),
+                "source": "broker_identity_registry"}
     confirmed = _confirmed_identity_values(extracted)
     if not confirmed:
         return None
@@ -80,6 +83,30 @@ def _route_broker(result, source, reason, evidence, stage):
     return result
 
 
+def multiple_ads_gate(row):
+    """Use only attributable real-estate IDs; reject explicit duplicates.
+
+    Reusable by the profile-enrichment scheduler to avoid needless requests.
+    """
+    metadata_incomplete = False
+    ids, source = _multiple_publisher_ads(row)
+    if not ids:
+        # The seller-specific rail is an attributed inventory of ads. A
+        # verified distinct ID suffices for our commercial rule, except
+        # demonstrable republications. Missing card data is disclosed.
+        rail = row.get("publisher_more_ads") or {}
+        ev = _publisher_more_ads_evidence(row)
+        current = str(row.get("listing_id") or "")
+        if ev and current.isdigit():
+            by_id = {str(card.get("listing_id")): card for card in rail.get("real_estate_listing_cards") or [] if isinstance(card, dict)}
+            others = sorted(set(str(v) for v in rail.get("real_estate_listing_ids") or []) & set(ev[0]["listing_ids"]))
+            others = [v for v in others if v.isdigit() and v != current and not _same_property_candidate(row, by_id.get(v, {}))]
+            if others:
+                ids, source = [current, *others], "attributed_seller_rail_distinct_ad_ids"
+                metadata_incomplete = any(not _confirmed_distinct_property(row, by_id.get(v, {})) for v in others)
+    return ids, source, metadata_incomplete
+
+
 def classify_operational_batch(records, *, adjudicator=None):
     """Only unresolved, verified text records reach the optional IA adjudicator."""
     # Persisted and checkpoint rows may carry the original seller rail only
@@ -117,21 +144,9 @@ def classify_operational_batch(records, *, adjudicator=None):
         if identity:
             _route_broker(result, identity["source"], identity["reason"], identity["evidence"], IDENTITY)
             continue
-        ids, source = _multiple_publisher_ads(row)
-        if not ids:
-            # The seller-specific rail is an attributed inventory of ads. A
-            # verified distinct ID suffices for our commercial rule, except
-            # demonstrable republications. Missing card data is disclosed.
-            rail = row.get("publisher_more_ads") or {}
-            ev = _publisher_more_ads_evidence(row)
-            current = str(row.get("listing_id") or "")
-            if ev and current.isdigit():
-                by_id = {str(card.get("listing_id")): card for card in rail.get("real_estate_listing_cards") or [] if isinstance(card, dict)}
-                others = sorted(set(str(v) for v in rail.get("real_estate_listing_ids") or []) & set(ev[0]["listing_ids"]))
-                others = [v for v in others if v.isdigit() and v != current and not _same_property_candidate(row, by_id.get(v, {}))]
-                if others:
-                    ids, source = [current, *others], "attributed_seller_rail_distinct_ad_ids"
-                    result["distinct_property_metadata_incomplete"] = any(not _confirmed_distinct_property(row, by_id.get(v, {})) for v in others)
+        ids, source, incomplete_metadata = multiple_ads_gate(row)
+        if incomplete_metadata:
+            result["distinct_property_metadata_incomplete"] = True
         if not ids:
             profile = str(row.get("seller_profile_id") or "")
             current = str(row.get("listing_id") or "")
@@ -143,6 +158,9 @@ def classify_operational_batch(records, *, adjudicator=None):
             if current.isdigit() and other_ids:
                 ids, source = [current, *sorted(other_ids)], "exact_profile_current_batch"
         if ids:
+            # Preserve the decisive identifiers so a persisted decision can be audited.
+            result["decisive_listing_ids"] = sorted(set(ids))
+            result["decisive_ads_source"] = source
             _apply_multiple_ads_policy(result, ids, source)
             _route_broker(result, "operational_multiple_publisher_ads", result["reason"], result.get("evidence") or [], MULTIPLE)
             result["requires_review"] = True

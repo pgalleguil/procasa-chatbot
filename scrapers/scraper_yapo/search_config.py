@@ -227,9 +227,12 @@ class SearchConfig:
     output_dir: str = ""
     batch_id: str = ""
     live: bool = False
+    detail_filters: dict[str, Any] = field(default_factory=dict)
     region_slug: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        from .detail_filters import normalize_filters
+        object.__setattr__(self, "detail_filters", normalize_filters(self.detail_filters))
         region_slug = normalize_region_slug(self.region)
         communes = _commune_values(self.communes)
         operation_key = normalize_commune_slug(self.operation) or ""
@@ -363,6 +366,7 @@ class SearchConfig:
             "bathrooms_max": _fmt(self.bathrooms_max),
             "surface_min_m2": _fmt(self.surface_min_m2),
             "surface_max_m2": _fmt(self.surface_max_m2),
+            "detail_filters": self.detail_filters,
             "filter_tokens": list(self.filter_tokens()),
             "max_pages": self.max_pages,
             "max_listings": self.max_listings,

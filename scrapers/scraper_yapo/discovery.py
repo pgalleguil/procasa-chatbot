@@ -663,6 +663,7 @@ def discover_listing_urls(
     config: AppConfig | None = None,
     proxy_manager: ProxyManager | None = None,
     page_filter_validator: Callable[[str, str], dict[str, Any]] | None = None,
+    force_refresh: bool = False,
 ) -> list[dict]:
     config = config or AppConfig()
     config.ensure_layout()
@@ -725,9 +726,12 @@ def discover_listing_urls(
             else:
                 try:
                     cache_exists = html_path_for_url(current_url, config, batch_id=batch_id).exists()
-                    if not cache_exists and proxy_manager.has_proxies():
+                    if (force_refresh or not cache_exists) and proxy_manager.has_proxies():
                         report["request_attempts"] += 1
-                    download = download_html(current_url, config, proxy_manager, batch_id=batch_id)
+                    if force_refresh:
+                        download = download_html(current_url, config, proxy_manager, batch_id=batch_id, force_refresh=True)
+                    else:
+                        download = download_html(current_url, config, proxy_manager, batch_id=batch_id)
                 except Exception as exc:
                     message = str(exc)
                     report["pages"].append({"page_number": page_number, "url": current_url, "status": "blocked" if "BLOCKED" in message else "error", "listing_count": None, "duplicate_count": None, "error": message})

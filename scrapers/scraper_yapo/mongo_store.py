@@ -274,7 +274,11 @@ class MongoStore:
             raise ValueError("El registro no contiene URL.")
         payload = self._sanitize_payload(record)
         query = self._yapo_identity_query({**record, "url": url})
-        existing = collection.find_one(query, {"_id": 1, "created_at": 1, "classification": 1})
+        existing = collection.find_one(query, {
+            "_id": 1, "created_at": 1, "classification": 1,
+            "fecha_publicacion": 1, "contact_phone": 1, "contact_email": 1,
+            "contact_whatsapp_url": 1, "manual_review_required": 1,
+        })
         protected = {
             "_id", "created_at", "gestion", "asignacion", "asignaciones", "executive_assignments",
             "assigned_to", "assigned_executive", "historial_gestion", "management_history",
@@ -286,7 +290,24 @@ class MongoStore:
         if existing:
             protected |= {key for key in payload if key.startswith(("gestion_", "asignacion_", "executive_", "crm_"))}
             if self._human_confirmed_classification(existing.get("classification")):
-                protected.add("classification")
+                protected.update({
+                    "classification", "classification_filter", "commercial_route",
+                    "review_priority", "classification_evidence", "classification_debug",
+                    "assignment_ready", "exclude_from_assignment", "assignment_block_reasons",
+                })
+            if record.get("operational_collection_hold"):
+                # Preserve an existing human decision; new documents are held.
+                protected.update({"manual_review_required", "operational_collection_hold"})
+            if existing.get("fecha_publicacion") and not payload.get("fecha_publicacion"):
+                protected.update({
+                    "fecha_publicacion", "fecha_publicacion_raw", "fecha_publicacion_source",
+                    "fecha_publicacion_status", "fecha_publicacion_evidence",
+                })
+            for key in ("contact_phone", "contact_email", "contact_whatsapp_url"):
+                if existing.get(key) and not payload.get(key):
+                    protected.add(key)
+                    prefix = key.removesuffix("_url")
+                    protected.update({prefix + "_available", prefix + "_data_available"})
             update = {key: value for key, value in payload.items() if key not in protected}
             result = collection.update_one(query, {"$set": update})
         else:

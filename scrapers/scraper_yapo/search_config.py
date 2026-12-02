@@ -231,7 +231,10 @@ class SearchConfig:
     region_slug: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        from .detail_filters import normalize_filters
+        try:
+            from .detail_filters import normalize_filters
+        except ImportError:  # direct module execution
+            from detail_filters import normalize_filters
         object.__setattr__(self, "detail_filters", normalize_filters(self.detail_filters))
         region_slug = normalize_region_slug(self.region)
         communes = _commune_values(self.communes)

@@ -67,6 +67,10 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
             "property_types": sorted({str(row.get("property_type") or row.get("tipo_propiedad") or "") for row in history if isinstance(row, dict) and (row.get("property_type") or row.get("tipo_propiedad"))}),
         }
     more_ads = payload.get("publisher_more_ads") or details.get("publisher_more_ads")
+    nested_ads = details.get("publisher_more_ads")
+    if isinstance(nested_ads, dict) and (not isinstance(more_ads, dict) or not more_ads.get("real_estate_listing_ids")):
+        if str(nested_ads.get("publisher_profile_id") or "") and str(nested_ads.get("publisher_profile_id")) == str(payload.get("seller_profile_id") or details.get("seller_profile_id") or ""):
+            more_ads = nested_ads
     if isinstance(more_ads, dict):
         ids = more_ads.get("real_estate_listing_ids") or more_ads.get("listing_ids") or []
         payload["publisher_more_ads"] = {
@@ -87,10 +91,22 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
         if verified_ids:
             payload["publisher_more_ads"]["listing_ids"] = verified_ids
             payload["publisher_more_ads"]["real_estate_listing_ids"] = verified_ids
-        payload["publisher_more_ads"]["real_estate_listing_count"] = len(set(str(value) for value in ids if value))
+        cards = [card for card in more_ads.get("real_estate_listing_cards", [])
+                 if isinstance(card, dict) and str(card.get("listing_id") or "") in verified_ids]
+        if cards:
+            payload["publisher_more_ads"]["real_estate_listing_cards"] = [
+                {key: card[key] for key in ("listing_id", "title", "comuna", "comuna_slug", "direccion_exacta") if key in card}
+                for card in cards
+            ]
+        # A legacy count is useful for audit only; it is not a list of verified IDs.
+        old_count = more_ads.get("real_estate_listing_count")
+        payload["publisher_more_ads"]["real_estate_listing_count"] = (
+            len(set(str(value) for value in ids if value)) if ids
+            else old_count if isinstance(old_count, int) and old_count >= 0 else 0
+        )
     provenance = payload.get("publisher_field_provenance") or details.get("publisher_field_provenance")
     if isinstance(provenance, dict):
-        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "listing_advertiser") if key in provenance}
+        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "contact_name", "contact_logo_alt", "listing_advertiser") if key in provenance}
         if keep:
             payload["publisher_field_provenance"] = keep
     for key in _YAPO_COMPACT_DROP_FIELDS:

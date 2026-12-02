@@ -119,3 +119,17 @@ python run_owner_hunt.py run-full --start-url "https://www.yapo.cl/..." --until-
 python run_owner_hunt.py export --batch-id owner_hunt_20260708_001
 python verify_clean_owner_hunt.py
 ```
+
+
+## Política operativa v11: prioridad de captación
+
+Para búsquedas mediante `run_operational_search`, el orden es:
+1. Identidad confirmada del publicador (catálogo o nombre comercial inmobiliario). Resultado CORREDOR_SEGURO, ruta canje potencial; sin llamada IA.
+2. Otros anuncios inmobiliarios atribuibles al mismo publicador, con IDs distintos. Excluir republicaciones identificables; si faltan metadatos para confirmar inmuebles distintos, marcarlo explícitamente. Resultado comercial CORREDOR_SEGURO, no prueba jurídica de ocupación.
+3. Título y descripción. Solo los restantes que cumplen los filtros reciben adjudicación semántica si está activada. Si no hay IA, falla, no hay evidencia o se agota el presupuesto, quedan INCIERTO, pendientes de IA o revisión según estado.
+
+Activar explícitamente mediante `--use-ai` con `DEEPSEEK_API_KEY`, `DEEPSEEK_MAX_CALLS_PER_SESSION` y `DEEPSEEK_MAX_BUDGET_USD_PER_SESSION` positivos. El límite monetario usa una reserva estimada conservadora de USD 0,02 por llamada, no una garantía de facturación. Solo se transmite texto del título y descripción con sanitización del adjudicador existente. El caché queda en datos locales de PROCASA/Yapo. No se realizan llamadas reales al probar con adjudicadores simulados.
+
+Vivaqui Propiedades se añadió al catálogo con sitio oficial. El catálogo no es exhaustivo: actualizar las fuentes públicas, en particular el registro UAF al 30/06/2026, sin almacenar RUT ni agregar nombres comerciales sin evidencia. No sustituir decisiones humanas ya registradas.
+
+Antes de integrar con PR #359: reconciliar cambios de `pilot.py` y `run_operational_search.py`, exponer activación de IA y sus límites en la interfaz sin mostrar credenciales, y ejecutar la suite completa, incluyendo `test_operational_classifier.py`. No ejecutar consultas nuevas hasta que el acceso autorizado esté restablecido. Validar contra HTML guardado y etiquetas humanas independientes.

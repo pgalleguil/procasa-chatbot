@@ -472,3 +472,45 @@ async def test_visit_pilot_real_mongo_capture_claim_and_effect_isolation(db, mon
     assert await effects.process_due(db) == "manual_review"
     assert send.await_count == 1
     assert db[p.COLLECTION].find_one({"_id":phone})["state"] == "manual_review"
+
+
+@pytest.mark.asyncio
+async def test_office_pilot_alert_and_customer_questions_are_separate_and_unique(db, monkeypatch):
+    from chatbot import visit_pilot as p
+    from chatbot import visit_pilot_effects as effects
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv(p.FLAG, "1")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CHANNEL", "office")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", p.ADMIN_PHONE)
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "qa@example.test")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "5544")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "synthetic-private-folder")
+    db.usuarios.insert_one({"_id":ObjectId(p.ADMIN_ID), "username":"qa-user",
+        "nombre":"Ejecutivo Prueba","rol":"agente","is_active":True,"telefono":p.ADMIN_PHONE})
+    legacy = db.leads.insert_one({"phone":p.ADMIN_PHONE, "messages":[]}).inserted_id
+    p.open_case(db, username="qa-user", now=NOW)
+    cfg = p.scope()
+    case = db[p.COLLECTION].find_one({"_id":p.ADMIN_PHONE})
+    assert case["values"] == {"phone":p.ADMIN_PHONE}
+    assert effects._contact_isolated(db,p.ADMIN_PHONE)
+    event = {"from_me":False,"timestamp_source":"provider","timestamp":NOW,
+        "provider_message_id":"office-qa-1","content":"Me gustaría visitar la propiedad"}
+    session = {"user_id":p.ADMIN_ID,"session_id":"office"}
+    assert not p.capture_inbound(db,session=dict(session,session_id="999"),phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    assert p.capture_inbound(db,session=session,phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    send = AsyncMock(side_effect=[("accepted","qa-alert-id",None),("accepted","qa-question-id",None)])
+    monkeypatch.setattr(effects,"_send",send)
+    monkeypatch.setattr(effects.asyncio,"sleep",AsyncMock())
+    assert await effects.process_due(db) == "collecting"
+    assert send.await_count == 2
+    assert "VISITA SOLICITADA" in send.await_args_list[0].args[2]
+    assert "correo electrónico" in send.await_args_list[1].args[2]
+    assert "qa@example.test" not in send.await_args_list[1].args[2]
+    assert p.capture_inbound(db,session=session,phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    assert await effects.process_due(db) is None
+    assert send.await_count == 2
+    assert db.leads.find_one({"_id":legacy})["messages"] == []
+    assert db.visitas.count_documents({}) == 0
+    assert db.visitas_pilot.count_documents({}) == 0
+    db.leads.update_one({"_id":legacy},{"$set":{"lifecycle.current_assignment_cycle_id":"active-cycle"}})
+    assert not effects._contact_isolated(db,p.ADMIN_PHONE)

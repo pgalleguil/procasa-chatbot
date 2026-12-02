@@ -47,13 +47,17 @@ def parse_request(body):
         raise ValueError("Confirma acceso autorizado al portal.")
     if type(body.get("dry_run")) is not bool or type(body.get("resume", False)) is not bool:
         raise ValueError("Modo de ejecución inválido.")
+    from .detail_filters import normalize_filters
+    detail_filters = normalize_filters(body.get("detail_filters", {}))
+    rooms = detail_filters.get("bedrooms", [None, None])
     search = SearchConfig(region=body.get("region") or "Región Metropolitana",
                           communes=tuple(communes), operation=body.get("operation") or "",
                           property_type=body.get("property_type") or "",
                           price_currency=body.get("currency") or None,
                           price_min=body.get("price_min") or None,
                           price_max=body.get("price_max") or None,
-                          detail_filters=body.get("detail_filters", {}), live=True)
+                          bedrooms_min=rooms[0], bedrooms_max=rooms[1] if rooms[0] is not None else None,
+                          detail_filters=detail_filters, live=True)
     resume = body.get("resume", False)
     batch = body.get("batch_id") if resume else datetime.now().strftime("yapo_%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
     if not isinstance(batch, str) or not BATCH.fullmatch(batch):
@@ -76,6 +80,10 @@ def build_command(search, batch, resume, dry, stop_path):
         cmd += ["--precio-min", str(search.price_min)]
     if search.price_max is not None:
         cmd += ["--precio-max", str(search.price_max)]
+    if search.bedrooms_min is not None:
+        cmd += ["--dormitorios-min", str(search.bedrooms_min)]
+    if search.bedrooms_max is not None:
+        cmd += ["--dormitorios-max", str(search.bedrooms_max)]
     if dry:
         cmd.append("--dry-run")
     if resume:

@@ -47,6 +47,33 @@ def normalize_filters(raw):
         result[key] = vals
     return result
 
+AREA_LABELS = {
+    "built_m2": {"superficie construida", "area construida", "m2 construido", "m2 construidos", "m2 construida", "metros cuadrados construidos"},
+    "total_m2": {"superficie total", "area total", "m2 total", "m2 totales", "superficie terreno", "superficie de terreno", "area terreno", "terreno", "metros cuadrados totales"},
+}
+
+def _area_value(key, extracted, lookup):
+    # Legacy enrich.py aliases useful area to m2_construidos. Prefer the
+    # explicit portal labels and never interpret useful area as built area.
+    attributes = extracted.get("attributes") or extracted.get("raw_attributes") or {}
+    if not isinstance(attributes, dict):
+        attributes = {}
+    candidates = []
+    for label, raw in attributes.items():
+        normalized = fold(label).replace("²", "2")
+        if normalized in AREA_LABELS[key]:
+            value = lookup({"area": raw}, ("area",))
+            if value is not None:
+                candidates.append(value)
+    if candidates:
+        return candidates[0] if len(set(candidates)) == 1 else None
+    # A dedicated unambiguous structured field is allowed, but the legacy
+    # normalized m2_construidos/m2_totales values have ambiguous provenance.
+    explicit = "superficie_construida" if key == "built_m2" else "superficie_total"
+    if extracted.get(explicit) is not None and not attributes:
+        return lookup({explicit: extracted[explicit]}, (explicit,))
+    return None
+
 def check_detail_filters(filters, extracted, lookup):
     checks = {}
     for key, pair in filters.items():
@@ -63,7 +90,7 @@ def check_detail_filters(filters, extracted, lookup):
                 status = "fuera_de_filtro" if found else "pasa" if complete else "pendiente"
             checks["detail_" + key] = {"status": status, "matched_terms": found, "source": "title_description", "text_complete": complete}
             continue
-        observed = lookup(extracted, RANGES[key])
+        observed = _area_value(key, extracted, lookup) if key in AREA_LABELS else lookup(extracted, RANGES[key])
         low, high = (Decimal(v) if v is not None else None for v in pair)
         status = "pendiente" if observed is None else "pasa" if (low is None or observed >= low) and (high is None or observed <= high) else "fuera_de_filtro"
         checks["detail_" + key] = {"status": status, "observed": str(observed) if observed is not None else None, "source_fields": list(RANGES[key]), "minimum": pair[0], "maximum": pair[1]}

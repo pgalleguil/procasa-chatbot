@@ -96,10 +96,11 @@ function render(s){
   if(s.stage==="classification"){done=Number(s.classification_done||0);total=s.classification_total;}
   if(s.stage==="storage"){done=Number(s.writes||0);total=s.storage_total;}
   if(s.status==="complete"){done=1;total=1;}
+  else if(!active && s.total>0){done=Number(s.done||0);total=s.total;}
   if(total>0&&done!==null){
     const pct=Math.min(100,Math.max(0,100*done/total));
     $("progress").value=pct;show("percent",pct.toFixed(1)+"%");
-    show("progressNote",fmt(done)+" / "+fmt(total)+" de esta etapa");
+    show("progressNote",fmt(done)+" / "+fmt(total)+(!active&&s.status!=="complete"?" fichas procesadas antes de finalizar":" de esta etapa"));
   }else if(active){$("progress").removeAttribute("value");show("percent","—");
     show("progressNote",s.stage==="discovery"?"Paginación en curso; total aún no confirmado.":"Etapa en curso; duración variable.");
   }else{$("progress").value=0;show("percent","—");show("progressNote",s.status==="incomplete"?"La ejecución quedó incompleta. Consulta las cifras verificadas.":"Sin una etapa activa.");}

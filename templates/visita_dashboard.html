@@ -723,6 +723,46 @@
             </button>
         </div>
 
+        {% if pilot_enabled %}
+        <div class="alert alert-warning">
+            <strong>Piloto aislado de órdenes de visita — sin efectos comerciales.</strong>
+            <p class="mb-2">Solo se admite el número de prueba configurado. La respuesta del propietario se simula.</p>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <select id="pilotOwnerOutcome" class="form-select w-auto" aria-label="Respuesta simulada del propietario">
+                    <option value="available">Disponible</option><option value="unavailable">No disponible</option><option value="no_response">Sin respuesta</option>
+                </select>
+                <button type="button" class="btn btn-outline-dark" id="pilotStartButton" onclick="visitPilotStart()">Iniciar prueba</button>
+                <button type="button" class="btn btn-outline-dark" onclick="visitPilotStatus()">Consultar estado</button>
+                <button type="button" class="btn btn-outline-dark" onclick="visitPilotClose()">Cerrar caso</button>
+                <span id="visitPilotState" role="status"></span>
+            </div>
+        </div>
+        <script>
+            let visitPilotCaseId = null;
+            async function visitPilotRequest(path, body) {
+                const response = await fetch('/visitas/api/pilot/' + path, body === undefined ? {credentials:'same-origin'} : {
+                    method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'No fue posible realizar la acción');
+                return data;
+            }
+            function visitPilotRender(data) {
+                if (data.case_id) visitPilotCaseId = data.case_id;
+                document.getElementById('visitPilotState').textContent = [data.state, data.order_status, data.order_code, data.last_delivery].filter(Boolean).join(' · ');
+            }
+            function visitPilotError(error) { document.getElementById('visitPilotState').textContent = error.message; }
+            async function visitPilotStatus() { try { visitPilotRender(await visitPilotRequest('status')); } catch(e) { visitPilotError(e); } }
+            async function visitPilotStart() { try {
+                visitPilotRender(await visitPilotRequest('start', {owner_outcome:document.getElementById('pilotOwnerOutcome').value}));
+            } catch(e) { visitPilotError(e); } }
+            async function visitPilotClose() { try {
+                if (!visitPilotCaseId) await visitPilotStatus();
+                if (!visitPilotCaseId) return;
+                visitPilotRender(await visitPilotRequest('close', {case_id:visitPilotCaseId}));
+            } catch(e) { visitPilotError(e); } }
+        </script>
+        {% endif %}
         <div id="globalErrorBanner" class="alert alert-danger d-none fw-bold shadow-sm">
             <i class="fa-solid fa-triangle-exclamation me-2"></i> Faltan campos obligatorios o tienen errores. Revisa el
             formulario rojo.
@@ -766,7 +806,7 @@
                     </thead>
                     <tbody>
                         {% for c in contracts %}
-                        <tr data-contract-code="{{ c.visita_code }}" data-contract-status="{{ c.status }}" data-contract-complete="{{ 'true' if c.signature_complete else 'false' }}">
+                        <tr data-contract-code="{{ c.visita_code }}" data-contract-pilot="{{ 'true' if c.pilot_test else 'false' }}" data-contract-status="{{ c.status }}" data-contract-complete="{{ 'true' if c.signature_complete else 'false' }}">
                             <td data-label="Fecha">{{ c.created_at.strftime('%d/%m/%Y') if c.created_at else '---'
                                 }}<br><small class="text-secondary">{{ c.created_at.strftime('%H:%M') if c.created_at
                                     else '' }} hrs</small></td>
@@ -775,7 +815,7 @@
                             {% endif %}
                             <td data-label="Código"><strong>{{ c.property_code or c.visita_code[:8] }}</strong>
                                 {% if c.creation_source == 'visit_automation' and c.automation_case_id %}
-                                <br><small class="text-secondary" title="Orden generada por el flujo automático">Automática</small>
+                                <br><small class="text-secondary" title="Orden generada por el flujo automático">{% if c.pilot_test %}Automática · PRUEBA{% else %}Automática{% endif %}</small>
                                 {% endif %}
                             </td>
                             <td data-label="Cliente">
@@ -802,7 +842,13 @@
                             <td data-label="Acciones">
                                 <div class="d-flex flex-wrap gap-1">
                                     {# Botón Ver PDF original (solo si no está firmado) #}
-                                    {% if c.status == 'created' %}
+                                    {% if c.pilot_test %}
+                                    <a href="/visitas/api/download/{{ c.visita_code }}" target="_blank" class="btn btn-sm btn-outline-secondary" title="Ver documento de prueba"><i class="fa-solid fa-file-pdf"></i></a>
+                                    {% if c.signature_complete %}
+                                    <a href="/visitas/api/download_signed/{{ c.visita_code }}" target="_blank" class="btn btn-sm btn-success" title="Descargar prueba firmada"><i class="fa-solid fa-file-circle-check"></i></a>
+                                    <a href="/visitas/verify/{{ c.visita_code }}" target="_blank" class="btn btn-sm btn-outline-info" title="Verificar prueba"><i class="fa-solid fa-shield-halved"></i></a>
+                                    {% endif %}
+                                    {% elif c.status == 'created' %}
                                     <a href="/visitas/api/download/{{ c.visita_code }}" target="_blank"
                                         class="btn btn-sm btn-outline-secondary" title="Ver PDF">
                                         <i class="fa-solid fa-file-pdf"></i>
@@ -854,7 +900,7 @@
                                     {% endif %}
                                     {% endif %}
                                     {# Eliminar: siempre visible excepto firmados #}
-                                    {% if c.status not in ['signed','accepted','signature_finalizing','signature_processing_failed'] %}
+                                    {% if not c.pilot_test and c.status not in ['signed','accepted','signature_finalizing','signature_processing_failed'] %}
                                     <button class="btn btn-sm btn-outline-secondary btn-hover-danger" title="Eliminar"
                                         onclick="deleteVisita('{{ c.visita_code }}', this)">
                                         <i class="fa-solid fa-trash-can"></i>

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from hashlib import sha256
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import unicodedata
 from zoneinfo import ZoneInfo
 
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 logger = logging.getLogger(__name__)
 FLAG = "PROCASA_ADMIN_VISIT_ALERTS_ENABLED"
@@ -53,6 +55,102 @@ def new_alerts(previous, ledger, *, cycle_id, owner_id, session_id):
     return alerts
 
 
+def record_office_visit(db, *, claimed, generation_id):
+    """Queue only a persisted office ASK_VISIT classification of this batch.
+
+    Property resolution and assignment are independent, so missing-property
+    requests wait for the existing commercial-intake workflow.
+    """
+    if not enabled() or not generation_id:
+        return False
+    batch_id = str(claimed.get("_id") or "")
+    snapshots = claimed.get("snapshot") or []
+    if not batch_id or not snapshots:
+        return False
+    from .chatbot_queue import JOB_COLLECTION, KIND_JOB
+    ids = [x.get("job_id") for x in snapshots if x.get("job_id") and x.get("provider_id")]
+    if len(ids) != len(snapshots):
+        return False
+    jobs = list(db[JOB_COLLECTION].find(
+        {"_id": {"$in": ids}, "kind": KIND_JOB, "phone": claimed.get("phone")},
+        {"_id": 1, "is_test": 1, "is_from_me": 1},
+    ))
+    if len(jobs) != len(ids) or any(x.get("is_test") or x.get("is_from_me") for x in jobs):
+        return False
+    evidence = {"role": "assistant", "lead_intent": "ASK_VISIT",
+                "batch_id": batch_id, "generation_id": generation_id,
+                "channel": {"$nin": ["executive_whatsapp"]}}
+    lead_filter = {"phone": claimed.get("phone"),
+                   "messages": {"$elemMatch": evidence}}
+    if claimed.get("conversation_id"):
+        lead_filter["conversation_id"] = claimed["conversation_id"]
+    lead = db["leads"].find_one(lead_filter, {"_id": 1, "conversation_id": 1})
+    if not lead or not lead.get("conversation_id"):
+        return False
+    oid = sha256(("office:" + batch_id).encode()).hexdigest()[:32]
+    alert = {"opportunity_id": oid, "source": "office_chatbot",
+             "conversation_id": lead["conversation_id"], "status": "waiting_property",
+             "source_provider_ids": [str(x["provider_id"]) for x in snapshots],
+             "queued_at": datetime.now(timezone.utc)}
+    result = db["leads"].update_one(
+        {**lead_filter, "_id": lead["_id"], FIELD + ".opportunity_id": {"$ne": oid}},
+        {"$push": {FIELD: alert}},
+    )
+    return bool(result.modified_count)
+
+
+def bind_office_visits(db, *, lead, event):
+    """Bind waiting office alerts only to authoritative resolved intake events."""
+    if not enabled() or event.get("is_test"):
+        return
+    if event.get("commercial_processing_state") != "completed":
+        return
+    code = str(event.get("resolved_property_code") or "")
+    conversation = lead.get("conversation_id")
+    life = lead.get("lifecycle") or {}
+    cycle = str(life.get("current_assignment_cycle_id") or "")
+    owner = str(life.get("assigned_to_user_id") or "")
+    if (not conversation or not cycle or not owner or code != _property_code(lead)
+            or str(event.get("assignment_cycle_id") or "") != cycle):
+        return
+    # Current intake may be the later message that supplies a previously
+    # missing property; keep the request in the same conversation.
+    db["leads"].update_one(
+        {"_id": lead["_id"], "conversation_id": conversation,
+         "lifecycle.current_assignment_cycle_id": life["current_assignment_cycle_id"],
+         FIELD: {"$elemMatch": {"source": "office_chatbot",
+                                "conversation_id": conversation,
+                                "status": "waiting_property"}}},
+        {"$set": {FIELD + ".$[visit].status": "pending",
+                  FIELD + ".$[visit].property_code": code,
+                  FIELD + ".$[visit].cycle_id": cycle,
+                  FIELD + ".$[visit].owner_id": owner}},
+        array_filters=[{"visit.source": "office_chatbot",
+                        "visit.conversation_id": conversation,
+                        "visit.status": "waiting_property"}],
+    )
+
+
+def _reserve_shared(db, doc):
+    """One notification per conversation/property across office/executive.
+
+    Reservation before provider I/O survives crashes and concurrent workers.
+    """
+    code = _property_code(doc)
+    conversation = str(doc.get("conversation_id") or "")
+    if not code or not conversation:
+        return False
+    identity = sha256(f"{doc['_id']}:{conversation}:{code}".encode()).hexdigest()
+    try:
+        db["crm_visit_admin_delivery_keys"].insert_one(
+            {"_id": identity, "lead_id": doc["_id"], "property_code": code,
+             "reserved_at": datetime.now(timezone.utc)},
+        )
+        return True
+    except DuplicateKeyError:
+        return False
+
+
 def ensure_indexes(db):
     db["leads"].create_index(
         [(PENDING, 1)], name="visit_admin_alerts_pending",
@@ -72,7 +170,7 @@ def _claim(db, lead_id, oid):
                     "canal_envio": 1, "origen": 1, "portal_origen": 1,
                     "conversation_id": 1, "messages": {"$slice": 1}, "source_events": 1,
                     "lifecycle": 1, "ejecutivo_asignado": 1,
-                    "commercial_intelligence.opportunities": 1},
+                    "commercial_intelligence.opportunities": 1, FIELD: 1},
         return_document=ReturnDocument.AFTER,
     )
 
@@ -242,15 +340,26 @@ def _origin(doc):
 def _message(doc, oid, property_data=None):
     """Only canonical CRM data, never untrusted chat text or owner contacts."""
     lead_id = str(doc["_id"])
-    opportunity = next((x for x in (doc.get("commercial_intelligence") or {}).get("opportunities", [])
-                        if x.get("opportunity_id") == oid), None)
-    if (not opportunity or opportunity.get("intent") != "ASK_VISIT"
-            or opportunity.get("status") not in {"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"}):
-        return None
+    intelligence = doc.get("commercial_intelligence") or {}
     life = doc.get("lifecycle") or {}
-    if (str(life.get("current_assignment_cycle_id")) != str(opportunity.get("assignment_cycle_id"))
-            or str(life.get("assigned_to_user_id")) != str(opportunity.get("executive_id"))):
-        return None
+    alert = next((x for x in intelligence.get("visit_admin_alerts", [])
+                  if x.get("opportunity_id") == oid), {})
+    if alert.get("source") == "office_chatbot":
+        if (not doc.get("conversation_id")
+                or alert.get("conversation_id") != doc["conversation_id"]
+                or alert.get("property_code") != _property_code(doc)
+                or str(life.get("current_assignment_cycle_id") or "") != alert.get("cycle_id")
+                or str(life.get("assigned_to_user_id") or "") != alert.get("owner_id")):
+            return None
+    else:
+        opportunity = next((x for x in intelligence.get("opportunities", [])
+                            if x.get("opportunity_id") == oid), None)
+        if (not opportunity or opportunity.get("intent") != "ASK_VISIT"
+                or opportunity.get("status") not in {"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"}):
+            return None
+        if (str(life.get("current_assignment_cycle_id")) != str(opportunity.get("assignment_cycle_id"))
+                or str(life.get("assigned_to_user_id")) != str(opportunity.get("executive_id"))):
+            return None
     if not re.fullmatch(r"[a-fA-F0-9]{24}", lead_id):
         return None
     prospect = doc.get("prospecto") or {}
@@ -308,6 +417,8 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None):
             message = _message(doc, oid, property_data)
             if message is None:
                 status = "stale_or_closed"
+            elif not await asyncio.to_thread(_reserve_shared, db, doc):
+                status = "duplicate_or_missing_context"
             else:
                 result = await sender(recipient, message)
                 provider_id = result.get("provider_message_id")

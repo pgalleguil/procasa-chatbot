@@ -132,39 +132,45 @@ def _amount(value, currency):
         amount = Decimal(str(value))
         if not amount.is_finite() or amount <= 0 or amount > Decimal("1000000000000000"):
             return None
-        raw = format(amount, ",.0f" if currency == "CLP" else ",.2f")
+        raw = format(amount, ".0f" if currency == "CLP" else ".2f")
         if currency == "UF":
             raw = raw.rstrip("0").rstrip(".")
-        formatted = raw.translate(str.maketrans(",.", ".,"))
+        formatted = raw.replace(".", ",")
         return ("$" if currency == "CLP" else "UF ") + formatted
     except (InvalidOperation, ValueError, TypeError):
         return None
 
 
 def _price(doc, property_data, operation):
-    # Prefer the explicitly published amount for the requested operation,
-    # not a stale UF conversion or the other operation's price.
+    """Both currencies, preserving the published amount and labeling references."""
     if operation not in ("Venta", "Arriendo"):
         return "No informado"
     ops = property_data.get("tipo_operacion") or {}
     data = ops.get("precio_venta" if operation == "Venta" else "precio_arriendo") or {}
+    published = {}
     for currency_key, value_key in (("moneda_publicada", "precio_publicado"),
                                     ("moneda_publicacion", "precio_publicado_original")):
         currency = str(data.get(currency_key) or "").upper()
         if currency in ("CLP", "UF"):
             price = _amount(data.get(value_key), currency)
             if price:
-                return price
+                published[currency] = price
+                break
     prospect = doc.get("prospecto") or {}
+    amounts = []
     for currency, key in (("CLP", "precio_clp"), ("UF", "precio_uf")):
-        price = _amount(data.get(key), currency)
+        price = published.get(currency)
+        if not price:
+            price = _amount(data.get(key), currency)
+            if price:
+                price += " (ref)"
+            elif not published and not data:
+                price = _amount(prospect.get(key) or doc.get(key), currency)
+                if price:
+                    price += " (ref lead)"
         if price:
-            return price + " (referencia)"
-    for currency, key in (("CLP", "precio_clp"), ("UF", "precio_uf")):
-        price = _amount(prospect.get(key) or doc.get(key), currency)
-        if price:
-            return price + " (referencia del lead)"
-    return "No informado"
+            amounts.append(price)
+    return " | ".join(amounts) or "No informado"
 
 
 def _message(doc, oid, property_data=None):
@@ -196,17 +202,14 @@ def _message(doc, oid, property_data=None):
     phone = str(doc.get("phone") or "").strip()
     if not re.fullmatch(r"\+?[0-9]{7,15}", phone):
         phone = "No informado"
-    return ("🏠 PROCASA | VISITA SOLICITADA\n"
-            f"Cliente: {clean(prospect.get('nombre'))}\n"
-            f"Teléfono: {phone}\n"
-            f"Ejecutivo: {clean(life.get('assigned_to_display_name') or doc.get('ejecutivo_asignado'))}\n"
-            f"Operación: {clean(operation)}\n"
-            f"Tipo de propiedad: {clean(ops.get('tipo') or prospect.get('tipo') or doc.get('tipo'))}\n"
-            f"Comuna: {clean(location.get('comuna') or doc.get('comuna') or prospect.get('comuna'))}\n"
+    executive = clean(life.get("assigned_to_display_name") or doc.get("ejecutivo_asignado")).replace("*", "")
+    property_type = clean(ops.get("tipo") or prospect.get("tipo") or doc.get("tipo"))
+    commune = clean(location.get("comuna") or doc.get("comuna") or prospect.get("comuna"))
+    return (f"📋 *{executive.upper()} | VISITA SOLICITADA*\n"
+            f"Cliente: {clean(prospect.get('nombre'))} | {phone}\n"
+            f"{clean(operation)} | {property_type.capitalize()} | {commune}\n"
             f"Precio: {_price(doc, property_data, operation)}\n"
-            f"Propiedad: {property_url}\n"
-            "Estado: visita solicitada, pendiente de coordinación.\n"
-            f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{lead_id}")
+            f"Propiedad: {property_url}")
 
 
 async def process_due(db, *, limit=3, send=None, recipient_lookup=None):

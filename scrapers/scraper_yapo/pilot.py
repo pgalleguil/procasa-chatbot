@@ -1124,6 +1124,7 @@ def run_search(
             config=config,
             proxy_manager=proxy_manager,
             page_filter_validator=_page_validator(search),
+            **({"force_refresh": True} if fresh_detail_only else {}),
         )
     except Exception as exc:
         discovered = []

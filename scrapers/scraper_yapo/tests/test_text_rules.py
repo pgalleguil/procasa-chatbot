@@ -113,3 +113,75 @@ def test_first_gate_wins_even_with_conflicting_text():
     result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA"))[0]
     assert result["classification_filter"] == "1_PUBLISHER_IDENTITY"
     assert result["state"] == "CORREDOR_SEGURO"
+
+
+def owner_row(description="Casa de tres habitaciones, patio y estacionamiento.", **kw):
+    row = ad(description)
+    row.update(listing_advertiser_type="Propietario",
+               listing_advertiser_type_source="yapo_listing_attribute_tipo_anunciante",
+               publisher_more_ads={"status": "not_found", "real_estate_listing_count": 0},
+               broker_registry_match={"available": True, "matched": False, "conflict": False})
+    row.update(kw)
+    return row
+
+
+def outcome(row):
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA prohibida"))[0]
+    assert not result["deepseek_call_executed"]
+    assert not result["assignment_ready"]
+    return result
+
+
+def test_v14_portal_owner_positive_attribute_without_explicit_claim():
+    result = outcome(owner_row())
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert result["owner_corroboration"]["profile_enumeration_complete"] is False
+    assert result["owner_corroboration"]["profile_scope"] == "INCOMPLETE_NOT_PROOF_OF_SINGLE_AD"
+    assert not result["owner_classification_confirmed"]
+    assert any(x["rule_id"] == "TEXT_PORTAL_OWNER_CORROBORATED" for x in result["owner_evidence"])
+
+
+@pytest.mark.parametrize("changes", [
+    {"listing_advertiser_type_source": ""},
+    {"seller_profile_id": ""},
+    {"publisher_field_provenance": {}},
+    {"broker_registry_match": {"available": False}},
+    {"publisher_more_ads": {"status": "blocked"}},
+    {"publisher_more_ads": {"status": "not_found", "real_estate_listing_count": 2}},
+    {"publisher_profile_context": {"status": "NO_VERIFICADO", "reason": "portal blocked"}},
+    {"filter_status": "FUERA_DE_FILTRO"},
+])
+def test_v14_owner_attribute_does_not_overrule_missing_or_conflicting_evidence(changes):
+    assert outcome(owner_row(**changes))["state"] == "INCIERTO"
+
+
+def test_v14_professional_attribute_vetoes_owner():
+    assert outcome(owner_row(seller_type="Profesional"))["state"] != "DUEÑO_PROBABLE"
+    assert outcome(owner_row(listing_advertiser_type="Agente"))["state"] == "CORREDOR_PROBABLE"
+
+
+def test_v14_owner_own_sale_feminine_and_negated_broker():
+    result = outcome(owner_row("Vende su propia dueña, sin corredora."))
+    # Portal owner attribute corroborates the candidate even if a negation
+    # prevents the sentence-level direct ownership rule.
+    assert result["state"] == "DUEÑO_PROBABLE"
+
+
+@pytest.mark.parametrize("description", [
+    "Agende su visita. Casa remodelada.",
+    "Contáctanos para más información.",
+    "Casa con patio, honorarios de corretaje: 2%.",
+    "Trato directo con dueña.",
+    "Vendo la casa de mis padres.",
+    "Vendo mi casa. Comisión 2% + IVA.",
+])
+def test_v14_commercial_or_third_party_language_prevents_owner_promotion(description):
+    assert outcome(owner_row(description))["state"] != "DUEÑO_PROBABLE"
+
+
+def test_v14_portal_owner_does_not_override_registry_match():
+    row = owner_row(broker_registry_match={"available": True, "matched": True,
+                                           "entity_type": "BROKER", "active": True, "conflict": False})
+    result = outcome(row)
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == "1_PUBLISHER_IDENTITY"

@@ -23,6 +23,8 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                            ai_max_budget_usd: float | None = None,
                            workers: int = DEFAULT_DOWNLOAD_WORKERS) -> dict[str, Any]:
     workers = normalize_download_workers(workers)
+    if workers != 1:
+        raise ValueError("La búsqueda operativa está fijada temporalmente en un trabajador de descarga.")
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -37,6 +39,8 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     proxy = ProxyManager.from_config(config)
     if not proxy.has_proxies() or proxy.provider != "flashproxy":
         raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    config.yapo_proxy_max_in_flight = 1
+    config.yapo_local_parse_workers = 4
     # Profile pages are not part of this operational path. Keep the opt-in
     # setting forcibly off so GUI or environment values cannot trigger them.
     config.yapo_profile_lookup_enabled = False
@@ -388,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
     parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
     parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
-    parser.add_argument("--workers", type=int, choices=range(1, 5), default=DEFAULT_DOWNLOAD_WORKERS,
-                        help="Descargas de fichas simultáneas (1–4; predeterminado 2).")
+    parser.add_argument("--workers", type=int, choices=[1], default=DEFAULT_DOWNLOAD_WORKERS,
+                        help="Descargas de fichas simultáneas; durante la validación se permite solo 1.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,

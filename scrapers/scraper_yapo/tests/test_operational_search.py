@@ -251,10 +251,27 @@ def test_operational_forces_remote_profile_lookup_off_and_passes_worker_limit(mo
         }
 
     monkeypatch.setattr(operational, "run_search", fake_run_search)
-    operational.run_operational_search(_search(tmp_path), config, dry_run=True, workers=4)
-    assert observed["download_workers"] == 4
+    operational.run_operational_search(_search(tmp_path), config, dry_run=True, workers=1)
+    assert observed["download_workers"] == 1
+    assert observed["request_controller"].max_in_flight == 1
+    assert config.yapo_proxy_max_in_flight == 1
+    assert config.yapo_local_parse_workers == 4
     assert config.yapo_profile_lookup_enabled is False
     assert config.yapo_profile_max_profiles == 0
+
+
+def test_operational_refuses_download_worker_increase_before_initializing_services(tmp_path):
+    config = SimpleNamespace()
+    with pytest.raises(ValueError, match="un trabajador de descarga"):
+        operational.run_operational_search(_search(tmp_path), config, workers=4)
+
+
+def test_live_search_engine_rejects_download_worker_increase(tmp_path):
+    from scrapers.scraper_yapo import pilot
+    from scrapers.scraper_yapo.config import AppConfig
+
+    with pytest.raises(ValueError, match="búsqueda live está fijada"):
+        pilot.run_search(_search(tmp_path), AppConfig(), download_workers=2)
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

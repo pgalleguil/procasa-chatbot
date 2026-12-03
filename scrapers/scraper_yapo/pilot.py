@@ -1041,6 +1041,8 @@ def run_search(
     if not isinstance(search, SearchConfig):
         raise TypeError("run_search requiere SearchConfig validado.")
     download_workers = normalize_download_workers(download_workers)
+    if search.live and download_workers != 1:
+        raise ValueError("La búsqueda live está fijada temporalmente en un trabajador de descarga.")
     config = config or AppConfig()
     if search.live:
         config.yapo_profile_lookup_enabled = False

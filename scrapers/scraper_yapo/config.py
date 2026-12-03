@@ -180,12 +180,10 @@ class AppConfig:
     yapo_proxy_min_interval_seconds: float = field(
         default_factory=lambda: _env_float("YAPO_PROXY_MIN_INTERVAL_SECONDS", 5.0)
     )
-    yapo_proxy_max_in_flight: int = field(
-        default_factory=lambda: _env_int("YAPO_PROXY_MAX_IN_FLIGHT", 1)
-    )
-    yapo_local_parse_workers: int = field(
-        default_factory=lambda: _env_int("YAPO_LOCAL_PARSE_WORKERS", 4)
-    )
+    # Keep portal requests single-flight until the provider's authorized limit
+    # and a stable live canary are verified. Download worker count is separate.
+    yapo_proxy_max_in_flight: int = 1
+    yapo_local_parse_workers: int = 4
     user_agent: str = field(
         default_factory=lambda: os.getenv(
             "USER_AGENT",

@@ -187,6 +187,7 @@ def test_http_denial_saves_private_body_without_proxy_credentials(monkeypatch, t
     config_value.proxy_url = "proxy.test:9000"
     monkeypatch.setenv("PROXY_USER", "private-user")
     monkeypatch.setenv("PROXY_PASS", "private-pass")
+    controller = ProxyRequestController(min_interval_seconds=0)
 
     with pytest.raises(RuntimeError, match=r"YAPO_BLOCKED: HTTP 403") as error:
         downloader.download_html(
@@ -194,9 +195,12 @@ def test_http_denial_saves_private_body_without_proxy_credentials(monkeypatch, t
             config_value,
             ProxyManager.from_config(config_value),
             batch_id="http-denial",
-            request_controller=ProxyRequestController(min_interval_seconds=0),
+            request_controller=controller,
         )
 
+    assert controller.stopped is True
+    assert controller.stop_reason == "HTTP_403"
+    assert controller.snapshot()["metrics"]["transport_handoffs"] == 1
     message = str(error.value)
     assert "private-user" not in message
     assert "private-pass" not in message

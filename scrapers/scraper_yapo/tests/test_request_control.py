@@ -16,6 +16,16 @@ from scrapers.scraper_yapo.request_control import (
 from scrapers.scraper_yapo.diagnose_proxy import _safe_proxy_record
 
 
+def test_active_config_keeps_one_network_request_and_four_local_parsers(monkeypatch):
+    from scrapers.scraper_yapo.config import AppConfig
+
+    monkeypatch.setenv("YAPO_PROXY_MAX_IN_FLIGHT", "4")
+    monkeypatch.setenv("YAPO_LOCAL_PARSE_WORKERS", "1")
+    config = AppConfig()
+    assert config.yapo_proxy_max_in_flight == 1
+    assert config.yapo_local_parse_workers == 4
+
+
 def test_shared_rate_gate_keeps_four_workers_under_one_inflight_request():
     controller = ProxyRequestController(min_interval_seconds=0.02, max_in_flight=1)
     started: list[float] = []
@@ -38,7 +48,8 @@ def test_shared_rate_gate_keeps_four_workers_under_one_inflight_request():
     assert snapshot["metrics"]["responses_received"] == 4
 
 
-def test_http_block_stops_all_waiting_workers_before_they_are_dispatched():
+@pytest.mark.parametrize(("status_code", "stop_reason"), [(403, "HTTP_403"), (429, "HTTP_429")])
+def test_http_block_stops_all_waiting_workers_before_they_are_dispatched(status_code, stop_reason):
     controller = ProxyRequestController(min_interval_seconds=0, max_in_flight=1)
     first_started = threading.Event()
     finish_first = threading.Event()
@@ -65,7 +76,7 @@ def test_http_block_stops_all_waiting_workers_before_they_are_dispatched():
         assert first_started.wait(timeout=1)
         time.sleep(0.03)
         first_lease = first_lease_queue.get(timeout=1)
-        controller.complete(first_lease, status_code=403, response_headers={"CF-Ray": "ray-test"})
+        controller.complete(first_lease, status_code=status_code, response_headers={"CF-Ray": "ray-test"})
         finish_first.set()
         for future in futures:
             future.result(timeout=2)
@@ -74,7 +85,7 @@ def test_http_block_stops_all_waiting_workers_before_they_are_dispatched():
     assert len(admitted) == 1
     assert len(rejected) == 3
     assert snapshot["stopped"] is True
-    assert snapshot["stop_reason"] == "HTTP_403"
+    assert snapshot["stop_reason"] == stop_reason
     assert snapshot["metrics"]["request_attempts"] == 1
     assert snapshot["metrics"]["blocked_responses"] == 1
     assert snapshot["metrics"]["requests_rejected_after_stop"] == 3
@@ -117,6 +128,8 @@ def test_event_log_keeps_safe_headers_and_redacts_credentials_and_query(tmp_path
 def test_config_validation_rejects_invalid_inflight_limit():
     with pytest.raises(ValueError):
         ProxyRequestController(max_in_flight=0)
+    with pytest.raises(ValueError, match="fijado en 1"):
+        ProxyRequestController(max_in_flight=2)
 
 
 def test_cf_mitigated_challenge_header_stops_even_with_http_200():
@@ -194,6 +207,79 @@ def test_playwright_header_denial_stops_synchronously_before_completion_task():
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         assert controller.snapshot()["active_requests"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_playwright_route_hands_off_through_controller_and_aborts_after_429():
+    from collections import defaultdict, deque
+    from scrapers.scraper_yapo.discovery import _CentralizedYapoClientPagination
+
+    class Request:
+        method = "GET"
+        resource_type = "document"
+        post_data_buffer = b""
+
+        def __init__(self, url):
+            self.url = url
+
+        def is_navigation_request(self):
+            return True
+
+    class Route:
+        def __init__(self, request):
+            self.request = request
+            self.continued = 0
+            self.aborted = 0
+
+        async def continue_(self):
+            self.continued += 1
+
+        async def abort(self):
+            self.aborted += 1
+
+    class Response:
+        status = 429
+        headers = {"retry-after": "60", "server": "cloudflare"}
+
+        def __init__(self, request):
+            self.request = request
+            self.url = request.url
+
+        async def finished(self):
+            return None
+
+        async def body(self):
+            return b"too many requests"
+
+    async def scenario():
+        controller = ProxyRequestController(min_interval_seconds=0)
+        navigator = object.__new__(_CentralizedYapoClientPagination)
+        navigator._request_controller = controller
+        navigator._pending_leases = defaultdict(deque)
+        navigator._lease_lock = threading.Lock()
+        navigator._initial_html_served = True
+        navigator._start_url = "https://www.yapo.cl/searchresult/start"
+
+        first = Route(Request("https://www.yapo.cl/searchresult/page/2"))
+        await navigator._route_request(first)
+        assert first.continued == 1
+        assert first.aborted == 0
+        metrics = controller.snapshot()["metrics"]
+        assert metrics["request_attempts"] == 1
+        assert metrics["transport_handoffs"] == 1
+
+        navigator._schedule_response_completion(Response(first.request))
+        assert controller.stopped is True
+        assert controller.stop_reason == "HTTP_429"
+        second = Route(Request("https://www.yapo.cl/searchresult/page/3"))
+        await navigator._route_request(second)
+        assert second.continued == 0
+        assert second.aborted == 1
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert controller.snapshot()["active_requests"] == 0
+        assert controller.snapshot()["metrics"]["requests_rejected_after_stop"] == 1
 
     asyncio.run(scenario())
 

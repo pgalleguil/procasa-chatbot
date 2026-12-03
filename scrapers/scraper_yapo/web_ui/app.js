@@ -47,7 +47,7 @@ function bodyFromForm(){
   return {region:$("region").value,communes:$("communes").value.split(",").map(s=>s.trim()).filter(Boolean),
     operation:$("operation").value,property_type:$("property_type").value,currency:$("currency").value,
     price_min:$("price_min").value,price_max:$("price_max").value,detail_filters,
-    workers:Number($("workers").value||2),
+    workers:Number($("workers").value||1),
     dry_run:$("dry").checked,authorized:$("authorized").checked,
     use_ai:$("use_ai").checked,ai_max_calls:Number($("ai_max_calls").value||0),
     ai_max_budget_usd:Number($("ai_max_budget_usd").value||0)};
@@ -56,7 +56,7 @@ function fill(f){
   if(!f)return;
   for(const k of ["region","operation","property_type","currency","price_min","price_max"])
     if(f[k]!==undefined)$(k).value=f[k]??"";
-  $("workers").value=String(f.workers??2);
+  $("workers").value="1";
   $("communes").value=(f.communes||[]).join(", ");
   $("dry").checked=f.dry_run!==false;
   $("authorized").checked=false;

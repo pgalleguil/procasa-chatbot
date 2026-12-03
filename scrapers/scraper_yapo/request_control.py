@@ -77,9 +77,10 @@ def _safe_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
 class ProxyRequestController:
     """Rate-limit all outbound proxy traffic and stop it globally on denial.
 
-    ``worker_count`` remains a separate concern: callers may keep four download
-    and parse workers while this controller allows only the explicitly
-    configured number of in-flight proxy requests and start frequency.
+    Local parsing workers remain separate: callers may keep four local parsers
+    while this controller currently pins portal traffic to a
+    single in-flight request and the configured start interval. Raise the
+    in-flight limit only after provider and portal limits are verified.
     """
 
     def __init__(
@@ -94,6 +95,8 @@ class ProxyRequestController:
             raise ValueError("YAPO_PROXY_MIN_INTERVAL_SECONDS debe ser >= 0.")
         if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight < 1:
             raise ValueError("YAPO_PROXY_MAX_IN_FLIGHT debe ser un entero >= 1.")
+        if max_in_flight != 1:
+            raise ValueError("YAPO_PROXY_MAX_IN_FLIGHT está fijado en 1 hasta verificar límites autorizados.")
         self.min_interval_seconds = float(min_interval_seconds)
         self.max_in_flight = max_in_flight
         self.event_log_path = Path(event_log_path) if event_log_path else None

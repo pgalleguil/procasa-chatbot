@@ -5,7 +5,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
-DEFAULT_DOWNLOAD_WORKERS = 2
+DEFAULT_DOWNLOAD_WORKERS = 1
 MIN_DOWNLOAD_WORKERS = 1
 MAX_DOWNLOAD_WORKERS = 4
 

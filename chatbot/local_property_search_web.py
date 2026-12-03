@@ -32,6 +32,7 @@ from chatbot.local_property_search import (ATTRIBUTES, SOURCE_GROUP_LABELS, SOUR
     _listing_view_evidence, _view_feature_evidence, price_in_profile_range,
     property_source_group, public_text, validate_profile, feature_pattern, FEATURE_TERMS)
 from chatbot.local_property_verifier import LocalAnnouncementVerifier
+from chatbot.local_procasa_catalog import mongo_connection_configured
 from chatbot.demand_sourcing_local import (DemandStore, YapoScraperAdapter, YapoSearchContract,
     evaluate_requirements, fold as _demand_fold)
 from scripts.local_property_search_app import DesktopEngine, classify_result, result_rows, safe_url
@@ -910,7 +911,7 @@ class SearchRuntime:
         return None
 
     def _startup_load(self):
-        """Refresh Prop360 on launch with the verified read-only role, then load SQLite."""
+        """Refresh Prop360 on launch using fixed read operations, then load SQLite."""
         attempted_at = datetime.now(timezone.utc).isoformat()
         sync_state, sync_warning, sync_report = "DISABLED", None, None
         if self.procasa_sync_on_start:
@@ -918,9 +919,9 @@ class SearchRuntime:
             if catalog_path.suffix.casefold() not in {".db", ".sqlite", ".sqlite3"}:
                 sync_state = "SKIPPED_UNSUPPORTED_CATALOG"
                 sync_warning = "La sincronización al iniciar requiere el catálogo SQLite operativo."
-            elif not os.environ.get("MONGODB_READONLY_URI"):
+            elif not mongo_connection_configured():
                 sync_state = "NOT_CONFIGURED"
-                sync_warning = ("MONGODB_READONLY_URI no está configurada; no se consultó MongoDB ni se usó MONGO_URI. "
+                sync_warning = ("No hay conexión MongoDB disponible en el entorno ni .env del proyecto. "
                                 "Se cargará la última copia local SQLite.")
             else:
                 with self.lock:
@@ -1506,7 +1507,7 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
                     "minimum_alternatives": runtime.minimum_alternatives,
                     "yapo_enabled": runtime.yapo_enabled,
                     "procasa_sync_on_start": runtime.procasa_sync_on_start,
-                    "procasa_readonly_sync_configured": bool(os.environ.get("MONGODB_READONLY_URI")),
+                    "procasa_readonly_sync_configured": mongo_connection_configured(),
                     "catalog": {"path": str(Path(engine_args.catalog).resolve()) if engine_args and getattr(engine_args, "catalog", None) else None,
                                 "source": catalog_report.get("source"),
                                 "properties": catalog_report.get("properties"),
@@ -1698,12 +1699,12 @@ def create_app(engine: DesktopEngine, history_path: Path, *, testing: bool = Fal
 
     @app.post("/api/catalog/procasa-sync", status_code=202)
     async def sync_procasa_catalog():
-        """Read Prop360 with a role-checked read-only URI, then refresh local search."""
+        """Read Prop360 without remote writes, then refresh local search."""
         catalog_path = Path(runtime.engine.args.catalog)
         if catalog_path.suffix.casefold() not in {".db", ".sqlite", ".sqlite3"}:
             raise HTTPException(409, "La sincronización PROCASA requiere --catalog apuntando a catalog_operativo.db.")
-        if not os.environ.get("MONGODB_READONLY_URI"):
-            raise HTTPException(409, "Configura MONGODB_READONLY_URI con un rol personalizado que permita solo find en URLS.universo_cartera_prop360.")
+        if not mongo_connection_configured():
+            raise HTTPException(409, "No se encontró la conexión MongoDB existente del proyecto (MONGODB_READONLY_URI, MONGO_URI o MONGODB_URI).")
         with runtime.lock:
             if any(j["status"] in {"queued", "running"} for j in runtime.jobs.values()):
                 raise HTTPException(409, "El motor ya está procesando una tarea.")

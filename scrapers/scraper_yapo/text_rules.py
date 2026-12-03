@@ -74,6 +74,32 @@ def _brand_attribution(raw, normalized, alias, field):
     return "mention_only"
 
 
+# Audit of the full unresolved pilot: a brokerage may sign its ad with an
+# unknown brand or describe itself as a real-estate consultancy.
+EXPLICIT_BROKER_SIGNATURE = re.compile(
+    r"^(?:vende|arrienda|comercializa|gestiona|publica)\s+"
+    r"(?:[a-z0-9]+\s+){1,5}(?:corredores|corredoras|corretaje|corredor(?:a)?\s+de\s+propiedades)\b|"
+    r"^(?:consultora inmobiliaria|consultores inmobiliarios|consultor inmobiliario|"
+    r"asesoria inmobiliaria|agencia inmobiliaria)\s+(?:ofrece|ofrecemos|vende|arrienda|presenta|comercializa|gestiona)\b"
+)
+TRANSACTION_COMMISSION = re.compile(
+    r"\b(?:mas|m[aá]s|\+)\s*\d+(?:[.,]\d+)?\s*%\s*(?:de\s+|pago\s+por\s+|por\s+)?comisi[oó]n\b|"
+    r"\b\d+(?:[.,]\d+)?\s*%\s+(?:pago\s+por|por|de)\s+comisi[oó]n\b|"
+    r"\b(?:comisi[oó]n|honorarios)\s+(?:de\s+)?(?:venta|arriendo)\s*:?\s*\d+(?:[.,]\d+)?\s*%",
+    re.I
+)
+OWNER_POSSESSIVE_ADJECTIVE = re.compile(
+    r"\b(?:vendo|vendemos|arriendo|arrendamos)\s+(?:mi|mis|nuestra|nuestro|nuestras|nuestros)\s+"
+    r"(?:(?:hermosa|hermoso|linda|lindo|amplia|amplio|preciosa|precioso|propia|propio|acogedora|acogedor)\s+){0,3}"
+    r"(?:casa|casas|departamento|departamentos|propiedad|propiedades|vivienda|terreno)\b"
+)
+OWNER_DIRECT_PLURAL = re.compile(
+    r"\b(?:vendemos|arrendamos)\s+direct(?:o|a|os|as|amente)\s+"
+    r"(?:los|las)\s+(?:duenos|duenas|propietarios|propietarias)\b"
+)
+NEGATED_OWNER_CLAIM = re.compile(r"\b(?:no|nunca)\s+(?:vendo|vendemos|arriendo|arrendamos|soy|somos)\b")
+NEUTRAL_VISIT_CTA = re.compile(r"^(?:consulte y |consultar y )?(?:agende|agenda)\s+(?:su|tu)\s+visita(?: hoy)?$")
+
 OWNER_ATTRIBUTE_SOURCE = "yapo_listing_attribute_tipo_anunciante"
 OWNER_ATTRIBUTE_VALUES = {"propietario", "propietaria", "dueno", "duena", "particular"}
 PROFESSIONAL_TYPES = {"agente", "agente inmobiliario", "profesional", "professional", "empresa", "corredor", "corredora", "broker"}
@@ -212,7 +238,10 @@ def classify_text(row):
                 field, raw, family="registered_brand", strength="ALTA" if target is broker else "BAJA",
                 attribution=attribution, registry_alias=alias,
                 registry_identity_id=item.get("registry_identity_id"))
-        if OWNER_OWN_SALE.search(normalized) and not NEGATIVE.search(normalized) and not THIRD_PARTY.search(normalized):
+        # A prohibition against brokers is not a negation of the following
+        # ownership statement, e.g. "No llamar corredores ... vendemos directos los dueños".
+        direct_owner = OWNER_OWN_SALE.search(normalized) or OWNER_POSSESSIVE_ADJECTIVE.search(normalized) or OWNER_DIRECT_PLURAL.search(normalized)
+        if direct_owner and not NEGATED_OWNER_CLAIM.search(normalized) and not THIRD_PARTY.search(normalized):
             add(owners, "TEXT_OWNER_OWN_SALE", field, raw, family="owner_explicit",
                 strength="ALTA", attribution="advertiser_declaration_candidate")
         if OTHER_CONTACT_OWNER.search(normalized):
@@ -220,13 +249,15 @@ def classify_text(row):
         if NEGATIVE.search(normalized) or THIRD_PARTY.search(normalized):
             # A different clause may still contain a commercial signal. Keep
             # it as a review veto instead of silently treating the text as clean.
-            if ROLE.search(normalized) or FEE.search(normalized) or PERCENT_FEE.search(raw):
+            if ROLE.search(normalized) or FEE.search(normalized) or PERCENT_FEE.search(raw) or TRANSACTION_COMMISSION.search(raw) or EXPLICIT_BROKER_SIGNATURE.search(normalized):
                 if not re.search(r"\b(?:sin (?:comision|honorarios|corretaje)|no soy (?:un |una )?corredor|corredor externo|corredora externa|no (?:cobro|cobramos))\b", normalized):
                     add(weak, "TEXT_AMBIGUOUS_COMMERCIAL_CLAUSE", field, raw, family="commercial_context", strength="BAJA")
             continue
         if ROLE.search(normalized):
             add(broker, "TEXT_EXPLICIT_BROKER_ROLE", field, raw, family="broker_role", strength="ALTA")
-        if FEE.search(normalized) or PERCENT_FEE.search(raw):
+        if EXPLICIT_BROKER_SIGNATURE.search(normalized):
+            add(broker, "TEXT_EXPLICIT_BROKER_SIGNATURE", field, raw, family="business_signature", strength="ALTA")
+        if FEE.search(normalized) or PERCENT_FEE.search(raw) or TRANSACTION_COMMISSION.search(raw):
             add(broker, "TEXT_BROKERAGE_FEE", field, raw, family="brokerage_fee", strength="MEDIA")
         if UNKNOWN_SIGNATURE.search(normalized):
             add(broker, "TEXT_COMMERCIAL_SIGNATURE", field, raw, family="business_signature", strength="MEDIA")
@@ -259,7 +290,11 @@ def classify_text(row):
         strong = any(x["strength"] == "ALTA" for x in broker)
         state = "CORREDOR_SEGURO" if strong else "CORREDOR_PROBABLE"
         reason = "Firma de corredora registrada o declaración explícita de corretaje." if strong else "Indicios comerciales explícitos en el texto; requiere verificación."
-    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not weak and not broker and corroboration["registry_checked_no_match"] and not corroboration["activity_unresolved"]:
+    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not broker and corroboration["registry_checked_no_match"] and not corroboration["activity_unresolved"] and (
+        not weak or (bool(owners) and all(x["rule_id"] == "TEXT_COMMERCIAL_CONTEXT"
+                                         and NEUTRAL_VISIT_CTA.fullmatch(normalize_text(x["fragment"]))
+                                         for x in weak))
+    ):
         # Respect existing broker evidence beyond the three principal gates.
         # It can veto a new owner promotion, but cannot confirm ownership.
         legacy_broker = classify_obvious_broker(row)

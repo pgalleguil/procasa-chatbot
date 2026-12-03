@@ -115,7 +115,7 @@ def test_first_gate_wins_even_with_conflicting_text():
     assert result["state"] == "CORREDOR_SEGURO"
 
 
-def owner_row(description="Casa de tres habitaciones, patio y estacionamiento.", **kw):
+def owner_row(description="Casa de tres habitaciones, patio amplio, cocina equipada y estacionamiento.", **kw):
     row = ad(description)
     row.update(listing_advertiser_type="Propietario",
                listing_advertiser_type_source="yapo_listing_attribute_tipo_anunciante",
@@ -185,3 +185,31 @@ def test_v14_portal_owner_does_not_override_registry_match():
     result = outcome(row)
     assert result["state"] == "CORREDOR_SEGURO"
     assert result["classification_filter"] == "1_PUBLISHER_IDENTITY"
+
+
+@pytest.mark.parametrize("description", ["Casa", "Casa en venta", "Casa casa casa casa casa casa casa"])
+def test_short_description_is_not_enough_for_owner_promotion(description):
+    result = outcome(owner_row(description))
+    assert result["state"] == "INCIERTO"
+    assert not result["owner_corroboration"]["description_substantial"]
+
+
+def test_explicit_contact_different_from_single_token_account():
+    row = owner_row("Casa de tres dormitorios, patio grande, estacionamiento y cocina.<br />Contacto:<br /><br />Juan Ejemplo",
+                    publicador_visible="Cristina")
+    result = outcome(row)
+    assert result["state"] == "INCIERTO"
+    assert any(x["rule_id"] == "TEXT_NAMED_CONTACT_MISMATCH" for x in result["text_weak_evidence"])
+
+
+def test_contact_with_matching_account_is_not_a_mismatch():
+    row = owner_row("Casa de tres dormitorios, patio grande, estacionamiento y cocina.<br />Contacto:<br />Cristina Ejemplo",
+                    publicador_visible="Cristina")
+    result = outcome(row)
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert not any(x["rule_id"] == "TEXT_NAMED_CONTACT_MISMATCH" for x in result["text_weak_evidence"])
+
+
+def test_missing_explicit_negative_registry_match_is_not_a_clearance():
+    result = outcome(owner_row(broker_registry_match={"available": True}))
+    assert result["state"] == "INCIERTO"

@@ -186,6 +186,8 @@ def extract_yapo_publisher_more_ads(
                         "listing_id": listing_id,
                         "title": title or previous.get("title", ""),
                         "comuna": location_node.get_text(" ", strip=True) if location_node else previous.get("comuna", ""),
+                        "url": property_urls[listing_id],
+                        "card_text": card.get_text(" ", strip=True) if card else anchor.get_text(" ", strip=True),
                     }
             if listing_ids:
                 return {

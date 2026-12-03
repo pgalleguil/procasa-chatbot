@@ -127,6 +127,19 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
         keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "contact_name", "contact_logo_alt", "listing_advertiser") if key in provenance}
         if keep:
             payload["publisher_field_provenance"] = keep
+    # Retain the full verified description when compacting nested parser details.
+    # Never replace it with a summary or silently choose a shorter copy.
+    candidates = [str(source.get(key) or "") for source in (payload, details)
+                  for key in ("description", "descripcion") if source.get(key)]
+    if candidates:
+        full = max(candidates, key=len)
+        mismatch = any(value != full for value in candidates)
+        payload["description"] = payload["descripcion"] = full
+        payload["descripcion_len"] = len(full)
+        payload["body_text_len"] = len(full)
+        payload["descripcion_is_truncated"] = bool(payload.get("descripcion_is_truncated") or details.get("descripcion_is_truncated") or mismatch)
+        if mismatch:
+            payload["description_truncation_reason"] = "description_copy_mismatch"
     for key in _YAPO_COMPACT_DROP_FIELDS:
         payload.pop(key, None)
     classification = payload.get("classification") if isinstance(payload.get("classification"), dict) else {}

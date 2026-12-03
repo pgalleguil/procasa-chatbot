@@ -23,6 +23,7 @@ from scrapers.scraper_yapo.classifier_rules import _confirmed_identity_values
 from scrapers.scraper_yapo.config import AppConfig
 from scrapers.scraper_yapo.downloader import validate_html
 from scrapers.scraper_yapo.extractor import extract_listing_fields
+from scrapers.scraper_yapo.enrich import reconcile_surfaces
 from scrapers.scraper_yapo.operational_classifier import TextAdjudicator, classify_operational_batch
 from scrapers.scraper_yapo.quality import calculate_quality_score
 
@@ -63,6 +64,8 @@ def parse_local_active(saved: list[dict[str, Any]], batch_id: str) -> tuple[list
                 details[field] = previous_details[field]
             elif old.get(field) and not details.get(field):
                 details[field] = old[field]
+        details["tipo_propiedad"] = old.get("tipo_propiedad") or old.get("property_type") or ""
+        reconcile_surfaces(details)
         row = {**old, **details}
         # Keep the timestamped availability observation from the pilot. Parsing
         # cached HTML does not establish present-day availability.
@@ -77,6 +80,10 @@ def parse_local_active(saved: list[dict[str, Any]], batch_id: str) -> tuple[list
         row["historic_html_snapshot_used"] = True
         row["details"] = details
         row["description"] = str(details.get("description") or details.get("descripcion") or "")
+        row["descripcion"] = row["description"]
+        row["descripcion_len"] = len(row["description"])
+        row["body_text_len"] = len(row["description"])
+        row["extraction_issues"] = list(dict.fromkeys([*(old.get("extraction_issues") or []), *(details.get("surface_validation_issues") or []), *(["description_marked_truncated"] if details.get("descripcion_is_truncated") else [])]))
         row["publicador_visible"] = str(details.get("publicador_visible") or details.get("contact_name") or "")
         row["seller_profile_id"] = str(details.get("seller_profile_id") or old.get("seller_profile_id") or "")
         row["classification_previous"] = old.get("classification") or {}

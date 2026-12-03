@@ -198,6 +198,14 @@ def _owner_corroboration(row):
     valid = str(row.get("html_validation_status") or "").upper() == "OK" and row.get("filter_status") == "PASA"
     no_match = registry.get("available") is True and registry.get("matched") is False and not registry.get("conflict")
     description_substantial = _description_has_substance(row)
+    description = str(row.get("description") or row.get("descripcion") or "")
+    expected_len = row.get("descripcion_len")
+    length_matches = not isinstance(expected_len, int) or expected_len == len(description)
+    alternate = str(row.get("descripcion") or "")
+    copies_match = not alternate or not row.get("description") or alternate == description
+    description_complete = bool(description.strip() and not row.get("descripcion_is_truncated")
+                                and length_matches and copies_match
+                                and row.get("descripcion_source") not in {"missing_full_description", "html_text_fallback", "article"})
     return {"portal_owner_attribute": positive, "professional_type": professional,
             "publisher_identity_confirmed": name_ok, "profile_id_available": pid.isdigit(),
             "profile_enumeration_complete": profile_complete,
@@ -205,6 +213,7 @@ def _owner_corroboration(row):
             "activity_unresolved": unresolved_activity, "rail_status": rail_status or "unknown",
             "registry_checked_no_match": no_match, "valid_in_scope": valid,
             "description_substantial": description_substantial,
+            "description_complete": description_complete,
             "eligible": bool(positive and name_ok and pid.isdigit() and valid and no_match
                              and not professional and not unresolved_activity and description_substantial),
             "profile_scope": "COMPLETE_OBSERVED" if profile_complete else "INCOMPLETE_NOT_PROOF_OF_SINGLE_AD"}
@@ -290,7 +299,7 @@ def classify_text(row):
         strong = any(x["strength"] == "ALTA" for x in broker)
         state = "CORREDOR_SEGURO" if strong else "CORREDOR_PROBABLE"
         reason = "Firma de corredora registrada o declaración explícita de corretaje." if strong else "Indicios comerciales explícitos en el texto; requiere verificación."
-    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not broker and corroboration["registry_checked_no_match"] and corroboration["valid_in_scope"] and not corroboration["activity_unresolved"] and (
+    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not broker and corroboration["registry_checked_no_match"] and corroboration["valid_in_scope"] and corroboration["description_complete"] and not corroboration["activity_unresolved"] and (
         not weak or (bool(owners) and all(x["rule_id"] == "TEXT_COMMERCIAL_CONTEXT"
                                          and NEUTRAL_VISIT_CTA.fullmatch(normalize_text(x["fragment"]))
                                          for x in weak))
@@ -315,7 +324,9 @@ def classify_text(row):
     else:
         state = "INCIERTO"
         reason = "Evidencia insuficiente o contradictoria; requiere revisión del equipo comercial."
-        if corroboration["portal_owner_attribute"] and not corroboration["description_substantial"] and not owners:
+        if not corroboration["description_complete"]:
+            reason = "Descripción incompleta o inconsistente; no se confirma candidato a propietario."
+        elif corroboration["portal_owner_attribute"] and not corroboration["description_substantial"] and not owners:
             reason = "Atributo Propietario presente, pero descripción demasiado breve para evaluar señales comerciales."
     return {"state": state, "classification_state": state, "reason": reason, "classification_reason": reason,
             "source": "deterministic_text_rules", "text_analysis_mode": "RULES_ONLY",

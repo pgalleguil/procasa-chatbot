@@ -155,6 +155,7 @@ def parse_publisher_profile_page(
             "listing_id": listing_id,
             "url": href.split("#", 1)[0],
             "title": title,
+            "card_text": card_text,
             "comuna": location,
             "operation": operation,
             "property_type": property_type,

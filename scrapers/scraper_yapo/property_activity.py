@@ -81,19 +81,22 @@ def _description(row):
 
 def _facts(row):
     title = _norm(_value(row, "title", "titulo"))
-    raw_card = str(_value(row, "card_text", "title"))
+    raw_card = str(row.get("card_text") or row.get("title") or "")
     loc = _norm(_value(row, "comuna_slug", "comuna"))
     if loc and "," in str(_value(row, "comuna_slug", "comuna")):
         loc = _norm(str(_value(row, "comuna_slug", "comuna")).rsplit(",", 1)[-1])
-    loc = _card_location(raw_card) or loc
+    loc = loc or _card_location(raw_card)
     # A legacy card's price, region and room metrics are not its actual title.
-    if _card_location(raw_card) and re.search(r"(?:UF|\$)\s*\d", raw_card, re.I):
+    if _card_location(row.get("title")) and re.search(r"(?:UF|\$)\s*\d", str(row.get("title") or ""), re.I):
         title = ""
     address = _norm(row.get("direccion_exacta"))
     if address in {"", "sin direccion", "no disponible", "n a", "maipu"}:
         address = ""
+    prices = {}
+    for currency, value in _price(row):
+        prices.setdefault(currency, value)
     return {"title": title, "location": loc, "address": address,
-            "category": _category(row), "prices": dict(_price(row)),
+            "category": _category(row), "prices": prices,
             "description": _description(row)}
 
 
@@ -107,7 +110,7 @@ def compare_properties(left, right):
     Price changes or different titles alone never establish another property.
     """
     a, b = _facts(left), _facts(right)
-    if str(left.get("listing_id") or "") == str(right.get("listing_id") or ""):
+    if left.get("listing_id") and str(left.get("listing_id")) == str(right.get("listing_id") or ""):
         return "SAME", "same_listing_id"
     same_loc = bool(a["location"] and a["location"] == b["location"])
     if a["location"] and b["location"] and not same_loc:
@@ -161,7 +164,7 @@ def _eligible(row):
             and not is_removed_listing(row))
 
 
-def assess_activity(row, peers=()):
+def assess_activity(row, peers=(), details_by_id=None):
     """Audit every attributable candidate, preferring full same-profile details."""
     current = str(row.get("listing_id") or "")
     pid = str(row.get("seller_profile_id") or "").strip()
@@ -208,6 +211,20 @@ def assess_activity(row, peers=()):
         for item in peers:
             if str(item.get("seller_profile_id") or "") == pid:
                 add(item, "exact_profile_current_batch")
+    # Cross-check card IDs against every available verified detail in the batch.
+    # A conflicting profile is not evidence about this advertiser.
+    for ad_id in list(candidates):
+        detail = (details_by_id or {}).get(ad_id)
+        if not isinstance(detail, dict):
+            continue
+        other_pid = str(detail.get("seller_profile_id") or "")
+        if pid and other_pid and other_pid != pid:
+            conflicts.add(ad_id)
+        elif pid and other_pid == pid:
+            if _eligible(detail):
+                add(detail, "verified_detail_current_batch")
+            else:
+                conflicts.add(ad_id)
     distinct, duplicates, unknown = [], [], []
     for ad_id, item in sorted(candidates.items()):
         if ad_id in conflicts:
@@ -223,7 +240,12 @@ def assess_activity(row, peers=()):
         count = int(count)
     except (ValueError,TypeError):
         count = 1
-    unresolved = bool(unknown or conflicts or count > len(candidates) or
+    local_count = (row.get("publisher_profile_context") or {}).get("local_batch_distinct_listing_count", 0)
+    try:
+        local_extra = max(0, int(local_count or 0) - 1)
+    except (ValueError, TypeError):
+        local_extra = 0
+    unresolved = bool(unknown or conflicts or count > len(candidates) or local_extra > len(candidates) or
                       str(rail.get("status") or "").lower() in {"blocked","invalid","error","identity_mismatch","unavailable"})
     return {"distinct": distinct, "duplicates": duplicates, "unknown": unknown,
             "attributed_count": len(candidates), "unresolved": unresolved,

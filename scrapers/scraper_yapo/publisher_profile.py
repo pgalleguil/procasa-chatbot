@@ -371,7 +371,8 @@ def enrich_batch_publisher_profiles(
         profile_id = str(record.get("seller_profile_id") or "").strip()
         if profile_id:
             groups[profile_id].append(index)
-    maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50))
+    lookup_enabled = bool(getattr(config, "yapo_profile_lookup_enabled", False))
+    maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50)) if lookup_enabled else 0
     # Resolve ambiguous commercial identities before spending the limited
     # profile budget on advertisers already classified with strong evidence.
     def profile_priority(profile_id: str) -> tuple[int, int, int, str]:
@@ -458,7 +459,8 @@ def enrich_batch_publisher_profiles(
                 "local_batch_scope": "current_search_batch",
                 "profile_enumeration_complete": False,
                 "profile_status": "NO_VERIFICADO",
-                "profile_reason": "profile_request_limit_reached" if profile_id not in cache else "profile_not_observed",
+                "profile_reason": ("profile_lookup_disabled" if not lookup_enabled else
+                                   "profile_request_limit_reached" if profile_id not in cache else "profile_not_observed"),
             }
             if remote is not None:
                 local_context.update(remote)
@@ -472,6 +474,8 @@ def enrich_batch_publisher_profiles(
             if isinstance(record.get("details"), dict):
                 record["details"]["publisher_profile_context"] = dict(record["publisher_profile_context"])
     return {
+        "mode": "enabled" if lookup_enabled else "disabled_by_default",
+        "profile_lookup_enabled": lookup_enabled,
         "distinct_seller_profile_ids": len(groups),
         "profiles_skipped_decisive_identity": len(resolved_identity),
         "profile_requests_attempted": attempted,

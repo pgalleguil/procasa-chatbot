@@ -231,11 +231,16 @@ def assess_activity(row, peers=(), details_by_id=None):
             verdict, why = "UNKNOWN", "conflicting_profile_identity"
         else:
             verdict, why = compare_properties(row, item["facts"])
+            if verdict == "DISTINCT" and set(item["sources"]) == {"exact_profile_history_90d"}:
+                # Historical activity cannot establish a second currently offered
+                # property without an attributed rail, profile or batch observation.
+                verdict, why = "UNKNOWN", "historical_distinct_property_not_currently_observed"
         record = {"listing_id": ad_id, "reason": why,
                   "sources": sorted(set(item["sources"]))}
         {"DISTINCT": distinct, "SAME": duplicates, "UNKNOWN": unknown}[verdict].append(record)
     # Count-only or unverified seller rails are unresolved, not negative evidence.
     count = rail.get("real_estate_listing_count", 0) or 0
+    raw_rail_ids = {str(x) for x in rail.get("real_estate_listing_ids") or [] if str(x).isdigit() and str(x) != current}
     try:
         count = int(count)
     except (ValueError,TypeError):
@@ -245,7 +250,7 @@ def assess_activity(row, peers=(), details_by_id=None):
         local_extra = max(0, int(local_count or 0) - 1)
     except (ValueError, TypeError):
         local_extra = 0
-    unresolved = bool(unknown or conflicts or count > len(candidates) or local_extra > len(candidates) or
+    unresolved = bool(unknown or conflicts or count > len(candidates) or raw_rail_ids - set(candidates) or local_extra > len(candidates) or
                       str(rail.get("status") or "").lower() in {"blocked","invalid","error","identity_mismatch","unavailable"})
     return {"distinct": distinct, "duplicates": duplicates, "unknown": unknown,
             "attributed_count": len(candidates), "unresolved": unresolved,

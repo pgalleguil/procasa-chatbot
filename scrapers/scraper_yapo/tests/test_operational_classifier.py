@@ -28,12 +28,12 @@ def test_name_terms_only_in_confirmed_identity():
     row=ad(publicador_visible="Casa Urbana",publisher_field_provenance={})
     assert classify_operational_batch([row])[0]["classification_filter"]==TEXT
 
-def test_attributed_second_ad_excludes_from_owner_capture():
+def test_attributed_id_without_property_facts_requires_review():
     row=ad(publicador_visible="María Pérez",publisher_more_ads={"status":"extracted","publisher_name":"María Pérez",
               "listing_ids":["33236077"],"real_estate_listing_ids":["33236077"]})
     result=classify_operational_batch([row],adjudicator=lambda _:pytest.fail("IA forbidden for multi-ad rule"))[0]
-    assert result["classification_filter"]==MULTIPLE
-    assert result["state"]=="CORREDOR_SEGURO"
+    assert result["classification_filter"]==TEXT
+    assert result["state"]=="INCIERTO"
     assert result["distinct_property_metadata_incomplete"]
     assert result["requires_review"]
 
@@ -109,7 +109,7 @@ def test_attributed_seven_ads_with_empty_communes_survive_flattening(rail_at_roo
             "publisher_profile_id": "90000001", "heading_text": "Más anuncios de Persona de Prueba",
             "listing_ids": ids, "real_estate_listing_ids": ids,
             "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
-            "real_estate_listing_cards": [{"listing_id": i, "title": "Departamento Santiago", "comuna": ""} for i in ids]}
+            "real_estate_listing_cards": [{"listing_id": i, "title": "$ 80.000.000 Región Metropolitana, Santiago 2 1 65 m²", "comuna": ""} for i in ids]}
     row = ad(listing_id=current_id, seller_profile_id="90000001",
              publicador_visible="Persona de Prueba", comuna="Maipú",
              description="Honorarios de corretaje: 2% más impuestos.")
@@ -122,7 +122,7 @@ def test_attributed_seven_ads_with_empty_communes_survive_flattening(rail_at_roo
     assert result["state"] == "CORREDOR_SEGURO"
     assert result["classification_filter"] == MULTIPLE
     assert result["deepseek_call_executed"] is False
-    assert result["distinct_property_metadata_incomplete"] is True
+    assert result["distinct_property_metadata_incomplete"] is False
 
 
 @pytest.mark.parametrize("name", ["ZetaPruebaPropiedades", "ZetaPropiedadesyAbogados", "InmobiliariaZetaPrueba"])
@@ -145,7 +145,7 @@ def test_compaction_retains_attributed_listing_ids_and_same_filter_after_replay(
             "publisher_profile_id": "90000101", "heading_text": "Más anuncios de Persona de Prueba",
             "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
             "listing_ids": ["90000102"], "real_estate_listing_ids": ["90000102"],
-            "real_estate_listing_cards": [{"listing_id": "90000102", "title": "Departamento Santiago", "comuna": ""}]}
+            "real_estate_listing_cards": [{"listing_id": "90000102", "title": "$ 90.000.000 Región Metropolitana, Santiago 2 1 65 m²", "comuna": ""}]}
     row["details"] = {"publisher_more_ads": rail}
     row["publisher_more_ads"] = {"status": "extracted", "publisher_name": "Persona de Prueba", "real_estate_listing_count": 1}
     original = classify_operational_batch([row])[0]
@@ -175,7 +175,7 @@ def test_exact_seller_rail_supports_single_token_and_multi_token_names(publisher
          "publisher_profile_id": "90000201", "heading_text": "Más anuncios de " + publisher,
          "source": "yapo_detail_html:more_ads_heading_nearest_listing_scope",
          "listing_ids": ["90000202"], "real_estate_listing_ids": ["90000202"],
-         "real_estate_listing_cards": [{"listing_id": "90000202", "title": "Departamento", "comuna": ""}]}
+         "real_estate_listing_cards": [{"listing_id": "90000202", "title": "$ 90.000.000 Región Metropolitana, Santiago 2 1 65 m²", "comuna": ""}]}
     result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden for exact rail"))[0]
     assert result["classification_filter"] == MULTIPLE
     assert result["state"] == "CORREDOR_SEGURO"

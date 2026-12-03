@@ -308,19 +308,22 @@ def check_yapo_availability_live(
     session.trust_env = False
     response = None
     last_error: Exception | None = None
-    for attempt in range(3):
-        try:
-            time.sleep(1.0)
-            response = session.get(
-                url, headers=_headers(config), proxies=_requests_proxies(proxy),
-                timeout=config.request_timeout_seconds,
-            )
-            last_error = None
-            break
-        except Exception as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(1.0 + attempt)
+    try:
+        for attempt in range(3):
+            try:
+                time.sleep(1.0)
+                response = session.get(
+                    url, headers=_headers(config), proxies=_requests_proxies(proxy),
+                    timeout=config.request_timeout_seconds,
+                )
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
+    finally:
+        _close_session(session)
     if last_error is not None:
         return {**no_result, "availability_transport_error": type(last_error).__name__}
     if response is None:
@@ -330,6 +333,8 @@ def check_yapo_availability_live(
     html = str(getattr(response, "text", "") or "")
     final_url = str(getattr(response, "url", "") or url)
     validation = validate_html(html) if 200 <= status_code < 400 else {"status": "INVALID", "reason": f"http_{status_code}"}
+    if _response_is_challenge(response):
+        validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
     if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(final_url, url):
         validation = {"status": "INVALID", "reason": "current_url_redirected_away_from_requested_listing"}
     checked_at = datetime.now(timezone.utc).isoformat()
@@ -356,6 +361,7 @@ def check_yapo_availability_live(
         "availability_http_status": status_code,
         "availability_html_validation_status": str(validation.get("status") or ""),
         "availability_transport_error": "",
+        "availability_http_diagnostics": _response_diagnostics(response) if status_code >= 400 or validation.get("status") == "BLOCKED" else {},
         "current_resolved_url": final_url,
         "current_canonical_url": canonical_url,
         "availability_url_changed": bool(
@@ -434,14 +440,47 @@ def _same_yapo_listing_url(candidate_url: str, requested_url: str) -> bool:
     return (host == "yapo.cl" or host.endswith(".yapo.cl")) and bool(requested_id and candidate_id == requested_id)
 
 
-def _write_response_diagnostic(html_path: Path, status_code: int | None, body: str) -> Path:
-    """Persist only the response body under the batch-scoped hashed path.
+def _response_diagnostics(response: Any) -> dict[str, Any]:
+    """Allowlisted response metadata; never store cookies, tokens or URLs."""
+    headers = getattr(response, "headers", None) or {}
+    allowed = {"cf-ray", "cf-mitigated", "server", "retry-after", "content-type", "via"}
+    filtered = {
+        str(key).lower(): str(value)[:256]
+        for key, value in headers.items() if str(key).lower() in allowed
+    }
+    elapsed = getattr(response, "elapsed", None)
+    duration = elapsed.total_seconds() if callable(getattr(elapsed, "total_seconds", None)) else None
+    return {
+        "status_code": int(getattr(response, "status_code", 0) or 0),
+        "response_headers": filtered,
+        "elapsed_seconds": duration,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }
 
-    Request headers, proxy URLs, and credentials are intentionally excluded.
+
+def _response_is_challenge(response: Any) -> bool:
+    headers = _response_diagnostics(response)["response_headers"]
+    return headers.get("cf-mitigated", "").strip().lower() == "challenge"
+
+
+def _close_session(session: Any) -> None:
+    close = getattr(session, "close", None)
+    if callable(close):
+        close()
+
+
+def _write_response_diagnostic(html_path: Path, status_code: int | None, body: str,
+                               *, response: Any = None) -> Path:
+    """Persist the response and allowlisted diagnostic metadata locally.
+
+    Request headers, proxy URLs, cookies and credentials are excluded from metadata.
     """
     suffix = f".http_{status_code}.html" if status_code is not None else ".http_error.html"
     diagnostic_path = html_path.with_suffix(suffix)
     diagnostic_path.write_text(body or "", encoding="utf-8")
+    if response is not None:
+        diagnostic_path.with_suffix(".json").write_text(
+            json.dumps(_response_diagnostics(response), ensure_ascii=False, indent=2), encoding="utf-8")
     return diagnostic_path
 
 
@@ -487,17 +526,20 @@ def download_html(
         session.trust_env = False
         response = None
         last_error: Exception | None = None
-        for attempt in range(3):
-            try:
-                response = session.get(url, headers=headers, proxies=_requests_proxies(proxy), timeout=timeout)
-                last_error = None
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt < 2:
-                    # Retry transport failures through the same paid proxy.
-                    # HTTP denials are handled below and are never retried.
-                    time.sleep(1.0 + attempt)
+        try:
+            for attempt in range(3):
+                try:
+                    response = session.get(url, headers=headers, proxies=_requests_proxies(proxy), timeout=timeout)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        # Retry transport failures through the same paid proxy.
+                        # HTTP denials are handled below and are never retried.
+                        time.sleep(1.0 + attempt)
+        finally:
+            _close_session(session)
         if last_error is not None:
             raise RuntimeError(f"YAPO_PROXY_REQUEST_FAILED: {type(last_error).__name__}") from None
         if response is None:  # pragma: no cover - defensive for unusual transports
@@ -507,6 +549,7 @@ def download_html(
                 html_path,
                 response.status_code,
                 str(getattr(response, "text", "") or ""),
+                response=response,
             )
             if response.status_code == 407:
                 raise RuntimeError(
@@ -525,6 +568,8 @@ def download_html(
         response.raise_for_status()
         html = response.text
         validation = validate_html(html)
+        if _response_is_challenge(response):
+            validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
         resolved_url = str(getattr(response, "url", "") or url)
         if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(resolved_url, url):
             validation = {"status": "INVALID", "reason": "detail_redirected_away_from_requested_listing"}
@@ -532,6 +577,7 @@ def download_html(
             # Keep the exact response in the batch directory for post-run
             # inspection, while leaving the canonical cache absent so a later
             # run is still allowed to retry the URL.
+            _write_response_diagnostic(html_path, response.status_code, html, response=response)
             html_path.with_suffix(".blocked.html").write_text(html, encoding="utf-8")
         elif validation["status"] == "INVALID":
             html_path.with_suffix(".invalid.html").write_text(html, encoding="utf-8")

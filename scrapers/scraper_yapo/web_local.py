@@ -42,7 +42,7 @@ def parse_request(body):
         raise ValueError("Solicitud inválida.")
     allowed = {"region", "communes", "operation", "property_type", "currency",
                "price_min", "price_max", "detail_filters", "dry_run", "resume",
-               "batch_id", "authorized", "use_ai", "ai_max_calls", "ai_max_budget_usd"}
+               "batch_id", "authorized", "use_ai", "ai_max_calls", "ai_max_budget_usd", "workers"}
     if set(body) - allowed:
         raise ValueError("Parámetros no permitidos.")
     communes = body.get("communes")
@@ -52,6 +52,8 @@ def parse_request(body):
         raise ValueError("Confirma acceso autorizado al portal.")
     if type(body.get("dry_run")) is not bool or type(body.get("resume", False)) is not bool:
         raise ValueError("Modo de ejecución inválido.")
+    from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, normalize_download_workers
+    workers = normalize_download_workers(body.get("workers", DEFAULT_DOWNLOAD_WORKERS))
     use_ai = body.get("use_ai", False)
     if type(use_ai) is not bool:
         raise ValueError("Opción de IA inválida.")
@@ -84,15 +86,18 @@ def parse_request(body):
     batch = body.get("batch_id") if resume else datetime.now().strftime("yapo_%Y%m%d_%H%M%S") + "_" + secrets.token_hex(3)
     if not isinstance(batch, str) or not BATCH.fullmatch(batch):
         raise ValueError("ID de lote inválido.")
-    return search, batch, resume, body["dry_run"], use_ai, ai_max_calls, ai_max_budget_usd
+    return search, batch, resume, body["dry_run"], use_ai, ai_max_calls, ai_max_budget_usd, workers
 
 
-def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max_calls=0, ai_max_budget_usd=0):
+def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max_calls=0,
+                  ai_max_budget_usd=0, workers=2):
     if not BATCH.fullmatch(batch):
         raise ValueError("ID inválido.")
+    from .download_concurrency import normalize_download_workers
+    workers = normalize_download_workers(workers)
     cmd = [sys.executable, "-u", "-m", "scrapers.scraper_yapo.run_operational_search",
            "--region", search.region, "--operacion", search.operation, "--tipo", search.property_type,
-           "--batch-id", batch, "--output-dir", str(REPORTS), "--progress-json",
+           "--batch-id", batch, "--output-dir", str(REPORTS), "--progress-json", "--workers", str(workers),
            "--stop-file", str(stop_path), "--detail-filters-json", json.dumps(search.detail_filters, ensure_ascii=False)]
     for commune in search.communes:
         cmd += ["--comuna", commune]
@@ -141,7 +146,7 @@ class Jobs:
             return state
 
     def start(self, body):
-        search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd = parse_request(body)
+        search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd, workers = parse_request(body)
         with self.lock:
             if self.process is not None and self.process.poll() is None:
                 raise ValueError("Ya existe una ejecución activa.")
@@ -158,10 +163,11 @@ class Jobs:
             self.stop_path.unlink(missing_ok=True)
             cmd = build_command(search, batch, resume, dry, self.stop_path,
                                 use_ai=use_ai, ai_max_calls=ai_max_calls,
-                                ai_max_budget_usd=ai_max_budget_usd)
+                                ai_max_budget_usd=ai_max_budget_usd, workers=workers)
             self.state = {"status": "running", "stage": "starting", "batch_id": batch,
                           "dry_run": dry, "started": time.time(), "stage_started": time.time(),
-                          "filters": {k: v for k, v in body.items() if k not in {"authorized", "resume", "batch_id"}},
+                          "filters": {**{k: v for k, v in body.items() if k not in {"authorized", "resume", "batch_id"}},
+                                      "workers": workers},
                           "pages": 0, "found": 0, "done": 0, "writes": 0, "classes": {},
                           "last_event": time.time(), "stop_requested": False}
             try:

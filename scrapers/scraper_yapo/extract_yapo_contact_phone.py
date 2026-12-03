@@ -373,6 +373,18 @@ def _extract_phone_from_response_body(body: str) -> str | None:
     return None
 
 
+def _usable_phone_from_contact_values(values: Any) -> tuple[str, str]:
+    """Return a normalized phone only from values scoped to contact controls."""
+    if not isinstance(values, (list, tuple)):
+        values = [values]
+    for value in values:
+        raw = _extract_phone_from_response_body(str(value or ""))
+        normalized = _normalize_chilean_phone(raw or "")
+        if normalized:
+            return raw or "", normalized
+    return "", ""
+
+
 def _fetch_data_contact(url: str, timeout: int = 15) -> dict[str, Any]:
     """Make an HTTP request to data-contact endpoint to get phone."""
     headers = {
@@ -536,21 +548,32 @@ class YapoShowPhoneRevealer:
             return {"success": False, "button_found": False, "phone": "", "source": "", "error": "invalid_yapo_listing_url"}
 
         page = self._context.new_page()
-        captured: dict[str, Any] = {"phone": "", "success": False}
+        captured: dict[str, Any] = {"phone": "", "success": False, "after_contact_click": False,
+                                    "contact_response_count": 0}
 
         def on_response(response: Any) -> None:
             try:
                 parsed = urlparse(str(response.url))
                 host = (parsed.hostname or "").casefold()
-                if not (host == "yapo.cl" or host.endswith(".yapo.cl")) or "contact" not in parsed.path.casefold():
+                if not (host == "yapo.cl" or host.endswith(".yapo.cl")) or not captured.get("after_contact_click"):
                     return
+                path = parsed.path.casefold()
+                contact_path = any(token in path for token in ("contact", "phone", "tel", "call"))
+                content_type = str(response.headers.get("content-type") or "").casefold()
+                structured = "json" in content_type or "text/plain" in content_type
+                if not (contact_path or structured):
+                    return
+                captured["contact_response_count"] = int(captured.get("contact_response_count") or 0) + 1
                 body = response.text()
                 if len(body) > 100_000:
                     return
                 phone = _extract_phone_from_response_body(body)
                 normalized = _normalize_chilean_phone(phone or "")
                 if normalized:
-                    captured.update({"phone": phone, "normalized": normalized, "success": True, "source": "portal_show_phone_response"})
+                    captured.update({
+                        "phone": phone, "normalized": normalized, "success": True,
+                        "source": "portal_show_phone_response",
+                    })
             except Exception:
                 return
 
@@ -580,8 +603,26 @@ class YapoShowPhoneRevealer:
             button_found = button.count() > 0 and button.is_visible()
             if not button_found or not button.is_enabled():
                 return {"success": False, "button_found": button_found, "phone": "", "source": "", "error": "show_phone_button_unavailable"}
+            captured["after_contact_click"] = True
             button.click(timeout=4_000)
             page.wait_for_timeout(1_200)
+            if not captured.get("success"):
+                try:
+                    action_values = page.locator(
+                        ".ActionLeadButtons a, .ActionLeadButtons button, .show-phone"
+                    ).evaluate_all("""nodes => nodes.flatMap(node => [
+                        node.innerText || '', node.textContent || '', node.getAttribute('href') || '',
+                        node.getAttribute('aria-label') || '', node.getAttribute('title') || '',
+                        node.getAttribute('data-phone') || '', node.getAttribute('data-contact') || ''
+                    ])""")
+                except Exception:
+                    action_values = []
+                phone, normalized = _usable_phone_from_contact_values(action_values)
+                if normalized:
+                    captured.update({
+                        "phone": phone, "normalized": normalized, "success": True,
+                        "source": "portal_revealed_contact_control",
+                    })
             if not captured.get("success"):
                 for selector in (".ActionLeadButtons", ".show-phone"):
                     try:
@@ -600,6 +641,7 @@ class YapoShowPhoneRevealer:
                 "normalized": str(captured.get("normalized") or ""),
                 "source": str(captured.get("source") or ""),
                 "error": "" if captured.get("success") else "portal_did_not_reveal_usable_phone",
+                "contact_response_count": int(captured.get("contact_response_count") or 0),
             }
         except Exception as exc:
             return {

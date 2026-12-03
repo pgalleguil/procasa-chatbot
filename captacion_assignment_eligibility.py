@@ -67,6 +67,80 @@ def normalize_classification_state(value: Any) -> str:
     return state.replace("DUENO", "DUEÑO")
 
 
+def _yapo_manual_owner_activity_conflict(document: dict[str, Any]) -> bool:
+    """Detect a preserved manual owner label contradicted by V18 activity evidence.
+
+    V18's snapshot is kept separately from the human-visible classification.
+    The activity rule is not proof that a publisher is a broker, but a manual
+    owner label plus verified distinct listings is enough to block commercial
+    assignment pending reconciliation.
+    """
+    portal = str(document.get("source_portal") or document.get("origen") or document.get("portal") or "").strip().lower()
+    if portal != "yapo":
+        return False
+    classification = document.get("classification") if isinstance(document.get("classification"), dict) else {}
+    visible_state = normalize_classification_state(classification.get("state") or classification.get("final_state"))
+    if visible_state not in OWNER_STATES:
+        return False
+
+    try:
+        from scrapers.scraper_yapo.mongo_store import MongoStore
+        manual = (
+            MongoStore._human_confirmed_classification(classification, document)
+            or MongoStore._has_manual_audit_evidence(document)
+            or bool(document.get("manual_decision") or document.get("manual_classification"))
+        )
+    except (ImportError, AttributeError):
+        manual = bool(
+            classification.get("human_confirmed") is True
+            or classification.get("confirmed_by_human") is True
+            or classification.get("manual_confirmation") is True
+            or classification.get("manual_review_approved") is True
+            or document.get("manual_review")
+            or document.get("manual_review_batches")
+            or document.get("manual_audit_observations")
+            or document.get("manual_decision")
+            or document.get("manual_classification")
+        )
+    if not manual:
+        return False
+
+    snapshot = document.get("yapo_batch_classification")
+    if not isinstance(snapshot, dict):
+        snapshot = classification.get("yapo_batch_classification")
+    if not isinstance(snapshot, dict):
+        return False
+    rule_ids = {str(value).strip().upper() for value in snapshot.get("classification_rule_ids") or []}
+    evidence_rows = snapshot.get("broker_evidence") or []
+    rule_ids.update(
+        str(item.get("rule_id") or item.get("evidence_id") or "").strip().upper()
+        for item in evidence_rows if isinstance(item, dict)
+    )
+    activity = snapshot.get("property_activity_audit") if isinstance(snapshot.get("property_activity_audit"), dict) else {}
+    distinct = activity.get("distinct") if isinstance(activity.get("distinct"), list) else []
+    current_id = str(document.get("listing_id") or "").strip()
+    related_ids = {
+        str(value).strip() for value in (
+            *(snapshot.get("decisive_listing_ids") or []),
+            *(snapshot.get("observed_publisher_listing_ids") or []),
+        ) if str(value).strip().isdigit() and str(value).strip() != current_id
+    }
+    has_multiple_activity = (
+        "OPERATIONAL_BROKER_MULTIPLE_ADS" in rule_ids
+        or str(snapshot.get("classification_filter") or "").upper() in {
+            "1_MULTIPLE_PUBLISHER_ADS", "2_MULTIPLE_PUBLISHER_ADS",
+        }
+        or str(snapshot.get("decisive_ads_source") or "").lower() in {
+            "attributed_seller_rail", "exact_seller_profile", "exact_profile_mongo_history_90d",
+        }
+    )
+    verified_distinct = bool(distinct) or bool(
+        activity.get("rail_identity_verified") is True
+        and int(activity.get("attributed_count") or 0) > 0
+    )
+    return has_multiple_activity and bool(related_ids) and verified_distinct
+
+
 def assignment_classification_priority(document: dict[str, Any]) -> int:
     """Return the stable operational order without creating a new score."""
     classification = document.get("classification") or {}
@@ -92,6 +166,8 @@ def _legacy_assignment_eligibility(doc: dict[str, Any]) -> tuple[bool, list[str]
             reasons.append("yapo_operational_collection_hold")
         if str(doc.get("availability_status") or "").upper() == "DESACTIVADO":
             reasons.append("yapo_listing_deactivated")
+        if _yapo_manual_owner_activity_conflict(doc):
+            reasons.append("yapo_manual_owner_activity_contradiction")
     state = normalize_classification_state(cls.get("state") or cls.get("final_state"))
     hard_broker_signal = detect_hard_broker_signal(doc, extracted=doc)
     toctoc_id_type = _toctoc_id_type(doc)

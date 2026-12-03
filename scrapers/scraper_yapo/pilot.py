@@ -22,6 +22,7 @@ try:
     from .classifier_rules import classify_yapo_batch, classify_yapo_listing
     from .config import AppConfig
     from .discovery import discover_listing_urls, normalize_yapo_url
+    from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, OrderedDownloadPrefetcher, normalize_download_workers
     from .downloader import assess_yapo_availability, check_yapo_availability_live, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from .enrich import _enrich_property_fields
     from .extractor import extract_listing_fields
@@ -44,6 +45,7 @@ except ImportError:  # direct script execution
     from scrapers.scraper_yapo.classifier_rules import classify_yapo_batch, classify_yapo_listing
     from scrapers.scraper_yapo.config import AppConfig
     from scrapers.scraper_yapo.discovery import discover_listing_urls, normalize_yapo_url
+    from scrapers.scraper_yapo.download_concurrency import DEFAULT_DOWNLOAD_WORKERS, OrderedDownloadPrefetcher, normalize_download_workers
     from scrapers.scraper_yapo.downloader import assess_yapo_availability, check_yapo_availability_live, download_html, find_valid_cached_html_path, html_path_for_url, validate_html
     from scrapers.scraper_yapo.enrich import _enrich_property_fields
     from scrapers.scraper_yapo.extractor import extract_listing_fields
@@ -1019,12 +1021,17 @@ def run_search(
     should_stop: Callable[[], bool] | None = None,
     operational_priority: bool = False,
     adjudicator=None,
+    download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
     if not isinstance(search, SearchConfig):
         raise TypeError("run_search requiere SearchConfig validado.")
+    download_workers = normalize_download_workers(download_workers)
     config = config or AppConfig()
+    if search.live:
+        config.yapo_profile_lookup_enabled = False
+        config.yapo_profile_max_profiles = 0
     config.ensure_layout()
     uf_refresh_error = str(getattr(config, "uf_refresh_error", "") or "")
     uf_retrieved_at = str(getattr(config, "uf_retrieved_at", "") or "")
@@ -1088,6 +1095,7 @@ def run_search(
         "commercial_candidate_count": 0, "broker_excluded_count": 0,
         "preliminary_classification_counts": {}, "extraction_error_counts": {},
         "proxy_requests": 0, "request_attempts": 0, "successful_downloads": 0,
+        "detail_download_workers": download_workers,
         "cache_responses": 0, "invalid_or_removed_ads": 0,
         "availability_checks": 0, "availability_live_confirmed": 0,
         "availability_not_verified": 0, "availability_blocked_count": 0,
@@ -1423,24 +1431,53 @@ def run_search(
     availability_stop_due_to_block = False
     summary["reused_verified_details"] = 0
     if summary["search_filters_verified"] and summary["mongo_dedup_verified"]:
+        reused_records: dict[str, dict[str, Any]] = {}
+        if resume_records:
+            from .local_recovery import reuse_verified_record
+            for candidate in new_records:
+                candidate_id = str(candidate.get("listing_id") or "")
+                saved = resume_records.get(candidate_id)
+                reused = reuse_verified_record(candidate, saved, search, config) if saved else None
+                if reused is not None:
+                    reused_records[candidate_id] = reused
+        download_rows = [
+            candidate for candidate in new_records
+            if str(candidate.get("listing_id") or "") not in reused_records
+        ]
+        network_request_expected = {
+            str(candidate.get("listing_id") or ""): bool(
+                fresh_detail_only
+                or find_valid_cached_html_path(candidate["url"], config, batch_id=batch_id) is None
+            )
+            for candidate in download_rows
+        }
+
+        def fetch_detail(candidate):
+            if fresh_detail_only:
+                return download_html(candidate["url"], config, proxy_manager,
+                                     batch_id=batch_id, force_refresh=True)
+            return download_html(candidate["url"], config, proxy_manager, batch_id=batch_id)
+
+        detail_prefetcher = OrderedDownloadPrefetcher(
+            download_rows, fetch_detail, workers=download_workers,
+        )
         for row in new_records:
             if should_stop is not None and should_stop():
                 summary["stopped_by_user"] = True
                 summary["pagination_complete"] = False
                 summary["pagination_cause"] = "stopped_by_user"
+                detail_prefetcher.cancel()
                 break
-            if resume_records and not availability_stop_due_to_block:
-                from .local_recovery import reuse_verified_record
-                saved = resume_records.get(str(row.get("listing_id") or ""))
-                reused = reuse_verified_record(row, saved, search, config) if saved else None
-                if reused is not None:
-                    records_out.append(reused)
-                    summary["reused_verified_details"] += 1
-                    summary["availability_checks"] += 1
-                    summary["filter_matches" if reused["filter_status"] == "PASA" else "excluded_out_of_filter"] += 1
-                    emit_staging_checkpoint(reused, "preliminary")
-                    continue
+            reused = reused_records.get(str(row.get("listing_id") or ""))
+            if reused is not None and not availability_stop_due_to_block:
+                records_out.append(reused)
+                summary["reused_verified_details"] += 1
+                summary["availability_checks"] += 1
+                summary["filter_matches" if reused["filter_status"] == "PASA" else "excluded_out_of_filter"] += 1
+                emit_staging_checkpoint(reused, "preliminary")
+                continue
             if availability_stop_due_to_block:
+                detail_prefetcher.cancel()
                 summary["skipped_after_portal_block"] += 1
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1458,12 +1495,10 @@ def run_search(
                 })
                 records_out[-1].update(calculate_quality_score(records_out[-1]))
                 continue
-            summary["request_attempts"] += int(fresh_detail_only or find_valid_cached_html_path(row["url"], config, batch_id=batch_id) is None)
+            summary["request_attempts"] += int(network_request_expected.get(str(row.get("listing_id") or ""), False))
             try:
-                if fresh_detail_only:
-                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id, force_refresh=True)
-                else:
-                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id)
+                detail_prefetcher.refill()
+                downloaded = detail_prefetcher.get(str(row.get("listing_id") or row.get("url") or ""))
                 if downloaded.fetch_source == "cache":
                     summary["cache_responses"] += 1
                 elif downloaded.fetch_source == "requests_proxy":
@@ -1847,6 +1882,7 @@ def run_search(
                     "detail_error": f"{type(exc).__name__}: {exc}",
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
+        detail_prefetcher.close()
 
     commercial_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
     owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}

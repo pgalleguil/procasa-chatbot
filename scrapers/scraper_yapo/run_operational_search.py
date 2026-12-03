@@ -10,6 +10,7 @@ from .config import AppConfig
 from .mongo_store import MongoStore
 from .pilot import run_search
 from .search_config import SearchConfig
+from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, normalize_download_workers
 
 
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
@@ -18,7 +19,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                            progress_callback: Callable[[dict[str, Any]], None] | None = None,
                            use_ai: bool = False,
                            ai_max_calls: int | None = None,
-                           ai_max_budget_usd: float | None = None) -> dict[str, Any]:
+                           ai_max_budget_usd: float | None = None,
+                           workers: int = DEFAULT_DOWNLOAD_WORKERS) -> dict[str, Any]:
+    workers = normalize_download_workers(workers)
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -32,6 +35,10 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     proxy = ProxyManager.from_config(config)
     if not proxy.has_proxies() or proxy.provider != "flashproxy":
         raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    # Profile pages are not part of this operational path. Keep the opt-in
+    # setting forcibly off so GUI or environment values cannot trigger them.
+    config.yapo_profile_lookup_enabled = False
+    config.yapo_profile_max_profiles = 0
     # Keep runtime artifacts outside the source checkout by default on Windows.
     # Explicit external paths remain supported, including the historical cache.
     import os
@@ -137,6 +144,7 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             fresh_detail_only=True, record_callback=checkpoint,
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
             operational_priority=True, adjudicator=adjudicator,
+            download_workers=workers,
             **({"resume_records": recovered} if resume else {}),
             **({"progress_callback": progress} if progress_callback else {}),
         )
@@ -348,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
     parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
     parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=DEFAULT_DOWNLOAD_WORKERS,
+                        help="Descargas de fichas simultáneas (1–4; predeterminado 2).")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
@@ -383,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         use_ai=args.use_ai,
         ai_max_calls=args.ai_max_calls,
         ai_max_budget_usd=args.ai_max_budget_usd,
+        workers=args.workers,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2

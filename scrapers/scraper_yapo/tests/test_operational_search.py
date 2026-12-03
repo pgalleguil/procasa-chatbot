@@ -97,6 +97,41 @@ def test_operational_refuses_caps_and_wrong_collection(tmp_path):
         operational.run_operational_search(_search(tmp_path), config)
 
 
+def test_operational_forces_remote_profile_lookup_off_and_passes_worker_limit(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import proxy_manager
+
+    config = SimpleNamespace(
+        mongo_uri="configured", mongo_db="URLS", mongo_collection="propiedades_captacion",
+        yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=12,
+    )
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda _config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    observed = {}
+
+    class Store:
+        def __init__(self, _config):
+            pass
+
+    monkeypatch.setattr(operational, "MongoStore", Store)
+
+    def fake_run_search(search, passed_config, **kwargs):
+        observed.update(kwargs)
+        assert passed_config.yapo_profile_lookup_enabled is False
+        assert passed_config.yapo_profile_max_profiles == 0
+        return {
+            "pagination_complete": True, "listing_selection_complete": True,
+            "search_filters_verified": True, "mongo_dedup_verified": True,
+            "detail_processing_complete": True, "ads_discovered_unique": 0,
+            "records_selected_for_processing": 0, "errors_or_blocks": [],
+        }
+
+    monkeypatch.setattr(operational, "run_search", fake_run_search)
+    operational.run_operational_search(_search(tmp_path), config, dry_run=True, workers=4)
+    assert observed["download_workers"] == 4
+    assert config.yapo_profile_lookup_enabled is False
+    assert config.yapo_profile_max_profiles == 0
+
+
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_path, dry_run):
     from scrapers.scraper_yapo import proxy_manager
@@ -579,6 +614,58 @@ def test_confirmed_removed_yapo_never_assignable():
            "comuna": "Maipú", "classification": {"state": "INCIERTO"},
            "availability_status": "DESACTIVADO", "pipeline_complete": True}
     assert "yapo_listing_deactivated" in calculate_assignment_eligibility(doc)["assignment_block_reasons"]
+
+
+@pytest.mark.parametrize(("listing_id", "other_id"), [
+    ("25939035", "25877314"),
+    ("26100706", "27206361"),
+])
+def test_manual_yapo_owner_with_v18_distinct_publisher_activity_is_blocked(listing_id, other_id):
+    from captacion_assignment_eligibility import calculate_assignment_eligibility
+
+    document = {
+        "source_portal": "yapo", "listing_id": listing_id,
+        "url": f"https://www.yapo.cl/bienes-raices/{listing_id}",
+        "title": "Casa en Maipú", "comuna": "Maipú", "manual_review": {"approved": True},
+        "classification": {
+            "state": "DUEÑO_PROBABLE", "decision_source": "manual_scope_audit",
+            "assignment_ready": True, "owner_probability": 0.75, "manual_review_approved": True,
+        },
+        "yapo_batch_classification": {
+            "state": "CORREDOR_SEGURO", "classification_filter": "2_MULTIPLE_PUBLISHER_ADS",
+            "classification_rule_ids": ["OPERATIONAL_BROKER_MULTIPLE_ADS"],
+            "decisive_listing_ids": [listing_id, other_id],
+            "decisive_ads_source": "attributed_seller_rail",
+            "property_activity_audit": {
+                "distinct": [{"listing_id": other_id}],
+                "rail_identity_verified": True, "attributed_count": 1,
+            },
+        },
+    }
+
+    decision = calculate_assignment_eligibility(document)
+    assert document["classification"]["state"] == "DUEÑO_PROBABLE"
+    assert decision["assignment_ready"] is False
+    assert "yapo_manual_owner_activity_contradiction" in decision["assignment_block_reasons"]
+
+
+def test_manual_yapo_owner_is_not_blocked_by_unverified_activity_only():
+    from captacion_assignment_eligibility import calculate_assignment_eligibility
+
+    document = {
+        "source_portal": "yapo", "listing_id": "25939035", "title": "Casa", "comuna": "Maipú",
+        "manual_review": {"approved": True},
+        "classification": {
+            "state": "DUEÑO_PROBABLE", "decision_source": "manual_scope_audit",
+            "assignment_ready": True, "owner_probability": 0.75, "manual_review_approved": True,
+        },
+        "yapo_batch_classification": {
+            "state": "CORREDOR_SEGURO", "classification_filter": "2_MULTIPLE_PUBLISHER_ADS",
+            "classification_rule_ids": ["OPERATIONAL_BROKER_MULTIPLE_ADS"],
+            "decisive_listing_ids": ["25939035", "25877314"],
+        },
+    }
+    assert "yapo_manual_owner_activity_contradiction" not in calculate_assignment_eligibility(document)["assignment_block_reasons"]
 
 
 def test_publication_date_explicit_label_and_not_updated():

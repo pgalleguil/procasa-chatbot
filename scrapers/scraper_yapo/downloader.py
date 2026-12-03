@@ -480,8 +480,8 @@ def download_html(
     timeout = config.request_timeout_seconds
 
     if requests is not None:
-        # The caller walks pages serially; a short fixed pause keeps the pilot
-        # at one in-flight Yapo request with a moderate request cadence.
+        # The operational runner bounds detail requests to 1–4 workers. Keep a
+        # per-worker pause before each attempt and never retry an HTTP denial.
         time.sleep(1.0)
         session = requests.Session()
         session.trust_env = False

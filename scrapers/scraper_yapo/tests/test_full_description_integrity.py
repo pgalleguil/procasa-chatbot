@@ -76,9 +76,17 @@ def test_separate_area_values_from_explicit_text():
     assert item["m2_totales"] == 122
 
 
-def test_conflicting_structured_area_is_not_silently_swapped():
+def test_portal_built_area_equal_to_explicit_land_area_is_corrected_from_description():
     item = reconcile_surfaces({"description": "122 m² de terreno y 100 m² construidos.",
                                "tipo_propiedad": "casa", "attributes": {"superficie construida": "122 m²"}})
+    assert item["m2_construidos"] == 100
+    assert item["m2_totales"] == 122
+    assert "surface_built_portal_value_matches_explicit_total" in item["surface_validation_issues"]
+
+
+def test_unexplained_structured_surface_conflict_remains_unresolved():
+    item = reconcile_surfaces({"description": "122 m² de terreno y 100 m² construidos.",
+                               "tipo_propiedad": "casa", "attributes": {"superficie construida": "130 m²"}})
     assert item["m2_construidos"] is None
     assert item["m2_totales"] == 122
     assert "surface_built_conflict" in item["surface_validation_issues"]

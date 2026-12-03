@@ -376,8 +376,8 @@ def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
     assert update["exclude_from_assignment"] is True
 
 
-def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(monkeypatch):
-    from scrapers.scraper_yapo.mongo_store import MongoStore, _YAPO_COMPACT_DROP_FIELDS
+def test_mongo_compaction_uses_set_only_and_preserves_audit_data(monkeypatch):
+    from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
     existing = {
         "_id": "existing", "created_at": "2024-01-02",
@@ -424,18 +424,15 @@ def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(mon
     }, compact_legacy_yapo=True)
 
     assert result["matched_count"] == 1
-    assert "$unset" in collection.update
-    unset = collection.update["$unset"]
-    assert {"details", "body_text", "image_urls", "main_image_url", "enlaces_fotos"} <= set(unset)
-    assert not (set(unset) & {"manual_review", "manual_review_batches", "manual_audit_observations",
-                              "gestion", "asignacion", "phone_original_value"})
+    assert "$unset" not in collection.update
+    assert not ({"details", "body_text", "image_urls", "main_image_url", "enlaces_fotos"} & set(collection.update["$set"]))
     update = collection.update["$set"]
     assert "classification" not in update
     assert update["yapo_batch_classification"]["state"] == "CORREDOR_SEGURO"
     assert update["publicador"] == "CRM seller"
     assert update["contact_phone"] == "+56911112222"
     assert "contact_email" not in update
-    assert "contact_email" not in unset
+    assert "contact_email" not in collection.update["$set"]
     assert "manual_review_required" not in update
     assert update["images"] == ["https://images.example/one.jpg"]
     assert update["publisher_history_summary"] == {
@@ -444,7 +441,28 @@ def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(mon
         "property_types": ["casa", "departamento"],
     }
     assert "gestion" not in update and "asignacion" not in update
-    assert set(unset) <= _YAPO_COMPACT_DROP_FIELDS
+
+
+def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit():
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
+    activity = {"distinct": [], "duplicates": [{"listing_id": "222", "reason": "same_explicit_unit", "sources": ["attributed_seller_rail"]}],
+                "unknown": [], "attributed_count": 1, "unresolved": False,
+                "rail_identity_verified": True, "policy": "distinct_properties_not_listing_ids"}
+    source = {
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "source_portal": "yapo", "batch_id": "batch-v18", "comuna": "Maipú",
+        "classification": {"state": "DUEÑO_PROBABLE", "classification_filter": "3_TITLE_DESCRIPTION_RULES",
+                            "classifier_version": "yapo-operational-v18-distinct-property-activity",
+                            "property_activity_audit": activity, "evidence": ["owner declaration"],
+                            "assignment_ready": False, "exclude_from_assignment": True},
+        "yapo_batch_classification": {"state": "CORREDOR_SEGURO", "classifier_version": "v17-old-snapshot"},
+    }
+    payload = MongoStore(config, client={})._sanitize_payload(source)
+    assert payload["yapo_batch_classification"]["state"] == "DUEÑO_PROBABLE"
+    assert payload["yapo_batch_classification"]["classifier_version"] == "yapo-operational-v18-distinct-property-activity"
+    assert payload["yapo_batch_classification"]["property_activity_audit"] == activity
+    assert payload["yapo_batch_classification"]["distinct_property_metadata_incomplete"] is False
 
 
 def test_manual_non_uncertain_classification_is_preserved_without_photo(monkeypatch):

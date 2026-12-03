@@ -178,7 +178,7 @@ def test_profile_batch_fetch_is_cached_once_per_exact_profile_id(monkeypatch):
         {"listing_id": "22222222", "seller_profile_id": "p1", "seller_profile_url": "/user/profile/id/p1"},
     ]
     summary = publisher_profile.enrich_batch_publisher_profiles(
-        records, SimpleNamespace(yapo_profile_max_profiles=12, flashproxy_proxy_url="set"), batch_id="batch",
+        records, SimpleNamespace(yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=12, flashproxy_proxy_url="set"), batch_id="batch",
     )
     assert len(calls) == 1
     assert summary["profile_requests_attempted"] == 1

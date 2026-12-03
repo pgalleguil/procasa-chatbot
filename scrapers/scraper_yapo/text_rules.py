@@ -112,12 +112,13 @@ MARKETING_CONTEXT = re.compile(r"\b(?:contactenos|contactanos|agendamos visitas|
 # Require a capitalized multi-token personal name; do not mistake phone,
 # channel or generic appointment instructions for a person's identity.
 NAMED_CONTACT = re.compile(
-    r"(?:^|[\r\n.!?;])\s*(?:[Cc]ontacto|[Cc]ontactar\s+a|[Cc]omunicarse\s+con)"
-    r"\s*:?\s*([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+(?:[ \t]+(?:de|del|la|los|las|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+)){1,4})"
+    r"(?:^|[^\w])\s*(?:[Cc]ontacto|[Cc]ontactar(?:se)?\s+(?:a|al)|[Cc]omunicarse\s+con)"
+    r"\s*:?\s*(?:\+?\d[\d\s().-]{6,}\s*)?"
+    r"([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+(?:[ \t]+(?:de|del|la|los|las|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+)){0,4})"
     r"(?=\s*(?:[\r\n.!?;,:]|$))"
 )
 GENERIC_CONTACT = {"informacion", "whatsapp", "telefono", "celular", "correo", "numero",
-                   "interesados", "visita", "visitas", "contacto", "ventas", "via", "por"}
+                   "fono", "interesados", "visita", "visitas", "contacto", "ventas", "via", "por"}
 
 
 def _registered_brand_named_contacts(row):
@@ -174,7 +175,7 @@ def _named_contact_conflict(row, *, ignore_contacts=None):
         if normalized_contact in (ignore_contacts or set()):
             continue
         tokens = set(normalized_contact.split())
-        if len(tokens) < 2 or tokens & GENERIC_CONTACT:
+        if not tokens or tokens & GENERIC_CONTACT:
             continue
         if not any(tokens & known for known in names):
             return match.group(1)
@@ -326,8 +327,14 @@ def classify_text(row):
             family="portal_attribute", strength="MEDIA")
     registered_brand_contacts = _registered_brand_named_contacts(row)
     named_contact = _named_contact_conflict(row, ignore_contacts=registered_brand_contacts)
-    if named_contact or _explicit_seller_contact_mismatch(row, ignore_contacts=registered_brand_contacts):
-        owner_conflict = True
+    contact_mismatch = bool(named_contact or _explicit_seller_contact_mismatch(
+        row, ignore_contacts=registered_brand_contacts))
+    if contact_mismatch:
+        # A different contact blocks owner promotion. It also keeps a bare
+        # registered-brand mention from becoming a broker identity by itself,
+        # while a separate explicit brokerage signature remains decisive.
+        if not any(item.get("rule_id") != "TEXT_REGISTERED_BRAND_SIGNATURE" for item in broker):
+            owner_conflict = True
         add(weak, "TEXT_NAMED_CONTACT_MISMATCH", "description",
             "Contacto explícito distinto de las identidades confirmadas del publicador.",
             family="contact_identity", strength="BAJA")

@@ -491,11 +491,11 @@ class MongoStore:
         )
 
     def upsert_listing(self, record: dict[str, Any], *, compact_legacy_yapo: bool = False) -> dict[str, Any]:
-        """Upsert a listing; optionally remove parser-only fields from one Yapo batch.
+        """Upsert a listing while preserving CRM fields and existing parser data.
 
-        Compaction is opt-in so a routine Yapo refresh cannot alter unrelated
-        historical records. The caller must scope the request to the intended
-        batch. CRM and human-review fields are always protected.
+        The legacy compaction flag remains accepted for compatibility, but this
+        method never issues `$unset`; callers can replace fields with `$set`,
+        while existing data remains available for audit and recovery.
         """
         collection = self.collection()
         url = record.get("url") or record.get("source_url")
@@ -634,13 +634,6 @@ class MongoStore:
                     protected.update({prefix + "_available", prefix + "_data_available"})
             update = {key: value for key, value in payload.items() if key not in protected}
             update_doc: dict[str, Any] = {"$set": update}
-            if compact_legacy_yapo:
-                unset = {
-                    key: "" for key in _YAPO_COMPACT_DROP_FIELDS
-                    if key not in protected and key not in update
-                }
-                if unset:
-                    update_doc["$unset"] = unset
             result = collection.update_one(query, update_doc)
         else:
             insert_only = {key: value for key, value in payload.items() if key in {

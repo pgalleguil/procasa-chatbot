@@ -138,8 +138,7 @@ def classify_operational_batch(records, *, adjudicator=None):
         distinct = activity["distinct"]
         ids = [str(row.get("listing_id") or ""), *[item["listing_id"] for item in distinct]] if distinct else []
         source = "+".join(sorted({name for item in distinct for name in item["sources"]}))
-        if activity["unresolved"]:
-            result["distinct_property_metadata_incomplete"] = True
+        result["distinct_property_metadata_incomplete"] = bool(activity["unresolved"])
         result["property_activity_audit"] = activity
         if ids:
             # Preserve the decisive identifiers so a persisted decision can be audited.
@@ -157,6 +156,26 @@ def classify_operational_batch(records, *, adjudicator=None):
         result.update(classification_filter=TEXT, classifier_version=VERSION,
                       property_activity_audit=activity,
                       distinct_property_metadata_incomplete=activity["unresolved"])
+        from .property_activity import geographic_mismatch
+        geo_conflict = geographic_mismatch(row)
+        if geo_conflict:
+            result["geographic_conflict"] = geo_conflict
+            result.setdefault("classification_rule_ids", []).append("LISTING_DESCRIPTION_COMMUNE_MISMATCH")
+            result["evidence"] = list(dict.fromkeys([
+                *(result.get("evidence") or []),
+                "La ubicación explícita de la descripción contradice la comuna publicada.",
+            ]))
+            result.setdefault("contradictions", []).append({
+                "rule_id": "LISTING_DESCRIPTION_COMMUNE_MISMATCH",
+                "reason": f"La ficha indica {geo_conflict['listing_commune']} y la descripción ubica el inmueble en {geo_conflict['description_commune_label']}.",
+            })
+            if str(result.get("state") or "").startswith("DUEÑO"):
+                result["state"] = result["classification_state"] = "INCIERTO"
+                result["commercial_route"] = "REVISION"
+                result["reason"] = result["classification_reason"] = "La ubicación indicada en la descripción contradice la comuna de la ficha; requiere validación humana."
+            result["assignment_ready"] = False
+            result["exclude_from_assignment"] = True
+            result["requires_review"] = True
         results[i] = result
     return results
 

@@ -125,6 +125,27 @@ def test_attributed_seven_ads_with_empty_communes_survive_flattening(rail_at_roo
     assert result["distinct_property_metadata_incomplete"] is False
 
 
+def test_explicit_consultora_signature_survives_different_named_contact():
+    row = ad(publicador_visible="María Pérez", description=(
+        "Consultora Inmobiliaria Ofrece para la Venta. Casa en Maipú. "
+        "Contacto: María Eugenia Pérez y Cristian Cid Pereira. Consultores inmobiliarios."
+    ))
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden"))[0]
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert result["classification_filter"] == TEXT
+    assert any(item["rule_id"] == "TEXT_NAMED_CONTACT_MISMATCH" for item in result["text_weak_evidence"])
+    assert not any(item["rule_id"] == "TEXT_OWNER_ATTRIBUTION_CONFLICT" for item in result["contradictions"])
+
+
+def test_single_named_contact_after_phone_blocks_owner_promotion():
+    row = ad(publicador_visible="therreyma", listing_advertiser_type="Propietario",
+             description="Casa en Maipú, 3 dormitorios y 2 baños Contactar al 63402348 Roberto")
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA forbidden"))[0]
+    assert result["state"] == "INCIERTO"
+    assert result["classification_filter"] == TEXT
+    assert any(item["rule_id"] == "TEXT_NAMED_CONTACT_MISMATCH" for item in result["text_weak_evidence"])
+
+
 @pytest.mark.parametrize("name", ["ZetaPruebaPropiedades", "ZetaPropiedadesyAbogados", "InmobiliariaZetaPrueba"])
 def test_compound_publisher_identity_is_decisive(name):
     row = ad(publicador_visible=name)

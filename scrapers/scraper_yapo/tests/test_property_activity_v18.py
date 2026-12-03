@@ -1,7 +1,10 @@
 """Property-level F2 regression tests; no external services or private data."""
+import json
 import pytest
 from scrapers.scraper_yapo.operational_classifier import classify_operational_batch, MULTIPLE, TEXT, IDENTITY
 from scrapers.scraper_yapo.property_activity import compare_properties, assess_activity
+from scrapers.scraper_yapo.enrich import reconcile_surfaces
+from datetime import datetime, timezone
 from scrapers.scraper_yapo.mongo_store import compact_yapo_payload
 
 
@@ -118,3 +121,137 @@ def test_compaction_preserves_new_card_fields():
     compact = compact_yapo_payload(a)
     assert compact["publisher_more_ads"]["real_estate_listing_cards"][0]["card_text"]
     assert run([a])[0]["classification_filter"] == run([compact])[0]["classification_filter"] == MULTIPLE
+
+
+def test_explicit_title_price_and_one_feature_are_not_enough_to_merge_distinct_units():
+    a = ad(title="Casa moderna en Maipú", description="", m2_construidos=None, dormitorios=3, banos=2)
+    b = ad("90000002", title="Casa moderna en Maipú", description="", m2_construidos=None,
+           dormitorios=3, banos=2, precio_uf=5900)
+    assert compare_properties(a, b)[0] == "UNKNOWN"
+
+
+def test_price_and_title_changes_alone_do_not_establish_distinct_properties():
+    a = ad(title="Casa confortable", description="", m2_construidos=None, dormitorios=None, banos=None)
+    b = ad("90000002", title="Oportunidad casa", description="", m2_construidos=None,
+           dormitorios=None, banos=None, precio_uf=6100)
+    assert compare_properties(a, b)[0] == "UNKNOWN"
+
+
+def test_same_unit_offered_for_sale_and_rent_is_same_property():
+    a = ad(property_type="departamento", direccion_exacta="Av. Mapocho 10 Depto 401",
+           operation="venta")
+    b = ad("90000002", property_type="departamento", direccion_exacta="Av. Mapocho 10 Depto 401",
+           operation="arriendo", precio_uf=18, title="Arriendo departamento amoblado")
+    assert compare_properties(a, b) == ("SAME", "same_explicit_address_and_unit")
+
+
+def test_different_units_in_same_building_are_distinct():
+    a = ad(property_type="departamento", direccion_exacta="Av. Mapocho 10 Depto 401")
+    b = ad("90000002", property_type="departamento", direccion_exacta="Av. Mapocho 10 Depto 402")
+    assert compare_properties(a, b) == ("DISTINCT", "different_explicit_unit")
+
+
+def test_same_display_name_with_different_profile_id_is_not_attributed():
+    row = rail(ad(seller_profile_id="90000000"), {
+        "listing_id": "90000002", "title": "UF 8000 Región Metropolitana, Puente Alto 4 2 180 m²",
+    })
+    row["publisher_more_ads"]["publisher_profile_id"] = "90000009"
+    result = run([row])[0]
+    assert result["classification_filter"] == TEXT
+    assert result["state"] == "INCIERTO"
+    assert result["property_activity_audit"]["rail_identity_verified"] is False
+    assert result["property_activity_audit"]["unresolved"] is True
+
+
+@pytest.mark.parametrize("extra", [
+    {"availability_status": "AD_REMOVED"},
+    {"html_validation_status": "BLOCKED"},
+    {"url": "https://www.yapo.cl/autos/auto-de-prueba/90000002"},
+])
+def test_removed_blocked_or_nonrealestate_ads_do_not_count_as_distinct(extra):
+    row = rail(ad(), {"listing_id": "90000002",
+                      "title": "$ 120.000.000 Región Metropolitana, Pudahuel 3 2 90 m²", **extra})
+    result = run([row])[0]
+    assert result["classification_filter"] == TEXT
+    assert result["property_activity_audit"]["distinct"] == []
+    assert result["property_activity_audit"]["unresolved"] is True
+
+
+def test_historical_distinct_ad_without_live_observation_stays_unknown():
+    old = ad("90000002", comuna="Pudahuel", availability_status="ACTIVO",
+             observed_at=datetime.now(timezone.utc).isoformat())
+    row = ad(publisher_history=[old])
+    result = run([row])[0]
+    assert result["classification_filter"] == TEXT
+    assert result["property_activity_audit"]["unknown"][0]["reason"] == "historical_distinct_property_not_currently_observed"
+    assert result["property_activity_audit"]["unresolved"] is True
+
+
+def test_recommendation_carousel_is_not_seller_activity_evidence():
+    row = rail(ad(), {"listing_id": "90000002",
+                      "title": "$ 120.000.000 Región Metropolitana, Pudahuel 3 2 90 m²"})
+    row["publisher_more_ads"]["heading_text"] = "Anuncios similares a esta publicación"
+    result = run([row])[0]
+    assert result["classification_filter"] == TEXT
+    assert result["property_activity_audit"]["distinct"] == []
+
+
+def test_incomplete_profile_with_only_an_id_does_not_prove_brokerage():
+    row = rail(ad(), {"listing_id": "90000002", "title": ""})
+    row["publisher_profile_context"] = {"status": "blocked", "profile_enumeration_complete": False}
+    result = run([row])[0]
+    assert result["classification_filter"] == TEXT
+    assert result["state"] == "INCIERTO"
+    assert result["property_activity_audit"]["unresolved"] is True
+
+
+def test_v18_audit_retains_structured_facts_and_exact_evidence_sources():
+    row = rail(ad(), {"listing_id": "90000002", "card_text": "$ 140.000.000 Región Metropolitana, Puente Alto 4 2 180 m²",
+                      "url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/otra/90000002"})
+    result = run([row])[0]
+    item = result["property_activity_audit"]["distinct"][0]
+    assert item["sources"] == ["attributed_seller_rail"]
+    assert item["property_facts"]["location"] == "puente alto"
+    assert item["property_facts"]["bedrooms"] == 4
+    assert item["property_facts"]["bathrooms"] == 2
+    assert item["property_facts"]["card_area_m2"] == 180
+    assert item["property_facts"]["url"].endswith("90000002")
+
+
+def test_explicit_description_commune_mismatch_blocks_owner_promotion():
+    row = ad(comuna="Maipú", search_commune="maipu",
+             description="Vendo mi casa ubicada en Loncoche, cerca de Villarrica.")
+    result = run([row])[0]
+    assert result["state"] == "INCIERTO"
+    assert result["geographic_conflict"]["description_commune_label"] == "Loncoche"
+    assert not result["assignment_ready"]
+    assert result["exclude_from_assignment"]
+
+
+def test_parenthetical_usable_built_area_and_mislabeled_portal_surface_are_reconciled():
+    parsed = {"tipo_propiedad": "casa", "attributes": {"Superficie construida (útil)": "216 m²"},
+              "description": "Superficie construida (útil) 75,29 m2. Superficie total del terreno 216 m2."}
+    reconcile_surfaces(parsed)
+    assert parsed["m2_construidos"] == 75.29
+    assert parsed["m2_totales"] == 216
+    assert "surface_built_portal_value_matches_explicit_total" in parsed["surface_validation_issues"]
+
+
+def test_cached_reclassification_has_no_external_io(tmp_path):
+    from scrapers.scraper_yapo.reprocess_operational_batch_offline import reclassify_cached_records
+    row = ad(description="Vendo mi casa ubicada en Loncoche, cerca de Villarrica.", comuna="Maipú")
+    row["classification_previous"] = {"state": "DUEÑO_PROBABLE", "classification_filter": "3_TITLE_DESCRIPTION_RULES"}
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    records_path = source_dir / "operational_reprocessed_records.json"
+    records_path.write_text(json.dumps([row], ensure_ascii=False), encoding="utf-8")
+    (source_dir / "operational_reprocess_summary.json").write_text(json.dumps({
+        "batch_id": "cached-test", "elapsed_seconds": 12.0, "html_reparsed": 1, "scope_active": 1,
+        "deepseek": {"enabled": False, "calls": 0}, "external_io": {"mongo_writes": 0},
+    }), encoding="utf-8")
+    result = reclassify_cached_records(records_path, tmp_path / "final")
+    assert result["classification_after"]["INCIERTO"] == 1
+    assert result["classification_refresh"]["mongo_reads"] == 0
+    assert result["classification_refresh"]["mongo_writes"] == 0
+    assert result["classification_refresh"]["yapo_requests"] == 0
+    assert result["classification_refresh"]["deepseek_requests"] == 0

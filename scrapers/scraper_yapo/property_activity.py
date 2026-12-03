@@ -7,7 +7,12 @@ address. Evidence is limited to attributable real-estate ads.
 from __future__ import annotations
 
 import re
+import json
+import hashlib
+from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 from urllib.parse import urlsplit
 from .classifier_rules import (
     normalize_text, _publisher_more_ads_evidence, _fresh_exact_profile_context,
@@ -42,6 +47,53 @@ def _card_location(text):
         r"\s*,\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ'’ -]+?)(?=\s+\d|$)",
         str(text or ""), re.I)
     return _norm(match.group(1)) if match else ""
+
+
+@lru_cache(maxsize=1)
+def _commune_aliases():
+    """Load the repository's 346-commune geography catalog when present."""
+    path = Path(__file__).resolve().parents[2] / "static" / "geo" / "chile-comunas.geojson"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    aliases = {}
+    for feature in data.get("features", []):
+        name = str((feature.get("properties") or {}).get("Comuna") or "").strip()
+        if name:
+            aliases[_norm(name)] = name
+    return aliases
+
+
+def geographic_mismatch(row):
+    """Find a directly stated property commune that contradicts the listing."""
+    listing_commune = _norm(_value(row, "comuna", "comuna_slug", "search_commune"))
+    if not listing_commune:
+        return None
+    description = _norm(_value(row, "description", "descripcion"))
+    if not description:
+        return None
+    aliases = _commune_aliases()
+    if not aliases:
+        return None
+    # A commune mention is considered only after a direct location phrase;
+    # nearby places, travel references, and amenities are not location claims.
+    cues = re.compile(r"\b(?:ubicad[oa]s?|situad[oa]s?|localizad[oa]s?|"
+                      r"se encuentra|la propiedad esta|el inmueble esta|"
+                      r"ubicacion(?: del inmueble)?|comuna de)\s+(?:en\s+)?(?:la\s+)?")
+    ordered = sorted(aliases.items(), key=lambda item: len(item[0]), reverse=True)
+    for cue in cues.finditer(description):
+        tail = description[cue.end():]
+        for key, name in ordered:
+            if not re.match(rf"{re.escape(key)}\b", tail):
+                continue
+            if key != listing_commune:
+                return {"listing_commune": listing_commune, "description_commune": key,
+                        "description_commune_label": name,
+                        "evidence": description[cue.start():min(len(description), cue.end()+len(key))],
+                        "source": "description_explicit_property_location"}
+            break
+    return None
 
 
 def _category(row):
@@ -95,9 +147,68 @@ def _facts(row):
     prices = {}
     for currency, value in _price(row):
         prices.setdefault(currency, value)
+    card = str(row.get("card_text") or row.get("title") or "")
+    metrics = _card_metrics(card)
+    description = _description(row)
+    bedroom = _num(_value(row, "dormitorios", "bedrooms"))
+    bathroom = _num(_value(row, "banos", "bathrooms"))
+    if bedroom is None:
+        m = re.search(r"\b(\d+)\s+(?:dormitorios?|habitaciones?)\b", description)
+        bedroom = _num(m.group(1)) if m else metrics.get("bedrooms")
+    if bathroom is None:
+        m = re.search(r"\b(\d+)\s+baños?\b", description)
+        bathroom = _num(m.group(1)) if m else metrics.get("bathrooms")
+    unit = ""
+    unit_match = re.search(r"\b(?:depto(?:rtamento)?|dpto|unidad|unit)\s*(?:n[ºo.]?\s*)?([a-z0-9-]+)\b|#\s*([a-z0-9-]+)\b", address)
+    if unit_match:
+        unit = next((part for part in unit_match.groups() if part), "")
+    address_base = re.sub(r"\b(?:depto(?:rtamento)?|dpto|unidad|unit)\s*(?:n[ºo.]?\s*)?[a-z0-9-]+\b|#\s*[a-z0-9-]+\b", " ", address)
+    address_base = re.sub(r"\s+", " ", address_base).strip()
     return {"title": title, "location": loc, "address": address,
+            "address_base": address_base, "unit": unit,
             "category": _category(row), "prices": prices,
-            "description": _description(row)}
+            "bedrooms": bedroom, "bathrooms": bathroom,
+            "built_area_m2": _num(_value(row, "m2_construidos", "built_m2")),
+            "total_area_m2": _num(_value(row, "m2_totales", "superficie_total", "total_m2")),
+            "operation": _norm(_value(row, "operation", "operacion")),
+            "card_area_m2": metrics.get("area_m2"),
+            "description": description}
+
+
+def _card_metrics(text):
+    raw = str(text or "")
+    location = re.search(
+        r"(?:Regi[oó]n\s+(?:Metropolitana(?:\s+de\s+Santiago)?|de\s+[^,]+)|"
+        r"Arica y Parinacota|Tarapac[aá]|Antofagasta|Atacama|Coquimbo|"
+        r"Valpara[ií]so|O['’]Higgins|Maule|Ñuble|Biob[ií]o|Araucan[ií]a|"
+        r"Los R[ií]os|Los Lagos|Ays[eé]n|Magallanes)\s*,\s*"
+        r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ'’ -]+?(?=\s+\d|$)", raw, re.I)
+    if not location:
+        return {}
+    suffix = raw[location.end():]
+    m = re.match(r"\s+(\d+)\s+(\d+)\s+([\d.,]+)\s*m(?:²|2)\b", suffix, re.I)
+    if not m:
+        return {}
+    area = m.group(3)
+    if "," in area:
+        area = area.replace(".", "").replace(",", ".")
+    elif area.count(".") > 1:
+        area = area.replace(".", "")
+    elif area.count(".") == 1 and len(area.rsplit(".", 1)[1]) == 3:
+        area = area.replace(".", "")
+    return {"bedrooms": _num(m.group(1)), "bathrooms": _num(m.group(2)),
+            "area_m2": _num(area)}
+
+
+def _auditable_facts(row):
+    facts = _facts(row)
+    description = facts.pop("description", "")
+    facts["description_length"] = len(description)
+    facts["description_sha256"] = hashlib.sha256(description.encode("utf-8")).hexdigest() if description else ""
+    facts["url"] = str(_value(row, "canonical_url", "url"))
+    facts["availability_observed"] = str(row.get("availability_status") or "NO_VERIFICADO")
+    facts["availability_checked_at"] = str(row.get("availability_checked_at") or "")
+    return facts
 
 
 _GENERIC_TITLE = re.compile(r"^(?:(?:se )?vende |venta de |en venta |arriendo de )?(?:casa|departamento|propiedad|terreno|parcela)(?: en [a-z ]+| de \d+ (?:dormitorios|dorm|habitaciones))?$")
@@ -116,8 +227,12 @@ def compare_properties(left, right):
     if a["location"] and b["location"] and not same_loc:
         return "DISTINCT", "different_explicit_commune"
     if same_loc and a["address"] and b["address"]:
-        if a["address"] == b["address"]:
-            return "SAME", "same_explicit_address"
+        if a["address_base"] and a["address_base"] == b["address_base"] and a["unit"] and b["unit"]:
+            if a["unit"] != b["unit"]:
+                return "DISTINCT", "different_explicit_unit"
+            return "SAME", "same_explicit_address_and_unit"
+        if a["address"] == b["address"] and a["category"] == b["category"] == "casa":
+            return "SAME", "same_explicit_house_address"
         # Street number + street text, not a bare locality or building name.
         if re.search(r"\b\d{2,}\b", a["address"]) and re.search(r"\b\d{2,}\b", b["address"]):
             return "DISTINCT", "different_explicit_address"
@@ -132,10 +247,15 @@ def compare_properties(left, right):
     same_title = bool(a["title"] and a["title"] == b["title"])
     generic = bool(same_title and _GENERIC_TITLE.fullmatch(a["title"]))
     if same_loc and same_title and same_price and not generic:
-        return "SAME", "same_specific_title_commune_price"
+        matching_features = sum(
+            a[key] is not None and a[key] == b[key]
+            for key in ("bedrooms", "bathrooms", "built_area_m2", "total_area_m2", "card_area_m2")
+        )
+        if matching_features >= 2 and a["category"] and a["category"] == b["category"]:
+            return "SAME", "same_specific_title_commune_price_and_feature"
     da, db = a["description"], b["description"]
-    if same_loc and len(da) >= 80 and len(db) >= 80 and (da in db or db in da):
-        return "SAME", "same_substantive_description"
+    if same_loc and len(da) >= 100 and len(db) >= 100 and SequenceMatcher(None, da, db).ratio() >= .97:
+        return "SAME", "near_identical_substantive_description"
     # Same price, generic title, or differing ad ID is not enough to decide.
     # Distinct within a commune needs an address, a category, or comparable
     # detailed facts. Keep uncertain if metadata are sparse.
@@ -151,13 +271,19 @@ def compare_properties(left, right):
             if x is not None and y is not None and x > 0 and y > 0 and abs(x-y) >= threshold:
                 if "area" not in name or abs(x-y) / max(x,y) >= .2:
                     differences.append(name)
-        if len(differences) >= 2 and not same_title:
+        if len(differences) >= 2:
             return "DISTINCT", "different_comparable_facts:" + ",".join(differences)
     return "UNKNOWN", "insufficient_distinct_property_evidence"
 
 
 def _eligible(row):
-    return (str(row.get("html_validation_status") or "").upper() not in
+    url = str(_value(row, "canonical_url", "url") or "")
+    path = urlsplit(url).path.lower()
+    explicit_non_re = bool(path and "bienes-raices-" not in path)
+    explicit_type = _norm(_value(row, "property_type", "tipo_propiedad"))
+    non_re_types = {"automovil", "auto", "vehiculo", "celular", "electronica", "producto", "servicio"}
+    return (not explicit_non_re and explicit_type not in non_re_types
+            and str(row.get("html_validation_status") or "").upper() not in
             {"BLOCKED", "INVALID", "NOT_CHECKED_AFTER_PORTAL_BLOCK"}
             and str(row.get("availability_status") or "").upper() not in
             {"RETIRADO", "DESACTIVADO", "INACTIVO", "AD_REMOVED", "REMOVED"}
@@ -187,7 +313,14 @@ def assess_activity(row, peers=(), details_by_id=None):
         existing["facts"]["listing_id"] = ad_id
     rail = row.get("publisher_more_ads") or {}
     ev = _publisher_more_ads_evidence(row)
-    if ev:
+    rail_profile_id = str(rail.get("publisher_profile_id") or "").strip()
+    rail_identity_verified = bool(pid.isdigit() and rail_profile_id.isdigit() and rail_profile_id == pid)
+    publisher_name = _norm(rail.get("publisher_name"))
+    heading = _norm(rail.get("heading_text"))
+    heading_verified = bool(publisher_name and heading.startswith("mas anuncios de " + publisher_name))
+    if not heading_verified:
+        ev = None
+    if ev and rail_identity_verified:
         verified = set(str(x) for x in rail.get("real_estate_listing_ids") or []) & set(ev[0]["listing_ids"])
         cards = {str(x.get("listing_id") or ""): x for x in rail.get("real_estate_listing_cards") or [] if isinstance(x,dict)}
         for ad_id in verified:
@@ -236,7 +369,8 @@ def assess_activity(row, peers=(), details_by_id=None):
                 # property without an attributed rail, profile or batch observation.
                 verdict, why = "UNKNOWN", "historical_distinct_property_not_currently_observed"
         record = {"listing_id": ad_id, "reason": why,
-                  "sources": sorted(set(item["sources"]))}
+                  "sources": sorted(set(item["sources"])),
+                  "property_facts": _auditable_facts(item["facts"])}
         {"DISTINCT": distinct, "SAME": duplicates, "UNKNOWN": unknown}[verdict].append(record)
     # Count-only or unverified seller rails are unresolved, not negative evidence.
     count = rail.get("real_estate_listing_count", 0) or 0
@@ -251,8 +385,11 @@ def assess_activity(row, peers=(), details_by_id=None):
     except (ValueError, TypeError):
         local_extra = 0
     unresolved = bool(unknown or conflicts or count > len(candidates) or raw_rail_ids - set(candidates) or local_extra > len(candidates) or
+                      (ev and not rail_identity_verified) or
                       str(rail.get("status") or "").lower() in {"blocked","invalid","error","identity_mismatch","unavailable"})
     return {"distinct": distinct, "duplicates": duplicates, "unknown": unknown,
             "attributed_count": len(candidates), "unresolved": unresolved,
+            "rail_identity_verified": rail_identity_verified,
+            "rail_heading_verified": heading_verified,
             "profile_enumeration_complete": bool(profile and profile.get("profile_enumeration_complete")),
             "policy": "distinct_properties_not_listing_ids"}

@@ -780,3 +780,48 @@ def test_readback_rejects_old_classifier_and_inconsistent_effective_state():
     report = store.verify_operational_readback([wanted])
     assert report["status"] == "mismatch"
     assert set(report["mismatches"][0]["fields"]) >= {"classification.classifier_version", "classification.effective_state"}
+
+
+def test_yapo_denial_diagnostics_do_not_store_sensitive_headers(tmp_path):
+    import json
+    from datetime import timedelta
+    from scrapers.scraper_yapo.downloader import (
+        _response_is_challenge, _write_response_diagnostic,
+    )
+
+    response = SimpleNamespace(
+        status_code=403,
+        headers={
+            "CF-Ray": "test-ray",
+            "cf-mitigated": "challenge",
+            "Server": "cloudflare",
+            "Retry-After": "60",
+            "Set-Cookie": "private-cookie",
+            "Authorization": "private-token",
+        },
+        elapsed=timedelta(milliseconds=250),
+    )
+    assert _response_is_challenge(response)
+    diagnostic = _write_response_diagnostic(
+        tmp_path / "listing.html", 403, "Just a moment...", response=response
+    )
+    assert diagnostic.read_text(encoding="utf-8") == "Just a moment..."
+    raw = diagnostic.with_suffix(".json").read_text(encoding="utf-8")
+    data = json.loads(raw)
+    assert data["status_code"] == 403
+    assert data["elapsed_seconds"] == 0.25
+    assert data["response_headers"] == {
+        "cf-ray": "test-ray", "cf-mitigated": "challenge",
+        "server": "cloudflare", "retry-after": "60",
+    }
+    assert "private-cookie" not in raw and "private-token" not in raw
+    assert not _response_is_challenge(SimpleNamespace(headers={}, status_code=200))
+
+
+def test_yapo_session_closure_is_explicit():
+    from scrapers.scraper_yapo.downloader import _close_session
+
+    closed = []
+    _close_session(SimpleNamespace(close=lambda: closed.append(True)))
+    assert closed == [True]
+    _close_session(SimpleNamespace())

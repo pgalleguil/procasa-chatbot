@@ -79,6 +79,7 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
                 "seller_profile_id", "status", "reason", "observed_listing_count", "distinct_listing_count",
                 "profile_enumeration_complete", "profile_observed_at", "local_batch_distinct_listing_count",
                 "observed_communes", "observed_operations", "observed_property_types",
+                "enumeration_scope",
             ) if key in context
         }
     history = payload.get("publisher_history") or details.get("publisher_history")
@@ -113,7 +114,7 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
                  if isinstance(card, dict) and str(card.get("listing_id") or "") in verified_ids]
         if cards:
             payload["publisher_more_ads"]["real_estate_listing_cards"] = [
-                {key: card[key] for key in ("listing_id", "title", "comuna", "comuna_slug", "direccion_exacta") if key in card}
+                {key: card[key] for key in ("listing_id", "title", "comuna", "comuna_slug", "direccion_exacta", "url", "card_text", "operation", "property_type", "precio_uf", "precio_clp", "dormitorios", "banos", "m2_construidos", "m2_totales") if key in card}
                 for card in cards
             ]
         # A legacy count is useful for audit only; it is not a list of verified IDs.
@@ -297,7 +298,9 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        if yapo_state and not isinstance(payload.get("yapo_batch_classification"), dict):
+        is_new_activity_snapshot = (classification.get("classifier_version") == "yapo-operational-v18-distinct-property-activity"
+                                    and isinstance(classification.get("property_activity_audit"), dict))
+        if yapo_state and (is_new_activity_snapshot or not isinstance(payload.get("yapo_batch_classification"), dict)):
             evidence = classification.get("evidence") or []
             if isinstance(evidence, str):
                 evidence = [evidence]
@@ -312,6 +315,14 @@ class MongoStore:
                 "batch_id": payload.get("batch_id") or payload.get("run_id") or "",
                 "classified_at": classification.get("classified_at") or payload.get("processed_at") or payload.get("updated_at"),
             }
+            if is_new_activity_snapshot:
+                payload["yapo_batch_classification"].update({
+                    "property_activity_audit": classification["property_activity_audit"],
+                    "decisive_listing_ids": classification.get("decisive_listing_ids") or [],
+                    "decisive_ads_source": classification.get("decisive_ads_source") or "",
+                    "classification_rule_ids": classification.get("classification_rule_ids") or [],
+                    "distinct_property_metadata_incomplete": bool(classification.get("distinct_property_metadata_incomplete")),
+                })
         try:
             from .classification_pipeline import CLASSIFIER_VERSION
         except ImportError:  # direct script execution

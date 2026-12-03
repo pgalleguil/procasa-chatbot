@@ -580,8 +580,11 @@ class MongoStore:
             if "classification" in protected and "images" in payload:
                 existing_state = str((existing.get("classification") or {}).get("state") or "").upper()
                 batch_state = str((payload.get("yapo_batch_classification") or {}).get("state") or "").upper()
-                if batch_state == "INCIERTO":
-                    photos = payload.get("images") or existing.get("images") or existing.get("image_urls") or existing.get("main_image_url") or []
+                visible_state = existing_state if existing_state else batch_state
+                if visible_state == "INCIERTO":
+                    photos = (payload.get("images") or record.get("images") or record.get("image_urls")
+                              or existing.get("images") or existing.get("image_urls")
+                              or existing.get("main_image_url") or [])
                     if isinstance(photos, str):
                         photos = [photos]
                     first = photos[0] if isinstance(photos, list) and photos else ""

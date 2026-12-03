@@ -42,17 +42,17 @@ def test_unrelated_ads_do_not_count():
               "listing_ids":["33236077"],"real_estate_listing_ids":["33236077"]})
     result=classify_operational_batch([row])[0]
     assert result["classification_filter"]==TEXT
-    assert result["state"]=="INCIERTO" and result["deepseek_required"]
+    assert result["state"]=="INCIERTO" and not result["deepseek_required"]
 
-def test_only_unresolved_text_calls_ia_and_failure_never_confirms_owner():
+def test_legacy_adjudicator_is_never_called_in_rules_only_mode():
     calls=[]
     def adjudicate(row):
         calls.append(row["listing_id"])
         return {"status":"ERROR","executed":True}
     rows=[ad(),ad(listing_id="33236078",seller_profile_id="99999",publicador_visible="María Pérez", description="Vendo mi departamento.")]
     results=classify_operational_batch(rows,adjudicator=adjudicate)
-    assert calls==["33236078"]
-    assert results[1]["state"]=="INCIERTO" and results[1]["deepseek_required"]
+    assert calls==[]
+    assert results[1]["state"]=="INCIERTO" and not results[1]["deepseek_required"]
 
 def test_ia_not_called_for_outside_filter():
     row=ad(publicador_visible="María Pérez",filter_status="FUERA_DE_FILTRO")

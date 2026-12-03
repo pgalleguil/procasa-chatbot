@@ -437,7 +437,7 @@ def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(mon
     assert "contact_email" not in update
     assert "contact_email" not in unset
     assert "manual_review_required" not in update
-    assert update["images"] == []
+    assert update["images"] == ["https://images.example/one.jpg"]
     assert update["publisher_history_summary"] == {
         "observed_records": 2, "distinct_listing_ids": 2,
         "communes": ["Maipú", "Pudahuel"], "operations": ["arriendo", "venta"],
@@ -447,7 +447,7 @@ def test_mongo_compaction_unsets_only_parser_fields_and_preserves_audit_data(mon
     assert set(unset) <= _YAPO_COMPACT_DROP_FIELDS
 
 
-def test_manual_classification_is_preserved_while_machine_uncertain_and_first_photo_are_saved(monkeypatch):
+def test_manual_non_uncertain_classification_is_preserved_without_photo(monkeypatch):
     from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
     existing = {
@@ -479,10 +479,10 @@ def test_manual_classification_is_preserved_while_machine_uncertain_and_first_ph
     update = collection.update["$set"]
     assert "classification" not in update
     assert update["yapo_batch_classification"]["state"] == "INCIERTO"
-    assert update["images"] == ["https://photos.example/first.jpg"]
+    assert update["images"] == []
 
 
-def test_non_uncertain_batch_state_removes_photos_even_when_manual_state_is_uncertain(monkeypatch):
+def test_manual_uncertain_state_keeps_first_photo_even_when_machine_state_changes(monkeypatch):
     from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
     existing = {
@@ -514,7 +514,7 @@ def test_non_uncertain_batch_state_removes_photos_even_when_manual_state_is_unce
     update = collection.update["$set"]
     assert "classification" not in update
     assert update["yapo_batch_classification"]["state"] == "CORREDOR_SEGURO"
-    assert update["images"] == []
+    assert update["images"] == ["https://photos.example/current.jpg"]
 
 
 def test_mongo_payload_compaction_keeps_crm_fields_and_applies_photo_policy():

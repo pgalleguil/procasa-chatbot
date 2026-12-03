@@ -190,7 +190,7 @@ def _coverage(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> dict[str, int]:
     """Deterministic triage sample; deliberately not treated as a precision sample."""
-    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_IA": []}
+    strata: dict[str, list[dict[str, Any]]] = {"1_PUBLISHER_IDENTITY": [], "2_MULTIPLE_PUBLISHER_ADS": [], "3_TITLE_DESCRIPTION_RULES": []}
     forced: dict[str, dict[str, Any]] = {}
     for row in rows:
         result = row.get("classification") or {}
@@ -216,7 +216,7 @@ def _write_stratified_review_sample(rows: list[dict[str, Any]], path: Path) -> d
 
     for stage, candidates in strata.items():
         ordered = stable_order(candidates)
-        if stage == "3_TITLE_DESCRIPTION_IA":
+        if stage == "3_TITLE_DESCRIPTION_RULES":
             chosen = ordered
         else:
             # Include every available depth band for each deterministic broker
@@ -300,7 +300,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     profile_counts = {
         stage: len({str(row.get("seller_profile_id")) for row in rows
                     if (row.get("classification") or {}).get("classification_filter") == stage and row.get("seller_profile_id")})
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
     }
     changed = sum(
         str((row.get("classification_previous") or {}).get("state") or "") != str((row.get("classification") or {}).get("state") or "")
@@ -351,7 +351,7 @@ def reprocess_batch(input_path: Path, output_dir: Path, *, batch_id: str, use_de
     report["human_review_sample_path"] = str(review_sample_path)
     report["human_review_sample_size"] = sum(
         review_sample_counts.get(stage, 0)
-        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_IA")
+        for stage in ("1_PUBLISHER_IDENTITY", "2_MULTIPLE_PUBLISHER_ADS", "3_TITLE_DESCRIPTION_RULES")
     )
     report["human_review_sample_strata"] = review_sample_counts
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")

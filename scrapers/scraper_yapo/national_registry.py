@@ -4,6 +4,7 @@ Only exact, attributable identity matches are decisive. The legacy national
 collection still contains team entries until the separate CRM migration runs.
 """
 from collections import defaultdict
+import re
 from broker_registry import normalize_publisher, normalize_phone
 from .classifier_rules import _confirmed_identity_values
 
@@ -96,6 +97,36 @@ def resolve_rows(rows, index):
     return output
 
 
+def build_text_brand_index(national):
+    """Only sourced commercial names; never use team names/phones in free text."""
+    index = defaultdict(list)
+    markers = re.compile(r"\b(?:propiedades|inmobiliaria|inmobiliario|corretaje|corredora|corredores|realty|real estate|property|properties|bienes raices)\b")
+    explicit = PUBLIC_SOURCES - {"PORTAL_STRUCTURE"}
+    # Commercial identity from a public directory can be a single-word brand.
+    # A portal profile alone may be a person's name, not a commercial brand.
+    generic = BLOCKED_NAMES | {"casa", "casas", "chile", "hogar", "home", "house",
+                               "venta", "arriendo", "contacto", "particulares", "propiedad"}
+    for doc in national:
+        if doc.get("active") is not True or doc.get("entity_type", "BROKER") != "BROKER":
+            continue
+        sources = set(_items(doc.get("confirmation_sources"))) | {doc.get("last_source")}
+        if not sources & PUBLIC_SOURCES:
+            continue
+        if not str(doc.get("_id") or ""):
+            continue
+        for value in [doc.get("canonical_name"), doc.get("normalized_name"), *_items(doc.get("aliases"))]:
+            alias = _safe_name(value, public_brand=bool(sources & explicit))
+            if alias in generic or len(alias.replace(" ", "")) < 4:
+                continue
+            if not markers.search(alias) and not (sources & explicit):
+                continue
+            if alias:
+                item = (alias, str(doc["_id"]))
+                if item not in index[alias.split()[0]]:
+                    index[alias.split()[0]].append(item)
+    return index
+
+
 def read_registry(db, rows):
     projection = {"_id": 1, "entity_type": 1, "active": 1, "canonical_name": 1,
                   "normalized_name": 1, "aliases": 1, "name": 1, "nombre": 1,
@@ -103,6 +134,14 @@ def read_registry(db, rows):
                   "phone": 1, "telefono": 1, "phone_normalized": 1, "phones": 1}
     national = list(db[NATIONAL].find({"active": True}, projection))
     team = list(db[TEAM].find({"active": True}, projection))
-    return resolve_rows(rows, build_registry_index(national, team)), {
+    resolved = resolve_rows(rows, build_registry_index(national, team))
+    from .text_rules import brand_candidates
+    from .operational_classifier import identity_gate, multiple_ads_gate
+    text_index = build_text_brand_index(national)
+    for row, match in zip(rows, resolved):
+        if match["matched"] or identity_gate({**row, "broker_registry_match": match}) or multiple_ads_gate(row)[0]:
+            continue
+        match["text_brand_candidates"] = brand_candidates(row, text_index)
+    return resolved, {
         "national_records": len(national), "team_records": len(team),
         "collections": [NATIONAL, TEAM]}

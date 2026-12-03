@@ -1039,10 +1039,10 @@ def extract_listing_fields(
         current_area_labels = {
             "area-total": "superficie total",
             "area-construida": "superficie construida",
-            "area-util": "superficie construida",
+            "area-util": "superficie útil",
             "superficie-total": "superficie total",
             "superficie-construida": "superficie construida",
-            "superficie-util": "superficie construida",
+            "superficie-util": "superficie útil",
             "area-del-terreno": "superficie total",
         }
         for row in soup.select("main div.flex.items-stretch.gap-3"):

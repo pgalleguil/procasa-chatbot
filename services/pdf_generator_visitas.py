@@ -106,7 +106,8 @@ class PDFGeneratorVisitas:
             Story.append(Spacer(1, 0.05 * inch))
         
         # TITLE
-        Story.append(Paragraph("ORDEN DE VISITA", title_style))
+        pilot = contract_data.get("pilot_test") is True
+        Story.append(Paragraph("ORDEN DE VISITA — PRUEBA SIN VALIDEZ COMERCIAL" if pilot else "ORDEN DE VISITA", title_style))
         Story.append(Spacer(1, 0.1 * inch))
         
         # Usar la fecha original del documento (created_at), no la fecha actual
@@ -155,7 +156,7 @@ class PDFGeneratorVisitas:
             Story.append(Paragraph(f"<b>Código de Verificación:</b> {contract_data['visita_code']}", normal_style))
             Story.append(Spacer(1, 0.02 * inch))
         
-        Story.append(Paragraph("Cumpliendo su encargo para comprar/arrendar una propiedad le ofrecemos las siguientes:", normal_style))
+        Story.append(Paragraph("Ejercicio de prueba técnica, sin encargo de corretaje ni visita real." if pilot else "Cumpliendo su encargo para comprar/arrendar una propiedad le ofrecemos las siguientes:", normal_style))
         Story.append(Spacer(1, 0.05 * inch))
         
         Story.append(Paragraph("<b>Propiedad</b>", normal_style))
@@ -195,13 +196,18 @@ de plazos superiores a 24 meses la comisión será de un 2% más IVA sobre el to
 Cualquier diferencia que se produzca entre las partes respecto de este contrato, será resuelta en forma breve por un árbitro
 arbitrador designado por Centro Nacional de Arbitrajes S.A.("CNA"), de acuerdo a sus Reglamentos."""
         
+        if pilot:
+            legal_text = "Documento exclusivamente técnico de prueba. No constituye encargo de corretaje, autorización comercial, compromiso de pago, comisión, penalidad ni solicitud real de visita. La firma acredita únicamente la ejecución de la prueba."
         Story.append(Paragraph(legal_text.replace('\n', ' '), normal_style))
         Story.append(Spacer(1, 0.2 * inch))
         
-        # Cláusulas sobre firma electrónica
-        Story.append(Paragraph('<b>CLÁUSULA — FIRMA ELECTRÓNICA:</b> Las partes acuerdan que la firma electrónica utilizada en este instrumento, conforme a la Ley 19.799, tendrá el mismo valor legal que una firma manuscrita.', normal_style))
-        Story.append(Paragraph('<b>CLÁUSULA — USO DE MEDIOS ELECTRÓNICOS:</b> El firmante declara que el número telefónico y correo electrónico proporcionados son de su exclusivo uso y control, aceptando la utilización de dichos medios para la suscripción del presente instrumento.', normal_style))
-        Story.append(Paragraph('<b>CLÁUSULA — VALIDEZ DEL PROCESO DE FIRMA:</b> El acceso al enlace enviado al firmante, la autenticación mediante código de verificación (OTP) y el registro de antecedentes técnicos del sistema constituirán evidencia suficiente de la aceptación, consentimiento y firma electrónica del firmante, conforme a la Ley N° 19.799 sobre Documentos Electrónicos y Firma Electrónica.', normal_style))
+        if not pilot:
+            # Cláusulas sobre firma electrónica
+            Story.append(Paragraph('<b>CLÁUSULA — FIRMA ELECTRÓNICA:</b> Las partes acuerdan que la firma electrónica utilizada en este instrumento, conforme a la Ley 19.799, tendrá el mismo valor legal que una firma manuscrita.', normal_style))
+            Story.append(Paragraph('<b>CLÁUSULA — USO DE MEDIOS ELECTRÓNICOS:</b> El firmante declara que el número telefónico y correo electrónico proporcionados son de su exclusivo uso y control, aceptando la utilización de dichos medios para la suscripción del presente instrumento.', normal_style))
+            Story.append(Paragraph('<b>CLÁUSULA — VALIDEZ DEL PROCESO DE FIRMA:</b> El acceso al enlace enviado al firmante, la autenticación mediante código de verificación (OTP) y el registro de antecedentes técnicos del sistema constituirán evidencia suficiente de la aceptación, consentimiento y firma electrónica del firmante, conforme a la Ley N° 19.799 sobre Documentos Electrónicos y Firma Electrónica.', normal_style))
+        else:
+            Story.append(Paragraph("La validación de identidad y el código OTP se utilizan solo para verificar el funcionamiento técnico de la firma.", normal_style))
 
         Story.append(Spacer(1, 0.4 * inch))
         
@@ -254,7 +260,7 @@ arbitrador designado por Centro Nacional de Arbitrajes S.A.("CNA"), de acuerdo a
             Story.append(img)
             Story.append(Spacer(1, 0.05 * inch))
         annex_title_style = ParagraphStyle('AnnexTitle', parent=styles['Heading1'], alignment=1, fontSize=12, spaceAfter=4, spaceBefore=0)
-        Story.append(Paragraph("ANEXO: CERTIFICADO DE FIRMA ELECTR\u00d3NICA", annex_title_style))
+        Story.append(Paragraph("ANEXO DE FIRMA — PRUEBA SIN VALIDEZ COMERCIAL" if contract_data.get("pilot_test") is True else "ANEXO: CERTIFICADO DE FIRMA ELECTR\u00d3NICA", annex_title_style))
         Story.append(Spacer(1, 0.14 * inch))
         
         nombre = contract_data.get('client_data', {}).get('nombre', contract_data.get('cliente_nombre', ''))
@@ -314,6 +320,8 @@ expreso mediante autenticación OTP enviada a su número
 de teléfono registrado.<br/><br/>
 El documento fue firmado electrónicamente conforme a la
 Ley 19.799."""
+        if contract_data.get("pilot_test") is True:
+            legal_text = "Aceptación técnica de un documento de prueba. No genera obligaciones comerciales."
         Story.append(Paragraph(legal_text, msg_style))
         
         doc.contract_code = evidence_data.get('contract_code', '')
@@ -373,11 +381,11 @@ Ley 19.799."""
         title_style.alignment = 1
         
         Story = []
-        Story.append(Paragraph("INFORME LEGAL - EVIDENCIA DIGITAL", title_style))
+        Story.append(Paragraph("INFORME TÉCNICO DE PRUEBA — SIN VALIDEZ COMERCIAL" if contract_data.get("pilot_test") is True else "INFORME LEGAL - EVIDENCIA DIGITAL", title_style))
         Story.append(Spacer(1, 0.14 * inch))
         
         Story.append(Paragraph("<b>1. Resumen Ejecutivo</b>", styles['Heading2']))
-        Story.append(Paragraph("El presente documento detalla la cadena de custodia y evidencia digital recopilada durante el proceso de aceptación electrónica del contrato, en cumplimiento con la Ley 19.799 sobre Documentos Electrónicos y Firma Electrónica.", styles['Normal']))
+        Story.append(Paragraph("Registro técnico de una prueba sin obligaciones comerciales." if contract_data.get("pilot_test") is True else "El presente documento detalla la cadena de custodia y evidencia digital recopilada durante el proceso de aceptación electrónica del contrato, en cumplimiento con la Ley 19.799 sobre Documentos Electrónicos y Firma Electrónica.", styles['Normal']))
         Story.append(Spacer(1, 0.14 * inch))
         
         # Timeline

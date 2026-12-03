@@ -4454,6 +4454,37 @@ async def webhook(
         return JSONResponse({"status": "invalid phone"}, status_code=200)
     phone = normalized_contact_phone
 
+    # Explicit, signed office pilot: intercept before commercial intake, SLA,
+    # other campaigns and event logging. Even a closed case must not fall
+    # through to real CRM while this test scope is enabled.
+    from chatbot import visit_pilot as _visit_qa
+    _qa_scope = _visit_qa.scope()
+    if _qa_scope and _qa_scope["channel"] == "office" and phone == _qa_scope["phone"]:
+        if not Config.WASENDER_WEBHOOK_SECRET:
+            raise HTTPException(status_code=503, detail="Pilot requires signed office webhooks")
+        if from_me:
+            return JSONResponse({"ok": True, "status": "visit_pilot_echo_ignored"})
+        if key.get("fromMe") is not False or normalize_phone_strict(remote_peer_phone) != phone:
+            return JSONResponse({"ok": True, "status": "visit_pilot_unverified_peer"})
+        try:
+            _qa_timestamp = datetime.fromtimestamp(ts_int, timezone.utc) if msg_ts else None
+        except (NameError, ValueError, TypeError, OverflowError, OSError):
+            _qa_timestamp = None
+        from chatbot.storage import get_db as _visit_qa_db
+        try:
+            captured = await loop.run_in_executor(
+                _WEB_THREAD_POOL,
+                lambda: _visit_qa.capture_inbound(_visit_qa_db(),
+                    session={"user_id": _visit_qa.ADMIN_ID, "session_id": "office"},
+                    phone=phone, parsed={"from_me": False, "timestamp_source": "provider",
+                        "timestamp": _qa_timestamp, "provider_message_id": str(provider_message_id or ""),
+                        "content": text}),
+            )
+        except Exception:
+            logger.warning("VISIT_PILOT office_capture_failed")
+            raise HTTPException(status_code=503, detail="Isolated visit pilot unavailable")
+        return JSONResponse({"ok": True, "status": "visit_pilot_captured" if captured else "visit_pilot_inactive"})
+
     # Intercept only a tester WITH an active/uncertain/opted-out test campaign.
     # A tester with no active campaign joins ordinary CRM intake like any
     # other contact. Never let a DB failure silently bypass isolation.

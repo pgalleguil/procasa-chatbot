@@ -394,3 +394,123 @@ def test_visit_alert_executive_cas_enqueues_once_real_mongo(db, monkeypatch):
     assert outbox[0]["status"] == "pending"
     assert alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])
     assert not alerts._claim(db, lead["_id"], outbox[0]["opportunity_id"])
+
+
+def test_visit_availability_shared_reservation_and_verified_reply(db):
+    from chatbot import visit_automation_policy as policy
+    from chatbot import visit_automation_store as store
+    key = policy.availability_key("5544", "Arriendo", "synthetic-owner")
+    args = dict(key=key, code="5544", operation="Arriendo",
+                owner_identity="synthetic-owner", session_id="100", now=NOW)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: store.reserve_owner_check(db, **args), range(6)))
+    assert results.count(True) == 1
+    assert store.mark_owner_sent(db, key=key, revision=1, session_id="100",
+                                 provider_id="request", now=NOW)
+    response = dict(key=key, revision=1, owner_identity="synthetic-owner",
+                    session_id="100", request_provider_id="request",
+                    evidence_provider_id="reply", status="available", now=NOW)
+    assert not store.record_owner_response(db, **dict(response, session_id="wrong"))
+    assert not store.record_owner_response(db, **dict(response, request_provider_id="wrong"))
+    assert store.record_owner_response(db, **response)
+    assert not store.record_owner_response(db, **response)
+    assert not store.reserve_owner_check(db, **dict(args, now=NOW+timedelta(days=14)))
+    assert store.reserve_owner_check(db, **dict(args, now=NOW+timedelta(days=15)))
+    assert db[store.AVAILABILITY].find_one({"_id": key})["revision"] == 2
+
+
+def test_visit_action_reservation_is_atomic(db):
+    from chatbot import visit_automation_store as store
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        keys = list(pool.map(lambda _: store.reserve_action(
+            db, case_id="case", action="ALERT_ADMIN_ALTERNATIVES", scope="revision-1"), range(6)))
+    assert len([k for k in keys if k]) == 1
+    key = next(k for k in keys if k)
+    assert store.finish_action(db, key=key, status="accepted", reference="provider")
+    assert not store.finish_action(db, key=key, status="accepted", reference="different")
+    assert not store.reserve_action(db, case_id="case", action="ALERT_ADMIN_ALTERNATIVES", scope="revision-1")
+
+
+@pytest.mark.asyncio
+async def test_visit_pilot_real_mongo_capture_claim_and_effect_isolation(db, monkeypatch):
+    from chatbot import visit_pilot as p
+    from chatbot import visit_pilot_effects as effects
+    from unittest.mock import AsyncMock
+    phone = "+56900000000"
+    monkeypatch.setenv(p.FLAG, "1")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", phone)
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "qa@example.test")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "5544")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "synthetic-private-folder")
+    db.usuarios.insert_one({"_id":ObjectId(p.ADMIN_ID), "username":"qa-user",
+        "nombre":"Ejecutivo Prueba","rol":"agente","is_active":True,
+        "telefono":p.ADMIN_PHONE,"wasender":{"session_id":999}})
+    result = p.open_case(db,username="qa-user",now=NOW)
+    assert result["state"] == "waiting_intent"
+    session = {"user_id":p.ADMIN_ID,"session_id":"999"}
+    event = {"from_me":False,"timestamp_source":"provider","timestamp":NOW,
+        "provider_message_id":"qa-in-1","content":"Me gustaría visitar la propiedad"}
+    assert not p.capture_inbound(db,session=dict(session,user_id=str(OWNER)),phone=phone,parsed=event,now=NOW)
+    assert not p.capture_inbound(db,session=session,phone="+56911112222",parsed=event,now=NOW)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert all(pool.map(lambda _: p.capture_inbound(db,session=session,phone=phone,parsed=event,now=NOW),range(6)))
+    assert len(db[p.COLLECTION].find_one({"_id":phone})["inbox"]) == 1
+    send = AsyncMock(return_value=("accepted","synthetic-provider-id",None))
+    monkeypatch.setattr(effects,"_send",send)
+    assert await effects.process_due(db) == "collecting"
+    assert await effects.process_due(db) is None
+    assert send.await_count == 1
+    assert "RUT" in send.await_args.args[2]
+    assert db.leads.count_documents({}) == 0
+    assert db.visitas.count_documents({}) == 0
+    assert db.visitas_pilot.count_documents({}) == 0
+    assert p.capture_inbound(db,session=session,phone=phone,parsed=event,now=NOW)
+    assert await effects.process_due(db) is None
+    assert send.await_count == 1
+    refusal = dict(event,provider_message_id="qa-in-2",content="No quiero enviar mi RUT")
+    assert p.capture_inbound(db,session=session,phone=phone,parsed=refusal,now=NOW)
+    assert await effects.process_due(db) == "manual_review"
+    assert send.await_count == 1
+    assert db[p.COLLECTION].find_one({"_id":phone})["state"] == "manual_review"
+
+
+@pytest.mark.asyncio
+async def test_office_pilot_alert_and_customer_questions_are_separate_and_unique(db, monkeypatch):
+    from chatbot import visit_pilot as p
+    from chatbot import visit_pilot_effects as effects
+    from unittest.mock import AsyncMock
+    monkeypatch.setenv(p.FLAG, "1")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CHANNEL", "office")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_PHONE", p.ADMIN_PHONE)
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_CLIENT_EMAIL", "qa@example.test")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_PROPERTY_CODE", "5544")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_DRIVE_FOLDER", "synthetic-private-folder")
+    db.usuarios.insert_one({"_id":ObjectId(p.ADMIN_ID), "username":"qa-user",
+        "nombre":"Ejecutivo Prueba","rol":"agente","is_active":True,"telefono":p.ADMIN_PHONE})
+    legacy = db.leads.insert_one({"phone":p.ADMIN_PHONE, "messages":[]}).inserted_id
+    p.open_case(db, username="qa-user", now=NOW)
+    cfg = p.scope()
+    case = db[p.COLLECTION].find_one({"_id":p.ADMIN_PHONE})
+    assert case["values"] == {"phone":p.ADMIN_PHONE}
+    assert effects._contact_isolated(db,p.ADMIN_PHONE)
+    event = {"from_me":False,"timestamp_source":"provider","timestamp":NOW,
+        "provider_message_id":"office-qa-1","content":"Me gustaría visitar la propiedad"}
+    session = {"user_id":p.ADMIN_ID,"session_id":"office"}
+    assert not p.capture_inbound(db,session=dict(session,session_id="999"),phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    assert p.capture_inbound(db,session=session,phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    send = AsyncMock(side_effect=[("accepted","qa-alert-id",None),("accepted","qa-question-id",None)])
+    monkeypatch.setattr(effects,"_send",send)
+    monkeypatch.setattr(effects.asyncio,"sleep",AsyncMock())
+    assert await effects.process_due(db) == "collecting"
+    assert send.await_count == 2
+    assert "VISITA SOLICITADA" in send.await_args_list[0].args[2]
+    assert "correo electrónico" in send.await_args_list[1].args[2]
+    assert "qa@example.test" not in send.await_args_list[1].args[2]
+    assert p.capture_inbound(db,session=session,phone=p.ADMIN_PHONE,parsed=event,now=NOW)
+    assert await effects.process_due(db) is None
+    assert send.await_count == 2
+    assert db.leads.find_one({"_id":legacy})["messages"] == []
+    assert db.visitas.count_documents({}) == 0
+    assert db.visitas_pilot.count_documents({}) == 0
+    db.leads.update_one({"_id":legacy},{"$set":{"lifecycle.current_assignment_cycle_id":"active-cycle"}})
+    assert not effects._contact_isolated(db,p.ADMIN_PHONE)

@@ -1,0 +1,42 @@
+name: Visit pilot verification
+on:
+  push:
+    branches: [feat/visit-automation-workflow]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'chatbot/visit_*.py'
+      - 'tests/test_visit_*.py'
+      - 'api_visitas.py'
+      - 'services/pdf_generator_visitas.py'
+      - 'templates/visita_*.html'
+      - '.github/workflows/visit-pilot-ci.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      EXEC_AUDIT_TEST_MONGO_URI: mongodb://127.0.0.1:27017
+      PROCASA_VISIT_PILOT_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt pytest pytest-asyncio beautifulsoup4
+      - name: Compile pilot and shared signing code
+        run: python -m py_compile chatbot/visit_automation_policy.py chatbot/visit_automation_store.py chatbot/visit_automation_messages.py chatbot/visit_automation_evidence.py chatbot/visit_pilot.py chatbot/visit_pilot_effects.py api_visitas.py services/pdf_generator_visitas.py chatbot/executive_whatsapp_audit.py chatbot/executive_intelligence_worker.py
+      - name: Synthetic conversations, PDF and signature integrity
+        run: python -m pytest -c pytest-procasa.ini tests/test_visit_automation_policy.py tests/test_visit_automation_messages.py tests/test_visit_automation_evidence.py tests/test_visit_automation_conversations.py tests/test_visit_pilot.py tests/test_visitas_signature_integrity_recovery.py
+      - name: Real disposable MongoDB claims and concurrency
+        run: python -m pytest -c pytest-procasa.ini tests/test_executive_intelligence_mongo.py

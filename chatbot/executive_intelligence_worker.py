@@ -584,6 +584,13 @@ async def executive_intelligence_worker_loop() -> None:
     visit_alerts_indexed = False
     while True:
         try:
+            if os.getenv("PROCASA_VISIT_PILOT_ENABLED", "0") == "1":
+                try:
+                    from .storage import get_db
+                    from .visit_pilot_effects import process_due as process_visit_pilot
+                    await process_visit_pilot(get_db())
+                except Exception as exc:
+                    logger.warning("VISIT_PILOT worker_error=%s", type(exc).__name__)
             if os.getenv("PROCASA_EXEC_INTELLIGENCE_ENABLED", "0") == "1":
                 from .storage import get_db
                 if not indexed:

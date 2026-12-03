@@ -768,6 +768,24 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
                            session["session_id"])
     matched = _authorized_lead(db, phone=phone, user_id=session["user_id"])
     if matched is None:
+        # A separate, explicitly enabled QA case may capture only the one
+        # allowlisted test phone, after the webhook signature/session checks.
+        # Never broaden capture for commercial or personal conversations.
+        if write and os.getenv("PROCASA_VISIT_PILOT_ENABLED", "0") == "1":
+            from .visit_pilot import capture_inbound, scope, ADMIN_ID
+            config = scope()
+            if config and phone == config["phone"] and str(session["user_id"]) == ADMIN_ID:
+                still_active = db["usuarios"].find_one({
+                    "_id": session["user_oid"], "is_active": True, "rol": "agente",
+                    "wasender.session_id": {"$in": [session["session_id"], int(session["session_id"])]},
+                }, {"_id": 1})
+                if still_active:
+                    pilot_payload = ({**payload, "event": "messages.upsert"}
+                                     if payload.get("event") == "message.sent" else payload)
+                    pilot_parsed = _parse_message(pilot_payload, phone, lid)
+                    if pilot_parsed is not None and capture_inbound(
+                            db, session=session, phone=phone, parsed=pilot_parsed):
+                        return "visit_pilot_captured"
         return _ignored(session, "peer_not_authorized")
     lead, cycle = matched
     # Read message text only after exact-session, phone and ownership checks.

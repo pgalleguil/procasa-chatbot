@@ -248,7 +248,7 @@
                     <div class="text-center">
                         <span
                             class="inline-flex items-center justify-center px-3 py-1 rounded-full text-xs font-semibold text-blue-700 bg-blue-100 border border-blue-200 uppercase tracking-wide">
-                            Firma Electrónica Segura — Ley 19.799
+                            {% if contract.pilot_test %}PRUEBA TÉCNICA — SIN VALIDEZ COMERCIAL{% else %}Firma Electrónica Segura — Ley 19.799{% endif %}
                         </span>
                     </div>
                 </div>
@@ -288,7 +288,7 @@
                         <div class="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start mb-4">
                             <i class="fa-solid fa-circle-info text-amber-500 mt-0.5 mr-2 flex-shrink-0"></i>
                             <p class="text-amber-800 text-sm font-medium leading-relaxed">
-                                La aceptación electrónica tiene validez legal conforme a la Ley 19.799.
+                                {% if contract.pilot_test %}Esta es una prueba técnica. No genera comisiones, obligaciones comerciales ni una visita real.{% else %}La aceptación electrónica tiene validez legal conforme a la Ley 19.799.{% endif %}
                             </p>
                         </div>
 
@@ -323,8 +323,7 @@
                                     disabled>
                                 <div class="ml-3">
                                     <label for="check-intent" class="text-sm font-medium text-gray-800 cursor-pointer">
-                                        Acepto revisar el documento de forma electrónica y reconozco que mi aceptación
-                                        constituye una firma válida conforme a la Ley 19.799.
+                                        {% if contract.pilot_test %}Acepto realizar únicamente la prueba técnica de firma de un documento sin obligaciones comerciales.{% else %}Acepto revisar el documento de forma electrónica y reconozco que mi aceptación constituye una firma válida conforme a la Ley 19.799.{% endif %}
                                     </label>
                                 </div>
                             </div>
@@ -431,7 +430,7 @@
         <!-- LADO DERECHO: Visor PDF -->
         <div class="pdf-viewer-section flex-col relative">
             <div class="sticky top-0 z-50 bg-[#f1f5f9] pb-3 mb-1 flex gap-2 w-full max-w-[900px] mx-auto">
-                <a href="/visitas/api/download/{{ contract.visita_code }}" target="_blank"
+                <a href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" target="_blank"
                     class="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-bold py-2.5 px-4 rounded-lg flex items-center justify-center transition-colors shadow-sm text-sm">
                     <i class="fa-solid fa-download mr-2"></i> Descargar orden
                 </a>
@@ -461,6 +460,7 @@
         const isSigned = {{ 'true' if is_signed else 'false' }};
         const documentFinalized = {{ 'true' if document_finalized else 'false' }};
         const CONTRACT_CODE = "{{ contract.visita_code }}";
+        const PILOT_PDF_QUERY = {% if contract.pilot_test %}"?token=" + encodeURIComponent(TOKEN){% else %}""{% endif %};
 
         function showPendingDocumentFinalization() {
             document.querySelector('#step-5 h2').textContent = 'Aceptación registrada';
@@ -473,7 +473,7 @@
         if (isSigned) {
             document.querySelectorAll('.step').forEach(s => s.classList.remove('active'));
             document.getElementById('step-5').classList.add('active');
-            document.getElementById('btn-download-signed').href = `/visitas/api/download_signed/${CONTRACT_CODE}`;
+            document.getElementById('btn-download-signed').href = `/visitas/api/download_signed/${CONTRACT_CODE}${PILOT_PDF_QUERY}`;
             document.getElementById('progress-label').textContent = 'Firmado — ¡Proceso completado!';
             document.getElementById('progress-fraction').textContent = '3 / 3';
             document.getElementById('progress-fill').style.width = '100%';
@@ -539,7 +539,7 @@
         pdfjsLib.GlobalWorkerOptions.workerSrc =
             'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
 
-        const pdfUrl = '/visitas/api/download/{{ contract.visita_code }}';
+        const pdfUrl = '/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}';
         const pdfContainer = document.getElementById('pdf-container');
         const pdfLoading = document.getElementById('pdf-loading');
         const pageBadge = document.getElementById('page-badge');
@@ -626,7 +626,7 @@
                 <div class="text-center p-6">
                     <i class="fa-solid fa-triangle-exclamation text-red-400 text-4xl mb-3"></i>
                     <p class="text-slate-700 font-semibold mb-4">No se pudo cargar la vista previa.</p>
-                    <a href="/visitas/api/download/{{ contract.visita_code }}" class="bg-blue-600 text-white py-2 px-5 rounded-lg font-semibold text-sm">Descargar Documento</a>
+                    <a href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" class="bg-blue-600 text-white py-2 px-5 rounded-lg font-semibold text-sm">Descargar Documento</a>
                 </div>`;
             }
         }
@@ -1026,7 +1026,7 @@
                         showPendingDocumentFinalization();
                     } else {
                         document.getElementById('btn-download-signed').href =
-                            `/visitas/api/download_signed/${d.visita_code}`;
+                            `/visitas/api/download_signed/${d.visita_code}${PILOT_PDF_QUERY}`;
                     }
                 } else {
                     const data = await resAccept.json().catch(() => ({}));

@@ -811,6 +811,13 @@ def extract_listing_fields(
 ) -> dict[str, Any]:
     if BeautifulSoup is None:
         text = _strip_html(html)
+        # The fallback parser cannot establish a full description boundary.
+        # Preserve visible paragraph content for audit while keeping it marked
+        # incomplete so owner promotion remains vetoed downstream.
+        paragraph_html = re.findall(r"<p\b[^>]*>(.*?)</p\s*>", html, flags=re.I | re.S)
+        paragraph_text = [re.sub(r"\s+", " ", _strip_html(item)).strip() for item in paragraph_html]
+        paragraph_text = [item for item in paragraph_text if item]
+        fallback_description = "\n".join(paragraph_text)
         title_match = re.search(r"<h1\b[^>]*>(.*?)</h1>|<title\b[^>]*>(.*?)</title>", html, flags=re.I | re.S)
         title = _strip_html(next((group for group in title_match.groups() if group), "")) if title_match else ""
         if not title:
@@ -824,11 +831,11 @@ def extract_listing_fields(
             "title_original_len": len(title),
             "title_is_truncated": False,
             "price": "",
-            "description": "",
-            "descripcion": "",
+            "description": fallback_description,
+            "descripcion": fallback_description,
             "description_summary": "",
-            "descripcion_len": 0,
-            "descripcion_source": "missing_full_description",
+            "descripcion_len": len(fallback_description),
+            "descripcion_source": "html_paragraph_fallback" if fallback_description else "missing_full_description",
             "descripcion_is_truncated": True,
             "description_truncation_reason": "parser_unavailable",
             "description_sources": [],

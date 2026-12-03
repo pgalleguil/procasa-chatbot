@@ -120,7 +120,41 @@ GENERIC_CONTACT = {"informacion", "whatsapp", "telefono", "celular", "correo", "
                    "interesados", "visita", "visitas", "contacto", "ventas", "via", "por"}
 
 
-def _named_contact_conflict(row):
+def _registered_brand_named_contacts(row):
+    """Return exact registered brands used as first-party named contacts."""
+    registry = row.get("broker_registry_match") or {}
+    candidates = registry.get("text_brand_candidates") or []
+    if not candidates:
+        return set()
+    contact_names = set()
+    for field in ("description", "descripcion"):
+        raw = str(row.get(field) or "")
+        if not raw:
+            continue
+        plain = re.sub(r"<(?:br\b[^>]*|/p|/div|/li)>", "\n", unescape(raw), flags=re.I)
+        plain = re.sub(r"<[^>]*>", " ", plain)
+        contacts = {
+            normalize_text(match.group(1))
+            for match in NAMED_CONTACT.finditer(plain)
+        }
+        if not contacts:
+            continue
+        signature_segments = [
+            normalized
+            for segment_field, _, normalized in segments(row)
+            if segment_field == field
+        ]
+        for item in candidates:
+            alias = normalize_text(str(item.get("alias") or ""))
+            if alias and alias in contacts and any(
+                _brand_attribution(segment, segment, alias, field) == "advertiser_signature"
+                for segment in signature_segments
+            ):
+                contact_names.add(alias)
+    return contact_names
+
+
+def _named_contact_conflict(row, *, ignore_contacts=None):
     """Check explicit named contacts, including a single-token publisher alias.
 
     An unrelated name is a review signal, never an automatic broker label.
@@ -136,7 +170,10 @@ def _named_contact_conflict(row):
     plain = re.sub(r"<(?:br\b[^>]*|/p|/div|/li)>", "\n", unescape(raw), flags=re.I)
     plain = re.sub(r"<[^>]*>", " ", plain)
     for match in NAMED_CONTACT.finditer(plain):
-        tokens = set(normalize_text(match.group(1)).split())
+        normalized_contact = normalize_text(match.group(1))
+        if normalized_contact in (ignore_contacts or set()):
+            continue
+        tokens = set(normalized_contact.split())
         if len(tokens) < 2 or tokens & GENERIC_CONTACT:
             continue
         if not any(tokens & known for known in names):
@@ -280,8 +317,9 @@ def classify_text(row):
         add(broker, "TEXT_PORTAL_PROFESSIONAL_TYPE", "listing_advertiser_type",
             str(row.get("listing_advertiser_type") or row.get("seller_type") or ""),
             family="portal_attribute", strength="MEDIA")
-    named_contact = _named_contact_conflict(row)
-    if named_contact or _explicit_seller_contact_mismatch(row):
+    registered_brand_contacts = _registered_brand_named_contacts(row)
+    named_contact = _named_contact_conflict(row, ignore_contacts=registered_brand_contacts)
+    if named_contact or _explicit_seller_contact_mismatch(row, ignore_contacts=registered_brand_contacts):
         owner_conflict = True
         add(weak, "TEXT_NAMED_CONTACT_MISMATCH", "description",
             "Contacto explícito distinto de las identidades confirmadas del publicador.",

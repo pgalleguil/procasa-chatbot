@@ -1316,7 +1316,9 @@ def _all_evidence_context(extracted: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, str] | None:
+def _explicit_seller_contact_mismatch(
+    extracted: dict[str, Any], *, ignore_contacts: set[str] | None = None,
+) -> dict[str, str] | None:
     """Find an explicitly named contact who differs from the publisher identity."""
     publisher = str(extracted.get("publicador_visible") or extracted.get("contact_name") or "").strip()
     publisher_words = normalize_text(publisher).split()
@@ -1333,6 +1335,8 @@ def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, st
         contact = re.sub(r"[.,;:!?]+$", "", match.group(1)).strip()
         contact_words = normalize_text(contact).split()
         contact_norm = " ".join(contact_words)
+        if contact_norm in (ignore_contacts or set()):
+            continue
         non_name_tokens = {
             "via", "whatsapp", "telefono", "celular", "fono", "correo", "email", "mail",
             "numero", "número", "contactar", "contacto", "al", "por", "favor", "llamar",

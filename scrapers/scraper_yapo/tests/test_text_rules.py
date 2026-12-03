@@ -46,6 +46,12 @@ def test_registered_commercial_signature(description):
     assert any(x["rule_id"] == "TEXT_REGISTERED_BRAND_SIGNATURE" for x in result["broker_evidence"])
 
 
+def test_registered_brand_does_not_suppress_a_different_named_contact():
+    result = evaluate("Contactar a Juan Pérez. PROCASA")
+    assert result["state"] == "INCIERTO"
+    assert any(x["rule_id"] == "TEXT_NAMED_CONTACT_MISMATCH" for x in result["text_weak_evidence"])
+
+
 @pytest.mark.parametrize("description", [
     "Casa cerca de las oficinas de PROCASA.",
     "No contactar a Houm.",

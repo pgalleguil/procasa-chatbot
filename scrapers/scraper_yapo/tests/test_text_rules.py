@@ -257,3 +257,7 @@ def test_audit_explicit_owner_conflicting_commission_requires_review():
     result = outcome(owner_row("Vendemos nuestra hermosa casa. Más 2% pago por comisión."))
     assert result["state"] == "INCIERTO"
     assert result["contradictions"]
+
+
+def test_explicit_owner_outside_search_scope_not_promoted():
+    assert outcome(owner_row("Vendo mi casa.", filter_status="FUERA_DE_FILTRO"))["state"] == "INCIERTO"

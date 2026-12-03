@@ -1,7 +1,9 @@
 """Deterministic third-stage text evidence. No API calls or fuzzy identity claims."""
 import re
 from html import unescape
-from .classifier_rules import normalize_text, analyze_owner_language
+from .classifier_rules import (normalize_text, analyze_owner_language,
+                               _confirmed_identity_values, _explicit_seller_contact_mismatch,
+                               classify_obvious_broker)
 
 # Keep the text by sentence/line. A brand elsewhere in an ad must not be
 # attributed to the publisher just because the ad contains a commercial word.
@@ -72,6 +74,70 @@ def _brand_attribution(raw, normalized, alias, field):
     return "mention_only"
 
 
+OWNER_ATTRIBUTE_SOURCE = "yapo_listing_attribute_tipo_anunciante"
+OWNER_ATTRIBUTE_VALUES = {"propietario", "propietaria", "dueno", "duena", "particular"}
+PROFESSIONAL_TYPES = {"agente", "agente inmobiliario", "profesional", "professional", "empresa", "corredor", "corredora", "broker"}
+OWNER_OWN_SALE = re.compile(r"\b(?:vende|arrienda|alquila)\s+(?:su|el|la)\s+propi[oa]\s+(?:duen[oa]|propietari[oa])\b")
+OTHER_CONTACT_OWNER = re.compile(r"\b(?:trato|contacto|comunicarse)\s+direct[oa](?:mente)?\s+con\s+(?:el\s+|la\s+|los\s+|las\s+)?(?:duen[oa]s?|propietari[oa]s?)\b")
+MARKETING_CONTEXT = re.compile(r"\b(?:contactenos|contactanos|agendamos visitas|coordinamos visitas|te asesoramos|le asesoramos|asesoramos en|gestionamos el credito|ayudamos a gestionar|canje|cartera de propiedades|comision de venta|comision del comprador)\b")
+
+
+def _owner_corroboration(row):
+    """A portal's self-reported owner attribute supports probability, not title.
+    
+    A missing more-ads section is explicitly unknown, never a completed profile
+    search. Permit probable owner only with positive structured evidence,
+    attributable identity and no observed risk; all candidates remain held.
+    """
+    registry = row.get("broker_registry_match") or {}
+    rail = row.get("publisher_more_ads") or {}
+    profile = row.get("publisher_profile_context") or {}
+    if not isinstance(rail, dict):
+        rail = {}
+    if not isinstance(profile, dict):
+        profile = {}
+    current = str(row.get("listing_id") or "")
+    pid = str(row.get("seller_profile_id") or "").strip()
+    identities = _confirmed_identity_values(row)
+    name_ok = any(normalize_text(str(identities.get(field) or "")) not in
+                  {"", "particular", "propietario", "propietaria", "dueno", "duena", "usuario", "sin nombre"}
+                  for field in ("publicador_visible", "contact_name", "seller_name", "seller_jsonld_name"))
+    attribute = normalize_text(str(row.get("listing_advertiser_type") or ""))
+    type_source = row.get("listing_advertiser_type_source")
+    positive = attribute in OWNER_ATTRIBUTE_VALUES and type_source == OWNER_ATTRIBUTE_SOURCE
+    professional = attribute in PROFESSIONAL_TYPES or normalize_text(str(row.get("seller_type") or "")) in PROFESSIONAL_TYPES
+    rail_ids = {str(x) for x in (rail.get("real_estate_listing_ids") or []) if str(x).isdigit() and str(x) != current}
+    cards = profile.get("observed_listings") or []
+    other_profile_ids = {str(x.get("listing_id") or "") for x in cards
+                         if isinstance(x, dict) and str(x.get("listing_id") or "").isdigit()
+                         and str(x.get("listing_id")) != current}
+    try:
+        extra_count = max(0, int(rail.get("real_estate_listing_count") or 0))
+    except (ValueError, TypeError):
+        extra_count = 1
+    profile_complete = bool(pid and str(profile.get("seller_profile_id") or "") == pid
+                            and profile.get("status") == "OBSERVED"
+                            and profile.get("profile_enumeration_complete") is True
+                            and profile.get("enumeration_scope") == "exact_seller_profile_page")
+    rail_status = str(rail.get("status") or "").lower()
+    profile_status = str(profile.get("status") or "").upper()
+    unresolved_activity = bool(rail_ids or other_profile_ids or extra_count or
+                               rail_status in {"blocked", "invalid", "error"} or
+                               profile_status in {"BLOCKED", "ERROR", "INVALID", "NO_VERIFICADO"} and
+                               any(word in str(profile.get("reason") or "").lower() for word in ("block", "error", "fail")))
+    valid = str(row.get("html_validation_status") or "").upper() == "OK" and row.get("filter_status") == "PASA"
+    no_match = registry.get("available") is True and registry.get("matched") is not True and not registry.get("conflict")
+    return {"portal_owner_attribute": positive, "professional_type": professional,
+            "publisher_identity_confirmed": name_ok, "profile_id_available": pid.isdigit(),
+            "profile_enumeration_complete": profile_complete,
+            "additional_real_estate_ads_observed": len(rail_ids | other_profile_ids),
+            "activity_unresolved": unresolved_activity, "rail_status": rail_status or "unknown",
+            "registry_checked_no_match": no_match, "valid_in_scope": valid,
+            "eligible": bool(positive and name_ok and pid.isdigit() and valid and no_match
+                             and not professional and not unresolved_activity),
+            "profile_scope": "COMPLETE_OBSERVED" if profile_complete else "INCOMPLETE_NOT_PROOF_OF_SINGLE_AD"}
+
+
 def classify_text(row):
     registry = row.get("broker_registry_match") or {}
     candidates = registry.get("text_brand_candidates") or []
@@ -81,6 +147,7 @@ def classify_text(row):
               and x.get("strength") == "ALTA"]
     owner_conflict = bool(owner_language["owner_negations"] or owner_language["owner_third_party_mentions"]
                           or owner_language["family_or_representative_signals"])
+    corroboration = _owner_corroboration(row)
     broker, weak, mentions = [], [], []
     def add(target, rule, field, fragment, **extra):
         item = {"rule_id": rule, "field": field, "fragment": fragment[:240], **extra}
@@ -99,7 +166,17 @@ def classify_text(row):
                 field, raw, family="registered_brand", strength="ALTA" if target is broker else "BAJA",
                 attribution=attribution, registry_alias=alias,
                 registry_identity_id=item.get("registry_identity_id"))
+        if OWNER_OWN_SALE.search(normalized) and not NEGATIVE.search(normalized) and not THIRD_PARTY.search(normalized):
+            add(owners, "TEXT_OWNER_OWN_SALE", field, raw, family="owner_explicit",
+                strength="ALTA", attribution="advertiser_declaration_candidate")
+        if OTHER_CONTACT_OWNER.search(normalized):
+            owner_conflict = True
         if NEGATIVE.search(normalized) or THIRD_PARTY.search(normalized):
+            # A different clause may still contain a commercial signal. Keep
+            # it as a review veto instead of silently treating the text as clean.
+            if ROLE.search(normalized) or FEE.search(normalized) or PERCENT_FEE.search(raw):
+                if not re.search(r"\b(?:sin (?:comision|honorarios|corretaje)|no soy (?:un |una )?corredor|corredor externo|corredora externa|no (?:cobro|cobramos))\b", normalized):
+                    add(weak, "TEXT_AMBIGUOUS_COMMERCIAL_CLAUSE", field, raw, family="commercial_context", strength="BAJA")
             continue
         if ROLE.search(normalized):
             add(broker, "TEXT_EXPLICIT_BROKER_ROLE", field, raw, family="broker_role", strength="ALTA")
@@ -107,12 +184,18 @@ def classify_text(row):
             add(broker, "TEXT_BROKERAGE_FEE", field, raw, family="brokerage_fee", strength="MEDIA")
         if UNKNOWN_SIGNATURE.search(normalized):
             add(broker, "TEXT_COMMERCIAL_SIGNATURE", field, raw, family="business_signature", strength="MEDIA")
-        if WEAK.search(normalized):
+        if WEAK.search(normalized) or MARKETING_CONTEXT.search(normalized):
             add(weak, "TEXT_COMMERCIAL_CONTEXT", field, raw, family="commercial_context", strength="BAJA")
     # Mention-only brands need review, not automatic exclusion; negative or
     # third-party references don't count as first-party commercial activity.
     ambiguous_brand = any(x.get("attribution") == "mention_only" for x in mentions)
     contradictions = []
+    if corroboration["professional_type"]:
+        add(broker, "TEXT_PORTAL_PROFESSIONAL_TYPE", "listing_advertiser_type",
+            str(row.get("listing_advertiser_type") or row.get("seller_type") or ""),
+            family="portal_attribute", strength="MEDIA")
+    if _explicit_seller_contact_mismatch(row):
+        owner_conflict = True
     if owners and broker:
         contradictions.append({"rule_id": "TEXT_OWNER_AND_BROKER_CONFLICT",
                                "reason": "Declaración de propietario y señales de corretaje simultáneas."})
@@ -126,15 +209,31 @@ def classify_text(row):
         strong = any(x["strength"] == "ALTA" for x in broker)
         state = "CORREDOR_SEGURO" if strong else "CORREDOR_PROBABLE"
         reason = "Firma de corredora registrada o declaración explícita de corretaje." if strong else "Indicios comerciales explícitos en el texto; requiere verificación."
-    elif owners and not contradictions and not ambiguous_brand and not weak and not broker and registry.get("available") is True:
-        state = "DUEÑO_PROBABLE"
-        reason = "Declaración atribuible de venta propia, sin señal comercial contradictoria. No acredita titularidad."
+    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not weak and not broker and corroboration["registry_checked_no_match"] and not corroboration["activity_unresolved"]:
+        # Respect existing broker evidence beyond the three principal gates.
+        # It can veto a new owner promotion, but cannot confirm ownership.
+        legacy_broker = classify_obvious_broker(row)
+        if legacy_broker and str(legacy_broker.get("state") or "").startswith("CORREDOR"):
+            state = "INCIERTO"
+            reason = "Señal comercial adicional del clasificador base; requiere revisión."
+            add(weak, "TEXT_LEGACY_BROKER_VETO", "publisher", str(legacy_broker.get("reason") or "Señal comercial"),
+                family="commercial_context", strength="BAJA")
+        else:
+            state = "DUEÑO_PROBABLE"
+            if corroboration["eligible"]:
+                add(owners, "TEXT_PORTAL_OWNER_CORROBORATED", "listing_advertiser_type",
+                    "Propietario (atributo declarado en Yapo), identidad atribuible y registro sin coincidencia.",
+                    family="portal_listing_attribute", strength="MEDIA", attribution="portal_listing_attribute")
+                reason = "Tipo Propietario de Yapo, identidad del publicador atribuible, sin coincidencia en el registro ni señales comerciales observadas. No acredita titularidad ni un perfil de anuncio único."
+            else:
+                reason = "Declaración atribuible de venta propia, sin señal comercial contradictoria. No acredita titularidad."
     else:
         state = "INCIERTO"
         reason = "Evidencia insuficiente o contradictoria; requiere revisión del equipo comercial."
     return {"state": state, "classification_state": state, "reason": reason, "classification_reason": reason,
             "source": "deterministic_text_rules", "text_analysis_mode": "RULES_ONLY",
             "broker_evidence": broker, "owner_evidence": owners,
+            "owner_corroboration": corroboration,
             "text_weak_evidence": weak, "text_brand_mentions": mentions,
             "owner_support_signals": owner_language["owner_support_signals"],
             "family_or_representative_signals": owner_language["family_or_representative_signals"],

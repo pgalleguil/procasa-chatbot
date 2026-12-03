@@ -290,7 +290,7 @@ def classify_text(row):
         strong = any(x["strength"] == "ALTA" for x in broker)
         state = "CORREDOR_SEGURO" if strong else "CORREDOR_PROBABLE"
         reason = "Firma de corredora registrada o declaración explícita de corretaje." if strong else "Indicios comerciales explícitos en el texto; requiere verificación."
-    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not broker and corroboration["registry_checked_no_match"] and not corroboration["activity_unresolved"] and (
+    elif (owners or corroboration["eligible"]) and not contradictions and not ambiguous_brand and not broker and corroboration["registry_checked_no_match"] and corroboration["valid_in_scope"] and not corroboration["activity_unresolved"] and (
         not weak or (bool(owners) and all(x["rule_id"] == "TEXT_COMMERCIAL_CONTEXT"
                                          and NEUTRAL_VISIT_CTA.fullmatch(normalize_text(x["fragment"]))
                                          for x in weak))

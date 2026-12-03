@@ -178,6 +178,8 @@ class AppConfig:
     # Profile-history reads use this endpoint exclusively and never fall back
     # to generic proxy variables or a direct connection.
     flashproxy_proxy_url: str = field(default_factory=_flashproxy_endpoint_from_env)
+    # Optional remote profile enrichment: explicitly opt in; local HTML and Mongo history remain enabled.
+    yapo_profile_lookup_enabled: bool = field(default_factory=lambda: _env_bool("YAPO_PROFILE_LOOKUP_ENABLED", False))
     yapo_profile_max_profiles: int = field(default_factory=lambda: _env_int("YAPO_PROFILE_MAX_PROFILES", 12))
     yapo_profile_max_pages: int = field(default_factory=lambda: _env_int("YAPO_PROFILE_MAX_PAGES", 3))
     extra_headers_raw: str = field(default_factory=lambda: os.getenv("EXTRA_HEADERS_JSON", "").strip())

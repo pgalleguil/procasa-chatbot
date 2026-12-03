@@ -241,6 +241,9 @@ class MongoStore:
             "title": 1, "comuna": 1, "comuna_slug": 1, "operation": 1,
             "operacion": 1, "property_type": 1, "tipo_propiedad": 1,
             "direccion_exacta": 1, "processed_at": 1, "html_validation_status": 1,
+            "availability_status": 1, "availability_checked_at": 1,
+            "precio_uf": 1, "precio_clp": 1, "dormitorios": 1, "banos": 1,
+            "m2_construidos": 1, "m2_totales": 1,
             "source_portal": 1, "origen": 1,
         }
         for offset in range(0, len(ids), 100):
@@ -276,6 +279,7 @@ class MongoStore:
                     "property_type": str(doc.get("property_type") or doc.get("tipo_propiedad") or ""),
                     "direccion_exacta": str(doc.get("direccion_exacta") or ""),
                     "observed_at": observed.isoformat(),
+                    **{key: doc[key] for key in ("availability_status", "availability_checked_at", "precio_uf", "precio_clp", "dormitorios", "banos", "m2_construidos", "m2_totales") if key in doc},
                 })
         return result
 

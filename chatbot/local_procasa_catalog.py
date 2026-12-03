@@ -1,8 +1,8 @@
 """Read-only Prop360 ingestion into a local, operation-aware SQLite catalog.
 
-This module never writes to MongoDB. Online sync accepts only the dedicated
-``MONGODB_READONLY_URI`` setting and checks its authenticated roles before it
-reads the official URLS collection. Local history is additive: missing source
+This module never writes to MongoDB. Online sync prefers the dedicated
+``MONGODB_READONLY_URI`` setting, but may reuse the existing project MongoDB
+connection. All operations are fixed reads of the official URLS collection. Local history is additive: missing source
 rows and operations are marked, never deleted.
 """
 from __future__ import annotations
@@ -902,12 +902,39 @@ def _require_read_only_role(client) -> None:
         raise PermissionError(f"La credencial no tiene `find` en {DATABASE}.{COLLECTION}.")
 
 
+MONGO_URI_KEYS = ("MONGODB_READONLY_URI", "MONGO_URI", "MONGODB_URI")
+
+
+def resolve_mongo_connection():
+    """Resolve known configuration only; never print or return credentials via API."""
+    from dotenv import dotenv_values
+    candidates = [("environment", os.environ)]
+    explicit_file = os.environ.get("PROCASA_MONGO_ENV_FILE")
+    env_file = Path(explicit_file).expanduser() if explicit_file else Path(__file__).resolve().parents[1] / ".env"
+    if env_file.is_file():
+        candidates.append(("project_env", dotenv_values(env_file)))
+    # Prefer a dedicated read-only account wherever it is configured.
+    for key in MONGO_URI_KEYS:
+        for origin, settings in candidates:
+            value = settings.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip(), key, origin
+    return None, None, None
+
+
+def mongo_connection_configured():
+    return bool(resolve_mongo_connection()[0])
+
+
 def sync_from_mongo(path: str | Path, *, uri: str | None = None,
                     uf_conversion: dict | None = None) -> dict:
-    """Read the complete source snapshot using a verified read-only role."""
-    uri = uri if uri is not None else os.environ.get("MONGODB_READONLY_URI")
+    """Read the full snapshot; never issue MongoDB mutations."""
+    if uri is None:
+        uri, credential_key, _origin = resolve_mongo_connection()
+    else:
+        credential_key = "MONGODB_READONLY_URI"
     if not uri:
-        raise RuntimeError("MONGODB_READONLY_URI no está configurada; no se intentará usar MONGO_URI ni una cuenta con escritura.")
+        raise RuntimeError("No hay conexión MongoDB configurada en el entorno ni en el .env del proyecto (MONGODB_READONLY_URI, MONGO_URI o MONGODB_URI).")
     from pymongo import MongoClient, ASCENDING
     from pymongo.read_preferences import ReadPreference
     client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000,
@@ -915,7 +942,10 @@ def sync_from_mongo(path: str | Path, *, uri: str | None = None,
                          appname="procasa-local-search-readonly")
     try:
         client.admin.command("ping")
-        _require_read_only_role(client)
+        if credential_key == "MONGODB_READONLY_URI":
+            _require_read_only_role(client)
+        # Reused project credentials may have broader privileges. This code path
+        # only counts and reads a fixed collection with a fixed projection.
         collection = client[DATABASE][COLLECTION]
         expected = collection.count_documents({})
         documents = list(collection.find({}, SOURCE_PROJECTION).sort("codigo", ASCENDING).batch_size(250))

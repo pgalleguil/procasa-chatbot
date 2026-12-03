@@ -283,3 +283,56 @@ def test_catalog_sync_incrementally_vectors_new_text_and_retires_unavailable_row
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT source_present FROM procasa_properties WHERE property_code='B'").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM procasa_catalog_history WHERE property_code='B'").fetchone()[0] >= 2
+
+
+def test_resolve_existing_mongo_connection_from_environment_or_project_env(tmp_path, monkeypatch):
+    from chatbot.local_procasa_catalog import resolve_mongo_connection, MONGO_URI_KEYS
+    for key in MONGO_URI_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    env = tmp_path / ".env"
+    env.write_text("MONGO_URI=mongodb://fixture-project\n", encoding="utf-8")
+    monkeypatch.setenv("PROCASA_MONGO_ENV_FILE", str(env))
+    assert resolve_mongo_connection() == ("mongodb://fixture-project", "MONGO_URI", "project_env")
+    monkeypatch.setenv("MONGO_URI", "mongodb://fixture-environment")
+    assert resolve_mongo_connection() == ("mongodb://fixture-environment", "MONGO_URI", "environment")
+    monkeypatch.setenv("MONGODB_READONLY_URI", "mongodb://fixture-dedicated")
+    assert resolve_mongo_connection()[1] == "MONGODB_READONLY_URI"
+
+
+def test_reused_project_connection_executes_only_fixed_collection_reads(tmp_path, monkeypatch):
+    import pymongo
+    from chatbot import local_procasa_catalog as module
+    events = []
+    class Cursor:
+        def sort(self, key, direction):
+            events.append(("sort", key, direction))
+            return self
+        def batch_size(self, size):
+            return self
+        def __iter__(self):
+            return iter([{"codigo": 1}])
+    class Collection:
+        def count_documents(self, query):
+            events.append(("count", query))
+            return 1
+        def find(self, query, projection):
+            events.append(("find", query, projection))
+            return Cursor()
+    class Client:
+        @property
+        def admin(self):
+            return self
+        def command(self, value):
+            assert value == "ping"
+            events.append(("ping",))
+        def __getitem__(self, key):
+            assert key == "URLS"
+            return {"universo_cartera_prop360": Collection()}
+        def close(self):
+            events.append(("close",))
+    monkeypatch.setattr(module, "resolve_mongo_connection", lambda: ("mongodb://fixture", "MONGO_URI", "environment"))
+    monkeypatch.setattr(pymongo, "MongoClient", lambda *args, **kwargs: Client())
+    monkeypatch.setattr(module, "sync_documents", lambda path, docs, **kwargs: {"count": len(docs)})
+    assert module.sync_from_mongo(tmp_path / "catalog.db") == {"count": 1}
+    assert [event[0] for event in events] == ["ping", "count", "find", "sort", "count", "close"]
+    assert next(event[2] for event in events if event[0] == "find") == module.SOURCE_PROJECTION

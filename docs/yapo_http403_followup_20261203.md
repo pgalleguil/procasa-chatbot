@@ -43,7 +43,7 @@ La próxima recuperación está técnicamente preparada mediante replay del chec
 
 ## Validación de esta revisión
 
-- Suite completa `scrapers/scraper_yapo/tests`: **729 passed, 2 skipped**.
+- Suite completa `scrapers/scraper_yapo/tests`: **730 passed, 2 skipped**.
 - `python -m compileall -q scrapers/scraper_yapo`: correcto; `git diff --check` también pasó al indicar a Git que los CRLF existentes son finales de línea.
 - Además se ejecutó `tests/test_post_scrape_distribution.py`: dos casos no pudieron leer `scraper_toctoc/run_toctoc.py` y `scraper_toctoc/run_toctoc_incremental.py`, archivos que no existen en este checkout. No dependen del scraper Yapo y no se modificaron.
 - El HTML histórico 403 se validó offline como `BLOCKED`; conserva el título de desafío y el marcador Cloudflare.

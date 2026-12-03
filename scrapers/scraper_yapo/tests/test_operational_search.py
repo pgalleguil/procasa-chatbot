@@ -168,6 +168,52 @@ def test_cf_mitigated_response_sidecar_is_allowlisted(tmp_path):
     assert "private-cookie" not in serialized and "private-token" not in serialized
 
 
+def test_live_availability_check_stops_on_cf_mitigated_http_200(monkeypatch):
+    from scrapers.scraper_yapo import downloader
+    from scrapers.scraper_yapo.config import AppConfig
+    from scrapers.scraper_yapo.proxy_manager import ProxyManager
+    from scrapers.scraper_yapo.request_control import ProxyRequestController
+
+    response = SimpleNamespace(
+        status_code=200,
+        text="<!doctype html><html><body>Just a moment...</body></html>",
+        content=b"<!doctype html><html><body>Just a moment...</body></html>",
+        headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+        url="https://www.yapo.cl/ad/12345678",
+    )
+
+    class Session:
+        trust_env = True
+        closed = False
+
+        def get(self, *_args, **_kwargs):
+            return response
+
+        def close(self):
+            self.closed = True
+
+    created = []
+
+    def make_session():
+        session = Session()
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(downloader.requests, "Session", make_session)
+    controller = ProxyRequestController(min_interval_seconds=0)
+    result = downloader.check_yapo_availability_live(
+        response.url, AppConfig(), ProxyManager(["proxy.test:9000"], provider="flashproxy"), controller,
+    )
+
+    assert result["availability_http_status"] == 200
+    assert result["availability_check_blocked"] is True
+    assert result["availability_http_diagnostics"]["response_headers"]["cf-mitigated"] == "challenge"
+    assert controller.stopped is True
+    assert controller.stop_reason == "CF_MITIGATED_CHALLENGE"
+    controller.close_http_sessions()
+    assert created[0].closed is True
+
+
 def test_operational_refuses_caps_and_wrong_collection(tmp_path):
     config = SimpleNamespace(mongo_uri="configured", mongo_db="yapo", mongo_collection="propiedades_captacion")
     with pytest.raises(ValueError):

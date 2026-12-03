@@ -213,3 +213,47 @@ def test_contact_with_matching_account_is_not_a_mismatch():
 def test_missing_explicit_negative_registry_match_is_not_a_clearance():
     result = outcome(owner_row(broker_registry_match={"available": True}))
     assert result["state"] == "INCIERTO"
+
+
+@pytest.mark.parametrize("description", [
+    "Casa con jardín, cocina y estacionamiento.<br />Vende Z&M corredores",
+    "Consultora Inmobiliaria Ofrece para la Venta:<br />Casa de tres habitaciones.",
+])
+def test_audit_explicit_unknown_broker_signatures_override_owner_attribute(description):
+    result = outcome(owner_row(description))
+    assert result["state"] == "CORREDOR_SEGURO"
+    assert any(e["rule_id"] == "TEXT_EXPLICIT_BROKER_SIGNATURE" for e in result["broker_evidence"])
+
+
+def test_audit_transaction_commission_without_iva():
+    result = outcome(owner_row("Precio de venta - más 2% pago por comisión. Interesados contactarme."))
+    assert result["state"] == "CORREDOR_PROBABLE"
+    assert any(e["rule_id"] == "TEXT_BROKERAGE_FEE" for e in result["broker_evidence"])
+
+
+@pytest.mark.parametrize("description", [
+    "VENDEMOS NUESTRA HERMOSA CASA",
+    "NO LLAMAR CORREDORES DE PROPIEDADES VENDEMOS DIRECTOS LOS DUEÑOS",
+    "Vende su propietario, sin comisión.<br /> Consulte y agende su visita!",
+])
+def test_audit_explicit_ownership_not_blocked_by_generic_visit_or_broker_exclusion(description):
+    result = outcome(owner_row(description))
+    assert result["state"] == "DUEÑO_PROBABLE"
+    assert result["owner_evidence"]
+
+
+@pytest.mark.parametrize("description", [
+    "No vendemos nuestra hermosa casa.",
+    "Casa ubicada cerca de una consultora inmobiliaria.",
+    "No contactar corredores. Casa de tres habitaciones.",
+    "Sin comisión de venta.",
+])
+def test_audit_noncommercial_mentions_do_not_become_brokers(description):
+    result = evaluate(description)
+    assert not result["state"].startswith("CORREDOR")
+
+
+def test_audit_explicit_owner_conflicting_commission_requires_review():
+    result = outcome(owner_row("Vendemos nuestra hermosa casa. Más 2% pago por comisión."))
+    assert result["state"] == "INCIERTO"
+    assert result["contradictions"]

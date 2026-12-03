@@ -16,7 +16,7 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v16-full-uncertain-audit"
+VERSION = "yapo-operational-v17-full-description-integrity"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
 TEXT = "3_TITLE_DESCRIPTION_RULES"

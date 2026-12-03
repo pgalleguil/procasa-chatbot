@@ -232,6 +232,13 @@ def _owner_corroboration(row):
                                rail_status in {"blocked", "invalid", "error"} or
                                profile_status in {"BLOCKED", "ERROR", "INVALID", "NO_VERIFICADO"} and
                                any(word in str(profile.get("reason") or "").lower() for word in ("block", "error", "fail")))
+    # F2 already evaluated all attributed candidates against actual properties.
+    # Proven republications do not veto owner promotion; unknown candidates do.
+    activity = row.get("property_activity_audit")
+    if isinstance(activity, dict) and activity.get("policy") == "distinct_properties_not_listing_ids":
+        unresolved_activity = bool(activity.get("distinct") or activity.get("unresolved") or
+                                   profile_status in {"BLOCKED", "ERROR", "INVALID", "NO_VERIFICADO"} and
+                                   any(word in str(profile.get("reason") or "").lower() for word in ("block", "error", "fail")))
     valid = str(row.get("html_validation_status") or "").upper() == "OK" and row.get("filter_status") == "PASA"
     no_match = registry.get("available") is True and registry.get("matched") is False and not registry.get("conflict")
     description_substantial = _description_has_substance(row)

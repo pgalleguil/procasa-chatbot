@@ -140,6 +140,9 @@ def normalize_captacion_document(doc):
     
     # Clasificación - buscar en múltiples lugares
     classification = doc.get("classification", {}) or {}
+    yapo_batch_classification = doc.get("yapo_batch_classification", {}) or {}
+    if not isinstance(yapo_batch_classification, dict):
+        yapo_batch_classification = {}
     classification_state = (
         classification.get("final_state") or 
         classification.get("state") or 
@@ -175,6 +178,9 @@ def normalize_captacion_document(doc):
         "vendedor_email": first("details.email", "details.vendedor_email", "email", "vendedor_email"),
         "enlaces_fotos": fotos if isinstance(fotos, list) else [],
         "classification_state": classification_state,
+        "yapo_classifier_state": str(yapo_batch_classification.get("state") or "").upper(),
+        "yapo_batch_classification": yapo_batch_classification,
+        "is_yapo_classifier_incierto": str(yapo_batch_classification.get("state") or "").upper() == "INCIERTO",
         "classification_source": classification.get("decision_source") or classification.get("source") or "",
         "classification_evidence": classification.get("evidence") or classification.get("reason") or "",
         "origen": origen,
@@ -660,6 +666,28 @@ def resolve_operacion(details: dict) -> str:
     return "VENTA"
 
 
+def build_captacion_classification_clause(classification_filter=None):
+    """Match the visible manual state or the latest Yapo machine state.
+
+    Manual classifications remain authoritative in ``classification``. The
+    separate Yapo result makes the current batch filterable without rewriting
+    a human decision.
+    """
+    visible_states = list(VISIBLE_CLASSIFICATION_STATES)
+    machine_portal = {"origen": "yapo"}
+    visible = {"$or": [
+        {"classification.state": {"$in": visible_states}},
+        {"$and": [machine_portal, {"yapo_batch_classification.state": {"$in": visible_states}}]},
+    ]}
+    if classification_filter and classification_filter != "Todos":
+        selected = {"$or": [
+            {"classification.state": classification_filter},
+            {"$and": [machine_portal, {"yapo_batch_classification.state": classification_filter}]},
+        ]}
+        return {"$and": [visible, selected]}
+    return visible
+
+
 def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False):
     _l_start = _perf_time.perf_counter()
     db = get_db()
@@ -668,7 +696,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     # Base: captaciones elegibles de todos los portales soportados.
     query = apply_captacion_visibility({
         "origen": {"$exists": True, "$nin": [None, ""]},
-        "classification.state": {"$in": list(VISIBLE_CLASSIFICATION_STATES)}
+        "$and": [build_captacion_classification_clause()],
     })
 
     def add_condition(condition):
@@ -732,7 +760,13 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             add_condition({"$or": commune_clauses})
     
     if classification_filter and classification_filter != "Todos":
-        query["classification.state"] = classification_filter
+        add_condition({"$or": [
+            {"classification.state": classification_filter},
+            {"$and": [
+                {"origen": "yapo"},
+                {"yapo_batch_classification.state": classification_filter},
+            ]},
+        ]})
 
     if status_filter:
         terminal_states = list(CAPTURED_STATES + DISCARDED_STATES)
@@ -1078,6 +1112,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "classification.final_state": 1,
         "classification.owner_probability": 1,
         "classification.owner_probability_signals": 1,
+        "yapo_batch_classification": 1,
         "batch_id": 1,
         "yapo_ingestion.source_batch_id": 1,
         "availability_status": 1,
@@ -1224,6 +1259,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "owner_probability_sort": norm["owner_probability_sort"],
             "owner_probability_title": norm["owner_probability_title"],
             "classification_state_label": format_captacion_classification_label(norm["classification_state"]),
+            "yapo_classifier_state": norm["yapo_classifier_state"],
+            "yapo_classifier_state_label": format_captacion_classification_label(norm["yapo_classifier_state"]) if norm["yapo_classifier_state"] else "",
+            "is_yapo_classifier_incierto": norm["is_yapo_classifier_incierto"],
             "availability_display": availability_display,
             "is_new_yapo_cohort": is_new_yapo,
             "uf_m2": uf_m2_val,

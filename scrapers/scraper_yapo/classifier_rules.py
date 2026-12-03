@@ -711,7 +711,21 @@ def _publisher_more_ads_evidence(extracted: dict[str, Any]) -> list[dict[str, An
     if not isinstance(section, dict) or section.get("status") != "extracted":
         return []
     publisher_name = str(section.get("publisher_name") or "").strip()
-    matched_field = _confirmed_publisher_name_match(extracted, publisher_name)
+    # A seller rail is a first-party, explicitly named page section.
+    # The personal-signature matcher requires at least two words and
+    # incorrectly rejects exact single-token brands and account names.
+    # Match the whole normalized value, not a substring or fuzzy surname.
+    # Keep the stricter signature rule unchanged for description evidence.
+    matched_field = ""
+    rail_name = normalize_text(publisher_name).strip()
+    if rail_name:
+        for field in ("publicador_visible", "contact_name", "seller_jsonld_name", "seller_name"):
+            value = str(extracted.get(field) or "").strip()
+            if not value or not _publisher_field_is_confirmed(extracted, field):
+                continue
+            if normalize_text(value).strip() == rail_name:
+                matched_field = field
+                break
     if not matched_field:
         return []
     profile_id = str(section.get("publisher_profile_id") or "").strip()
@@ -1302,7 +1316,9 @@ def _all_evidence_context(extracted: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, str] | None:
+def _explicit_seller_contact_mismatch(
+    extracted: dict[str, Any], *, ignore_contacts: set[str] | None = None,
+) -> dict[str, str] | None:
     """Find an explicitly named contact who differs from the publisher identity."""
     publisher = str(extracted.get("publicador_visible") or extracted.get("contact_name") or "").strip()
     publisher_words = normalize_text(publisher).split()
@@ -1319,6 +1335,8 @@ def _explicit_seller_contact_mismatch(extracted: dict[str, Any]) -> dict[str, st
         contact = re.sub(r"[.,;:!?]+$", "", match.group(1)).strip()
         contact_words = normalize_text(contact).split()
         contact_norm = " ".join(contact_words)
+        if contact_norm in (ignore_contacts or set()):
+            continue
         non_name_tokens = {
             "via", "whatsapp", "telefono", "celular", "fono", "correo", "email", "mail",
             "numero", "número", "contactar", "contacto", "al", "por", "favor", "llamar",

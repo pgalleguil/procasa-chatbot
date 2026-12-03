@@ -186,6 +186,8 @@ def extract_yapo_publisher_more_ads(
                         "listing_id": listing_id,
                         "title": title or previous.get("title", ""),
                         "comuna": location_node.get_text(" ", strip=True) if location_node else previous.get("comuna", ""),
+                        "url": property_urls[listing_id],
+                        "card_text": card.get_text(" ", strip=True) if card else anchor.get_text(" ", strip=True),
                     }
             if listing_ids:
                 return {
@@ -507,6 +509,25 @@ def _publicador_visible(scopes: list[Any]) -> tuple[str, str]:
     return _scoped_first_text(scopes, candidates)
 
 
+def _description_node_text(node: Any) -> str:
+    """Retain every paragraph and explicit line break; exclude UI controls."""
+    from bs4 import BeautifulSoup as _Soup
+    clone = _Soup(str(node), "html.parser")
+    for control in clone.select("button, a[role='button'], script, style, noscript"):
+        control.decompose()
+    for br in clone.find_all("br"):
+        br.replace_with("\n")
+    for block in clone.find_all(["p", "div", "li", "section", "h3", "h4"]):
+        block.insert_after("\n")
+    return "\n".join(re.sub(r"[ \t\f\v]+", " ", line).strip()
+                     for line in clone.get_text().splitlines() if line.strip()).strip()
+
+
+def _description_compare_text(value: str) -> str:
+    """Compare visible body lengths, not HTML markup or UI teaser length."""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", unescape(str(value or "")))).strip()
+
+
 def _description_from_soup(soup: Any) -> tuple[str, str, str, list[dict[str, Any]]]:
     selectors = [
         (".d3-property-about__text", "d3_property_about_text"),
@@ -514,57 +535,51 @@ def _description_from_soup(soup: Any) -> tuple[str, str, str, list[dict[str, Any
         (".description", "class_description"),
         (".item-description", "class_item_description"),
         ("#description", "id_description"),
-        ("article", "article"),
     ]
     candidates: list[tuple[int, str, str]] = []
-    article_candidates: list[tuple[int, str, str]] = []
     seen_text: set[str] = set()
-    # Current Yapo pages render the complete description in a paragraph directly
-    # under the section headed "Descripción"; the old d3 selectors no longer match.
+
+    def add(text, source):
+        text = str(text or "").strip()
+        comparable = _description_compare_text(text)
+        if comparable and comparable not in seen_text:
+            candidates.append((len(comparable), text, source))
+            seen_text.add(comparable)
+
+    # Description siblings are parts of ONE body, not competing candidates.
+    # Stop at the next section heading; do not consume related-listing cards.
     for heading in soup.select("main h2"):
         if _commune_key(heading.get_text(" ", strip=True)) not in {"descripcion", "descripcion-del-anuncio"}:
             continue
-        parent = heading.parent
-        if parent is None:
-            continue
-        direct = [child for child in parent.find_all(recursive=False) if child is not heading]
-        for node in direct:
-            if getattr(node, "name", "") not in {"p", "div"}:
-                continue
-            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
-            if text and text not in seen_text:
-                candidates.append((len(text), text, "yapo_detail_section_description"))
-                seen_text.add(text)
+        parts = []
+        for node in heading.next_siblings:
+            tag = getattr(node, "name", None)
+            if tag in {"h1", "h2", "h3", "section", "article", "aside"}:
+                break
+            if tag in {"p", "div", "ul", "ol"}:
+                if node.find(["h1", "h2"]):
+                    break
+                text = _description_node_text(node)
+                if text and text not in parts:
+                    parts.append(text)
+        add("\n".join(parts), "yapo_detail_section_description")
+
     for selector, source in selectors:
         for node in soup.select(selector):
-            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
-            if text and text not in seen_text:
-                item = (len(text), text, source)
-                (article_candidates if source == "article" else candidates).append(item)
-                seen_text.add(text)
+            add(_description_node_text(node), source)
     product = _jsonld_product_details(soup)
-    jsonld_description = re.sub(r"\s+", " ", str(product.get("description") or "")).strip()
-    if jsonld_description and jsonld_description not in seen_text:
-        candidates.append((len(jsonld_description), jsonld_description, "yapo_product_jsonld_description"))
-        seen_text.add(jsonld_description)
-    if not candidates:
-        candidates = article_candidates
+    add(str(product.get("description") or ""), "yapo_product_jsonld_description")
     if candidates:
-        # Some Yapo templates include a short teaser and a full expanded body.
-        # Keep the longest actual description node and record candidate sources.
-        _, full_text, full_source = max(candidates, key=lambda item: item[0])
+        # No character cap; compare actual body text. Prefer JSON-LD on a
+        # length tie because the UI may be a collapsed rendering.
+        _, full_text, full_source = max(candidates, key=lambda item: (
+            item[0], item[2] == "yapo_product_jsonld_description"))
         return full_text, full_source, "", [
-            {"source": source, "length": length}
-            for length, _text, source in sorted(candidates, reverse=True)
-        ]
-    if jsonld_description:
-        return jsonld_description, "yapo_product_jsonld_description", "", [
-            {"source": "yapo_product_jsonld_description", "length": len(jsonld_description)}
+            {"source": source, "length": len(text)}
+            for _length, text, source in sorted(candidates, reverse=True)
         ]
     meta_desc = soup.find("meta", attrs={"property": "og:description"}) or soup.find("meta", attrs={"name": "description"})
     if meta_desc and meta_desc.get("content"):
-        # Meta description is commonly a short search snippet. Keep it as a
-        # separate diagnostic value; never report it as the listing's full text.
         return "", "missing_full_description", str(meta_desc["content"]).strip(), [
             {"source": "meta_description", "length": len(str(meta_desc["content"]).strip()), "role": "summary_only"}
         ]
@@ -798,6 +813,13 @@ def extract_listing_fields(
 ) -> dict[str, Any]:
     if BeautifulSoup is None:
         text = _strip_html(html)
+        # The fallback parser cannot establish a full description boundary.
+        # Preserve visible paragraph content for audit while keeping it marked
+        # incomplete so owner promotion remains vetoed downstream.
+        paragraph_html = re.findall(r"<p\b[^>]*>(.*?)</p\s*>", html, flags=re.I | re.S)
+        paragraph_text = [re.sub(r"\s+", " ", _strip_html(item)).strip() for item in paragraph_html]
+        paragraph_text = [item for item in paragraph_text if item]
+        fallback_description = "\n".join(paragraph_text)
         title_match = re.search(r"<h1\b[^>]*>(.*?)</h1>|<title\b[^>]*>(.*?)</title>", html, flags=re.I | re.S)
         title = _strip_html(next((group for group in title_match.groups() if group), "")) if title_match else ""
         if not title:
@@ -811,13 +833,13 @@ def extract_listing_fields(
             "title_original_len": len(title),
             "title_is_truncated": False,
             "price": "",
-            "description": text,
-            "descripcion": text,
+            "description": fallback_description,
+            "descripcion": fallback_description,
             "description_summary": "",
-            "descripcion_len": len(text),
-            "descripcion_source": "html_text_fallback",
-            "descripcion_is_truncated": False,
-            "description_truncation_reason": "",
+            "descripcion_len": len(fallback_description),
+            "descripcion_source": "html_paragraph_fallback" if fallback_description else "missing_full_description",
+            "descripcion_is_truncated": True,
+            "description_truncation_reason": "parser_unavailable",
             "description_sources": [],
             "publicador_visible": "",
             "contact_name": "",
@@ -954,7 +976,7 @@ def extract_listing_fields(
     if profile_link:
         match = re.search(r"/user/profile/id/(\d+)", str(profile_link.get("href") or ""))
         seller_profile_id = match.group(1) if match else ""
-    listing_id_match = re.search(r"/(\d{6,})(?:/|$)", urlsplit(source_url).path)
+    listing_id_match = re.search(r"/(\d{6,})/?$", urlsplit(source_url).path)
     current_listing_id = listing_id_match.group(1) if listing_id_match else ""
     publisher_more_ads = extract_yapo_publisher_more_ads(
         soup,
@@ -1026,10 +1048,10 @@ def extract_listing_fields(
         current_area_labels = {
             "area-total": "superficie total",
             "area-construida": "superficie construida",
-            "area-util": "superficie construida",
+            "area-util": "superficie útil",
             "superficie-total": "superficie total",
             "superficie-construida": "superficie construida",
-            "superficie-util": "superficie construida",
+            "superficie-util": "superficie útil",
             "area-del-terreno": "superficie total",
         }
         for row in soup.select("main div.flex.items-stretch.gap-3"):
@@ -1061,7 +1083,7 @@ def extract_listing_fields(
     canonical = soup.find("link", attrs={"rel": "canonical"})
     canonical_url = canonical.get("href", "").strip() if canonical else source_url
 
-    descripcion_is_truncated = bool(description_summary) or _is_source_truncated(description, description_source, soup)
+    descripcion_is_truncated = not bool(description.strip()) or bool(description_summary) or _is_source_truncated(description, description_source, soup)
     from scrapers.scraper_yapo.publication_date import (
         publication_candidates, normalize_publication_date, update_candidates, normalize_update_date,
     )
@@ -1089,6 +1111,7 @@ def extract_listing_fields(
         "descripcion_is_truncated": descripcion_is_truncated,
         "description_truncation_reason": (
             "summary_only" if not description and description_summary else
+            "missing_full_description" if not description else
             "portal_truncation_marker_or_expand_control" if descripcion_is_truncated else ""
         ),
         "description_sources": description_sources,

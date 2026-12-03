@@ -5,11 +5,13 @@ import argparse
 import json
 from pathlib import Path
 from typing import Any, Callable
+from datetime import datetime, timezone
 
 from .config import AppConfig
 from .mongo_store import MongoStore
 from .pilot import run_search
 from .search_config import SearchConfig
+from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, normalize_download_workers
 
 
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
@@ -18,7 +20,11 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                            progress_callback: Callable[[dict[str, Any]], None] | None = None,
                            use_ai: bool = False,
                            ai_max_calls: int | None = None,
-                           ai_max_budget_usd: float | None = None) -> dict[str, Any]:
+                           ai_max_budget_usd: float | None = None,
+                           workers: int = DEFAULT_DOWNLOAD_WORKERS) -> dict[str, Any]:
+    workers = normalize_download_workers(workers)
+    if workers != 1:
+        raise ValueError("La búsqueda operativa está fijada temporalmente en un trabajador de descarga.")
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -29,9 +35,16 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         raise RuntimeError("Destino incorrecto: configura MONGO_DB=URLS y CAPTACION_COLLECTION_NAME=propiedades_captacion.")
     from dataclasses import replace
     from .proxy_manager import ProxyManager
+    from .request_control import ProxyRequestController
     proxy = ProxyManager.from_config(config)
     if not proxy.has_proxies() or proxy.provider != "flashproxy":
         raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    config.yapo_proxy_max_in_flight = 1
+    config.yapo_local_parse_workers = 4
+    # Profile pages are not part of this operational path. Keep the opt-in
+    # setting forcibly off so GUI or environment values cannot trigger them.
+    config.yapo_profile_lookup_enabled = False
+    config.yapo_profile_max_profiles = 0
     # Keep runtime artifacts outside the source checkout by default on Windows.
     # Explicit external paths remain supported, including the historical cache.
     import os
@@ -46,18 +59,29 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     out.mkdir(parents=True, exist_ok=True)
     search = replace(search, batch_id=batch, output_dir=str(out))
     journal = out / f"yapo_operational_{batch}_checkpoint.jsonl"
-    from .local_recovery import load_verified_records, scope_key
+    from .local_recovery import load_discovery_snapshot, scope_key
     manifest = out / f"yapo_operational_{batch}_manifest.json"
     recovered = {}
+    recovery_snapshot = None
     if resume:
         if not manifest.is_file() or not journal.is_file():
             raise RuntimeError("No existe un checkpoint con manifiesto para reanudar.")
-        if json.loads(manifest.read_text(encoding="utf-8")).get("scope") != scope_key(search):
+        saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+        if saved_manifest.get("scope") != scope_key(search):
             raise RuntimeError("Los filtros no coinciden con el lote guardado.")
-        recovered = load_verified_records(journal)
+        if str(saved_manifest.get("batch_id") or "") != batch:
+            raise RuntimeError("El manifiesto no corresponde al lote solicitado.")
+        recovery_snapshot = load_discovery_snapshot(
+            out / f"yapo_search_{batch}_records.json",
+            out / f"yapo_operational_{batch}_summary.json",
+            journal,
+            expected_scope=scope_key(search),
+        )
+        recovered = recovery_snapshot.pop("verified_records")
     elif manifest.exists() or journal.exists():
         raise RuntimeError("El lote ya existe; usa --resume tras confirmar acceso autorizado o un ID nuevo.")
-    manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
+    if not resume:
+        manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
     store = MongoStore(config)
     counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
               "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
@@ -77,7 +101,10 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         # Persist local recovery evidence before touching Mongo. Do not write
         # preliminary classification: the batch correlation is not finished.
         with journal.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
+            event = {"phase": phase, "record": record}
+            if record.get("listing_id_corrected_from_url"):
+                event["supersedes_listing_id"] = str(record.get("listing_id_original") or "")
+            handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         if phase != "final":
             detail_done += 1
             progress({"phase": "processing", "stage": "details", "done": detail_done,
@@ -110,31 +137,34 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         payload["operational_collection_hold"] = True
         payload["manual_review_required"] = True
         payload["mongo_write_executed"] = False
-        payload = store._sanitize_payload(payload)
+        # Keep verified local evidence in staging; compact only once inside
+        # upsert_listing. Premature compaction removed html_path, which the
+        # partial persistence gate requires, and discarded seller rail IDs.
+        from copy import deepcopy
+        store._sanitize_payload(deepcopy(payload))  # validate proposed Mongo document without altering raw staging
         store._yapo_identity_query(payload)
         staged_payloads.append(payload)
         counts["staged_candidates"] += 1
         if dry_run:
             counts["dry_run_candidates"] += 1
 
-    from .operational_classifier import TextAdjudicator
-    if use_ai:
-        config.deepseek_enabled = True
-        if ai_max_calls is not None:
-            config.deepseek_max_calls_per_session = int(ai_max_calls)
-        if ai_max_budget_usd is not None:
-            config.deepseek_max_budget_usd_per_session = float(ai_max_budget_usd)
-        if not 1 <= int(config.deepseek_max_calls_per_session) <= 187:
-            raise ValueError("IA requiere un límite explícito de 1 a 187 llamadas por sesión.")
-        if not 0 < float(config.deepseek_max_budget_usd_per_session) <= 3.74:
-            raise ValueError("IA requiere presupuesto explícito mayor a 0 y máximo USD 3,74.")
-        if not config.deepseek_api_key:
-            raise ValueError("La API de DeepSeek no está configurada.")
-    adjudicator = TextAdjudicator(config, on_update=progress) if use_ai else None
+    # V13 intentionally disables API and cache adjudication, including legacy
+    # UI flags. Operational search must not incur IA charges.
+    use_ai = False
+    config.deepseek_enabled = False
+    adjudicator = None
     # The checkpoint callback runs while run_search is still active, before it
     # has produced its final summary. Keep an empty summary available so early
     # progress events cannot fail with an unbound local.
     summary: dict[str, Any] = {}
+    event_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    event_dir = Path(getattr(config, "reports_dir", None) or out)
+    event_dir.mkdir(parents=True, exist_ok=True)
+    request_controller = ProxyRequestController(
+        min_interval_seconds=float(getattr(config, "yapo_proxy_min_interval_seconds", 5.0)),
+        max_in_flight=int(getattr(config, "yapo_proxy_max_in_flight", 1)),
+        event_log_path=event_dir / f"yapo_proxy_events_{batch}_{event_stamp}.jsonl",
+    )
     try:
         summary = run_search(
             search, config, include_existing=True, prioritize_new_with_control=False,
@@ -142,12 +172,21 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             fresh_detail_only=True, record_callback=checkpoint,
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
             operational_priority=True, adjudicator=adjudicator,
+            download_workers=workers,
+            request_controller=request_controller,
             **({"resume_records": recovered} if resume else {}),
+            **({"discovery_snapshot": recovery_snapshot} if recovery_snapshot else {}),
             **({"progress_callback": progress} if progress_callback else {}),
         )
     except Exception as exc:
         summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
                    "operational_error_type": type(exc).__name__}
+    finally:
+        # The outermost operational entrypoint owns cleanup even if a parser,
+        # callback, or downstream validation raises unexpectedly.
+        request_controller.close_http_sessions()
+    summary.setdefault("proxy_request_events_path", str(request_controller.event_log_path or ""))
+    summary.setdefault("proxy_request_telemetry", request_controller.snapshot())
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
     summary["resume_requested"] = resume
     summary["text_ia_enabled"] = use_ai
@@ -273,7 +312,13 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             persisted_ids = {str(value) for value in store.existing_listing_ids(unique_written_ids)}
             reconciliation["confirmed"] = len(set(unique_written_ids) & persisted_ids)
             reconciliation["missing"] = len(set(unique_written_ids) - persisted_ids)
-            reconciliation["status"] = "confirmed" if reconciliation["missing"] == 0 else "mismatch"
+            expected_rows = [row for row in staged_payloads if str(row.get("listing_id") or "") in persisted_ids]
+            classification_check = store.verify_operational_readback(expected_rows)
+            reconciliation["classification"] = classification_check
+            reconciliation["status"] = (
+                "confirmed" if reconciliation["missing"] == 0 and classification_check["status"] == "confirmed"
+                else "mismatch"
+            )
         except Exception as exc:
             reconciliation["status"] = "readback_error"
             reconciliation["error_type"] = type(exc).__name__
@@ -347,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
     parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
     parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
+    parser.add_argument("--workers", type=int, choices=[1], default=DEFAULT_DOWNLOAD_WORKERS,
+                        help="Descargas de fichas simultáneas; durante la validación se permite solo 1.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,
@@ -382,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         use_ai=args.use_ai,
         ai_max_calls=args.ai_max_calls,
         ai_max_budget_usd=args.ai_max_budget_usd,
+        workers=args.workers,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
     return 0 if summary.get("operational_complete") else 2

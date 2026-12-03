@@ -84,7 +84,7 @@ def test_profile_403_is_audited_and_stops_further_profile_requests(monkeypatch):
         {"listing_id": str(index), "seller_profile_id": str(10000 + index)}
         for index in range(1, 4)
     ]
-    config = SimpleNamespace(yapo_profile_max_profiles=12, flashproxy_proxy_url="configured")
+    config = SimpleNamespace(yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=12, flashproxy_proxy_url="configured")
 
     metrics = publisher_profile.enrich_batch_publisher_profiles(records, config, batch_id="profile-block-test")
 

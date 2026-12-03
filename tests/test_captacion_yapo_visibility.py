@@ -218,7 +218,8 @@ def test_list_count_sort_and_pagination_share_the_same_visibility_filter(monkeyp
         )
         pages.append(items)
         assert total == 71
-        assert all(item["listing_id"] not in {"33215751", "33215722", "33213261", "33216485", "33215229"} for item in items)
+
+    assert all(item["listing_id"] not in {"33215751", "33215722", "33213261", "33216485", "33215229"} for item in items)
     assert [len(items) for items in pages] == [10, 10, 1]
 
     filtered, filtered_total, _, _, _ = api_captacion.get_captacion_list(
@@ -241,6 +242,34 @@ def test_list_count_sort_and_pagination_share_the_same_visibility_filter(monkeyp
     )
     assert supervisor_total == 71
     assert len(supervisor_items) == 10
+
+
+def test_crm_can_filter_latest_yapo_classifier_without_overwriting_manual_state(monkeypatch):
+    database = mongomock.MongoClient().URLS
+    collection = database.propiedades_captacion
+    manual = _complete_yapo_doc("90040001", state="DUEÑO_PROBABLE")
+    manual["yapo_batch_classification"] = {"state": "INCIERTO", "batch_id": "latest"}
+    collection.insert_one(manual)
+    current = _complete_yapo_doc("90040002", state="INCIERTO")
+    current["yapo_batch_classification"] = {"state": "INCIERTO", "batch_id": "latest"}
+    collection.insert_one(current)
+    unrelated = _complete_yapo_doc("90040003", state="CORREDOR_SEGURO")
+    unrelated["origen"] = "toctoc"
+    unrelated["yapo_batch_classification"] = {"state": "INCIERTO", "batch_id": "latest"}
+    collection.insert_one(unrelated)
+    monkeypatch.setattr(api_captacion, "get_db", lambda: database)
+    _reset_list_caches()
+
+    items, total, *_ = api_captacion.get_captacion_list(
+        user_role="admin", page=1, limit=20, classification_filter="INCIERTO",
+    )
+
+    by_id = {str(item.get("listing_id")): item for item in items}
+    assert total == 2
+    assert set(by_id) == {"90040001", "90040002"}
+    assert by_id["90040001"]["classification_state"] == "DUEÑO_PROBABLE"
+    assert by_id["90040001"]["yapo_classifier_state"] == "INCIERTO"
+    assert by_id["90040001"]["is_yapo_classifier_incierto"] is True
 
 
 def test_kpi_query_builder_uses_visibility_predicate():

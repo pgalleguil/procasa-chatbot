@@ -9,7 +9,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 try:
     from .config import AppConfig
@@ -120,15 +120,27 @@ def _safe_proxy_record(proxy_url: str, index: int, env_user: str, env_pass: str)
         port_valid = False
     auth_present, auth_valid = _credentials_shape(parsed, env_user, env_pass)
     syntax_valid = parsed.scheme in DEFAULT_PORTS and bool(parsed.hostname) and port_valid and auth_valid
+    embedded_auth = parsed.username is not None and parsed.password is not None
+    separate_auth = bool(env_user and env_pass)
+    duplicate_credentials_match = None
+    if embedded_auth and separate_auth:
+        duplicate_credentials_match = (
+            unquote(parsed.username or "") == env_user
+            and unquote(parsed.password or "") == env_pass
+        )
     return {
         "proxy_index": index,
         "scheme": parsed.scheme or "missing",
+        "endpoint_host": (parsed.hostname or "").lower(),
+        "endpoint_port": port,
         "syntax_valid": syntax_valid,
         "host_present": bool(parsed.hostname),
         "port_explicit": port is not None,
         "port_valid": port_valid,
         "auth_present": auth_present,
         "auth_structure_valid": auth_valid,
+        "auth_source": "inline_uri" if embedded_auth else ("separate_env" if separate_auth else "none"),
+        "duplicate_credentials_match": duplicate_credentials_match,
         "dns": "not_checked",
         "tcp": "not_checked",
         "tls_to_proxy": "not_required" if parsed.scheme == "http" else "not_checked",
@@ -142,17 +154,24 @@ def _proxy_http_get(proxy_url: str, destination: str, timeout: float) -> int:
 
     session = requests.Session()
     session.trust_env = False
-    response = session.get(
-        destination,
-        proxies={"http": proxy_url, "https": proxy_url},
-        timeout=timeout,
-        allow_redirects=False,
-        stream=True,
-    )
+    response = None
     try:
+        response = session.get(
+            destination,
+            proxies={"http": proxy_url, "https": proxy_url},
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
         return int(response.status_code)
     finally:
-        response.close()
+        if response is not None:
+            close_response = getattr(response, "close", None)
+            if callable(close_response):
+                close_response()
+        close_session = getattr(session, "close", None)
+        if callable(close_session):
+            close_session()
 
 
 def diagnose_proxy(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import ipaddress
+import threading
 from dataclasses import dataclass
 from itertools import cycle
 from typing import Iterable
@@ -37,6 +38,7 @@ class ProxyManager:
                 cleaned.append(normalized)
         self._proxies = cleaned
         self._cycle = cycle(self._proxies) if self._proxies else None
+        self._cycle_lock = threading.Lock()
         self.provider = provider
 
     @classmethod
@@ -57,7 +59,8 @@ class ProxyManager:
     def next_proxy(self) -> ProxyChoice | None:
         if self._cycle is None:
             return None
-        return ProxyChoice(next(self._cycle), provider=self.provider)
+        with self._cycle_lock:
+            return ProxyChoice(next(self._cycle), provider=self.provider)
 
     @staticmethod
     def normalize_proxy_url(proxy_url: str) -> str:

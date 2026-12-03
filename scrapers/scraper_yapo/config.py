@@ -80,6 +80,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+        return value if value >= 0 else default
+    except ValueError:
+        return default
+
+
 def _flashproxy_endpoint_from_env() -> str:
     """Resolve explicit or legacy FlashProxy config without relabeling generic proxies."""
     explicit = os.getenv("FLASHPROXY_PROXY_URL", "").strip()
@@ -164,6 +175,15 @@ class AppConfig:
     uf_refresh_error: str = ""
     uf_auto_refresh_on_live: bool = True
     request_timeout_seconds: int = field(default_factory=lambda: _env_int("REQUEST_TIMEOUT_SECONDS", 25))
+    # These are independent from download-worker count. The defaults are local
+    # conservative guardrails, not evidence of provider/portal authorization.
+    yapo_proxy_min_interval_seconds: float = field(
+        default_factory=lambda: _env_float("YAPO_PROXY_MIN_INTERVAL_SECONDS", 5.0)
+    )
+    # Keep portal requests single-flight until the provider's authorized limit
+    # and a stable live canary are verified. Download worker count is separate.
+    yapo_proxy_max_in_flight: int = 1
+    yapo_local_parse_workers: int = 4
     user_agent: str = field(
         default_factory=lambda: os.getenv(
             "USER_AGENT",
@@ -178,6 +198,8 @@ class AppConfig:
     # Profile-history reads use this endpoint exclusively and never fall back
     # to generic proxy variables or a direct connection.
     flashproxy_proxy_url: str = field(default_factory=_flashproxy_endpoint_from_env)
+    # Optional remote profile enrichment: explicitly opt in; local HTML and Mongo history remain enabled.
+    yapo_profile_lookup_enabled: bool = field(default_factory=lambda: _env_bool("YAPO_PROFILE_LOOKUP_ENABLED", False))
     yapo_profile_max_profiles: int = field(default_factory=lambda: _env_int("YAPO_PROFILE_MAX_PROFILES", 12))
     yapo_profile_max_pages: int = field(default_factory=lambda: _env_int("YAPO_PROFILE_MAX_PAGES", 3))
     extra_headers_raw: str = field(default_factory=lambda: os.getenv("EXTRA_HEADERS_JSON", "").strip())

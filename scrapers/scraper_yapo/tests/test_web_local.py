@@ -63,22 +63,23 @@ def request(**updates):
 
 
 def test_web_builds_exact_cli_and_scope_without_arbitrary_commands(tmp_path):
-    search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd = parse_request(request())
+    search, batch, resume, dry, use_ai, ai_max_calls, ai_max_budget_usd, workers = parse_request(request())
     cmd = build_command(search, batch, resume, dry, tmp_path / "stop", use_ai=use_ai,
-                        ai_max_calls=ai_max_calls, ai_max_budget_usd=ai_max_budget_usd)
+                        ai_max_calls=ai_max_calls, ai_max_budget_usd=ai_max_budget_usd, workers=workers)
     assert cmd.count("--comuna") == 2
     assert "--dry-run" in cmd and "--progress-json" in cmd
     assert "--max-pages" not in cmd and "--max-listings" not in cmd
     assert json.loads(cmd[cmd.index("--detail-filters-json")+1]) == {"bathrooms": ["2", None]}
     assert scope_key(search)["detail_filters"] == {"bathrooms": ["2", None]}
     assert not resume
+    assert workers == 1 and cmd[cmd.index("--workers") + 1] == "1"
 
 
 def test_web_ai_requires_explicit_bounded_budget(tmp_path):
     body = request(use_ai=True, ai_max_calls=187, ai_max_budget_usd=3.74)
-    search, batch, resume, dry, use_ai, calls, budget = parse_request(body)
+    search, batch, resume, dry, use_ai, calls, budget, workers = parse_request(body)
     cmd = build_command(search, batch, resume, dry, tmp_path / "stop", use_ai=use_ai,
-                        ai_max_calls=calls, ai_max_budget_usd=budget)
+                        ai_max_calls=calls, ai_max_budget_usd=budget, workers=workers)
     assert "--use-ai" in cmd and cmd[cmd.index("--ai-max-calls") + 1] == "187"
     assert cmd[cmd.index("--ai-max-budget-usd") + 1] == "3.74"
     for bad in (request(use_ai=True, ai_max_calls=0, ai_max_budget_usd=0),
@@ -102,4 +103,28 @@ def test_web_source_assets_exist_and_have_no_external_script():
     ui = Path(__file__).resolve().parents[1] / "web_ui"
     html = (ui / "index.html").read_text(encoding="utf-8")
     assert "__LOCAL_TOKEN__" in html and 'src="/app.js"' in html
+    assert 'id="workers"' in html and "workers:Number" in (ui / "app.js").read_text(encoding="utf-8")
+    assert '<option value="1" selected>1 · Conservador</option>' in html
+    assert 'workers:Number($("workers").value||1)' in (ui / "app.js").read_text(encoding="utf-8")
+    assert '$("workers").value="1"' in (ui / "app.js").read_text(encoding="utf-8")
     assert "https://" not in html and (ui / "app.css").is_file()
+
+
+def test_web_keeps_single_download_worker_by_default_and_in_command(tmp_path):
+    workers = 1
+    search, batch, resume, dry, use_ai, calls, budget, parsed_workers = parse_request(request(workers=workers))
+    assert parsed_workers == workers
+    cmd = build_command(search, batch, resume, dry, tmp_path / "stop", workers=parsed_workers)
+    assert cmd[cmd.index("--workers") + 1] == str(workers)
+
+
+@pytest.mark.parametrize("workers", [2, 3, 4])
+def test_web_rejects_increased_download_workers_until_limits_are_verified(workers):
+    with pytest.raises(ValueError, match="fijada temporalmente"):
+        parse_request(request(workers=workers))
+
+
+@pytest.mark.parametrize("workers", [0, 5, -1, 1.0, True, "2"])
+def test_web_rejects_invalid_worker_limits(workers):
+    with pytest.raises(ValueError):
+        parse_request(request(workers=workers))

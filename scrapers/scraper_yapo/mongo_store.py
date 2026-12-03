@@ -42,6 +42,30 @@ _YAPO_COMPACT_DROP_FIELDS = {
 }
 
 
+def _publisher_history_summary(history: Any) -> dict[str, Any]:
+    rows = history if isinstance(history, list) else []
+
+    def unique_values(primary: str, alternate: str | None = None, *, limit: int | None = None) -> list[str]:
+        values = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            value = row.get(primary) or (row.get(alternate) if alternate else None)
+            normalized = str(value or "").strip()
+            if normalized:
+                values.add(normalized)
+        ordered = sorted(values)
+        return ordered[:limit] if limit is not None else ordered
+
+    return {
+        "observed_records": len(rows),
+        "distinct_listing_ids": len(unique_values("listing_id")),
+        "communes": unique_values("comuna", limit=30),
+        "operations": unique_values("operation", "operacion"),
+        "property_types": unique_values("property_type", "tipo_propiedad"),
+    }
+
+
 def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
     """Keep CRM-facing fields and evidence; remove parser duplicates and cache artifacts."""
     payload = dict(record)
@@ -55,29 +79,68 @@ def compact_yapo_payload(record: dict[str, Any]) -> dict[str, Any]:
                 "seller_profile_id", "status", "reason", "observed_listing_count", "distinct_listing_count",
                 "profile_enumeration_complete", "profile_observed_at", "local_batch_distinct_listing_count",
                 "observed_communes", "observed_operations", "observed_property_types",
+                "enumeration_scope",
             ) if key in context
         }
     history = payload.get("publisher_history") or details.get("publisher_history")
     if isinstance(history, list) and history:
-        payload["publisher_history_summary"] = {
-            "observed_records": len(history),
-            "distinct_listing_ids": len({str(row.get("listing_id") or "") for row in history if isinstance(row, dict) and row.get("listing_id")}),
-            "communes": sorted({str(row.get("comuna") or "") for row in history if isinstance(row, dict) and row.get("comuna")})[:30],
-            "operations": sorted({str(row.get("operation") or row.get("operacion") or "") for row in history if isinstance(row, dict) and (row.get("operation") or row.get("operacion"))}),
-            "property_types": sorted({str(row.get("property_type") or row.get("tipo_propiedad") or "") for row in history if isinstance(row, dict) and (row.get("property_type") or row.get("tipo_propiedad"))}),
-        }
+        payload["publisher_history_summary"] = _publisher_history_summary(history)
     more_ads = payload.get("publisher_more_ads") or details.get("publisher_more_ads")
+    nested_ads = details.get("publisher_more_ads")
+    if isinstance(nested_ads, dict) and (not isinstance(more_ads, dict) or not more_ads.get("real_estate_listing_ids")):
+        if str(nested_ads.get("publisher_profile_id") or "") and str(nested_ads.get("publisher_profile_id")) == str(payload.get("seller_profile_id") or details.get("seller_profile_id") or ""):
+            more_ads = nested_ads
     if isinstance(more_ads, dict):
         ids = more_ads.get("real_estate_listing_ids") or more_ads.get("listing_ids") or []
         payload["publisher_more_ads"] = {
             key: more_ads[key] for key in ("status", "publisher_name", "observed_listing_count", "profile_url") if key in more_ads
         }
-        payload["publisher_more_ads"]["real_estate_listing_count"] = len(set(str(value) for value in ids if value))
+        # Preserve compact, auditable attribution, not just the count.
+        # Otherwise a Mongo-only replay cannot distinguish the seller rail
+        # from unrelated suggestions and may silently revert to INCIERTO.
+        payload["publisher_more_ads"].update({
+            key: more_ads[key] for key in ("publisher_profile_id", "heading_text", "source")
+            if key in more_ads
+        })
+        verified_ids = sorted({str(value) for value in more_ads.get("real_estate_listing_ids", [])
+                               if str(value).isdigit()})
+        attributed_ids = {str(value) for value in more_ads.get("listing_ids", [])
+                          if str(value).isdigit()}
+        verified_ids = [value for value in verified_ids if value in attributed_ids]
+        if verified_ids:
+            payload["publisher_more_ads"]["listing_ids"] = verified_ids
+            payload["publisher_more_ads"]["real_estate_listing_ids"] = verified_ids
+        cards = [card for card in more_ads.get("real_estate_listing_cards", [])
+                 if isinstance(card, dict) and str(card.get("listing_id") or "") in verified_ids]
+        if cards:
+            payload["publisher_more_ads"]["real_estate_listing_cards"] = [
+                {key: card[key] for key in ("listing_id", "title", "comuna", "comuna_slug", "direccion_exacta", "url", "card_text", "operation", "property_type", "precio_uf", "precio_clp", "dormitorios", "banos", "m2_construidos", "m2_totales") if key in card}
+                for card in cards
+            ]
+        # A legacy count is useful for audit only; it is not a list of verified IDs.
+        old_count = more_ads.get("real_estate_listing_count")
+        payload["publisher_more_ads"]["real_estate_listing_count"] = (
+            len(set(str(value) for value in ids if value)) if ids
+            else old_count if isinstance(old_count, int) and old_count >= 0 else 0
+        )
     provenance = payload.get("publisher_field_provenance") or details.get("publisher_field_provenance")
     if isinstance(provenance, dict):
-        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "listing_advertiser") if key in provenance}
+        keep = {key: provenance[key] for key in ("publicador_visible", "seller_name", "seller_jsonld_name", "contact_name", "contact_logo_alt", "listing_advertiser") if key in provenance}
         if keep:
             payload["publisher_field_provenance"] = keep
+    # Retain the full verified description when compacting nested parser details.
+    # Never replace it with a summary or silently choose a shorter copy.
+    candidates = [str(source.get(key) or "") for source in (payload, details)
+                  for key in ("description", "descripcion") if source.get(key)]
+    if candidates:
+        full = max(candidates, key=len)
+        mismatch = any(value != full for value in candidates)
+        payload["description"] = payload["descripcion"] = full
+        payload["descripcion_len"] = len(full)
+        payload["body_text_len"] = len(full)
+        payload["descripcion_is_truncated"] = bool(payload.get("descripcion_is_truncated") or details.get("descripcion_is_truncated") or mismatch)
+        if mismatch:
+            payload["description_truncation_reason"] = "description_copy_mismatch"
     for key in _YAPO_COMPACT_DROP_FIELDS:
         payload.pop(key, None)
     classification = payload.get("classification") if isinstance(payload.get("classification"), dict) else {}
@@ -178,6 +241,9 @@ class MongoStore:
             "title": 1, "comuna": 1, "comuna_slug": 1, "operation": 1,
             "operacion": 1, "property_type": 1, "tipo_propiedad": 1,
             "direccion_exacta": 1, "processed_at": 1, "html_validation_status": 1,
+            "availability_status": 1, "availability_checked_at": 1,
+            "precio_uf": 1, "precio_clp": 1, "dormitorios": 1, "banos": 1,
+            "m2_construidos": 1, "m2_totales": 1,
             "source_portal": 1, "origen": 1,
         }
         for offset in range(0, len(ids), 100):
@@ -213,6 +279,7 @@ class MongoStore:
                     "property_type": str(doc.get("property_type") or doc.get("tipo_propiedad") or ""),
                     "direccion_exacta": str(doc.get("direccion_exacta") or ""),
                     "observed_at": observed.isoformat(),
+                    **{key: doc[key] for key in ("availability_status", "availability_checked_at", "precio_uf", "precio_clp", "dormitorios", "banos", "m2_construidos", "m2_totales") if key in doc},
                 })
         return result
 
@@ -235,6 +302,31 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
+        is_new_activity_snapshot = (classification.get("classifier_version") == "yapo-operational-v18-distinct-property-activity"
+                                    and isinstance(classification.get("property_activity_audit"), dict))
+        if yapo_state and (is_new_activity_snapshot or not isinstance(payload.get("yapo_batch_classification"), dict)):
+            evidence = classification.get("evidence") or []
+            if isinstance(evidence, str):
+                evidence = [evidence]
+            payload["yapo_batch_classification"] = {
+                "state": yapo_state,
+                "classification_filter": classification.get("classification_filter") or payload.get("classification_filter") or "",
+                "reason": classification.get("reason") or classification.get("classification_reason") or "",
+                "evidence": evidence[:8] if isinstance(evidence, list) else [],
+                "source": classification.get("source") or "",
+                "classifier_version": classification.get("classifier_version") or classification.get("version") or "",
+                "confidence": classification.get("confidence"),
+                "batch_id": payload.get("batch_id") or payload.get("run_id") or "",
+                "classified_at": classification.get("classified_at") or payload.get("processed_at") or payload.get("updated_at"),
+            }
+            if is_new_activity_snapshot:
+                payload["yapo_batch_classification"].update({
+                    "property_activity_audit": classification["property_activity_audit"],
+                    "decisive_listing_ids": classification.get("decisive_listing_ids") or [],
+                    "decisive_ads_source": classification.get("decisive_ads_source") or "",
+                    "classification_rule_ids": classification.get("classification_rule_ids") or [],
+                    "distinct_property_metadata_incomplete": bool(classification.get("distinct_property_metadata_incomplete")),
+                })
         try:
             from .classification_pipeline import CLASSIFIER_VERSION
         except ImportError:  # direct script execution
@@ -388,28 +480,109 @@ class MongoStore:
             or source.startswith(("manual_", "crm_manual_", "human_review_"))
         )
 
-    def upsert_listing(self, record: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _has_manual_audit_evidence(document: dict[str, Any]) -> bool:
+        classification = document.get("classification") if isinstance(document.get("classification"), dict) else {}
+        return bool(
+            document.get("manual_review")
+            or document.get("manual_review_batches")
+            or document.get("manual_audit_observations")
+            or classification.get("manual_review")
+        )
+
+    def upsert_listing(self, record: dict[str, Any], *, compact_legacy_yapo: bool = False) -> dict[str, Any]:
+        """Upsert a listing while preserving CRM fields and existing parser data.
+
+        The legacy compaction flag remains accepted for compatibility, but this
+        method never issues `$unset`; callers can replace fields with `$set`,
+        while existing data remains available for audit and recovery.
+        """
         collection = self.collection()
         url = record.get("url") or record.get("source_url")
         if not url:
             raise ValueError("El registro no contiene URL.")
+        if compact_legacy_yapo and not self.normalize_listing_url(str(url)):
+            raise ValueError("La compactación solo admite anuncios Yapo identificados por URL.")
         payload = self._sanitize_payload(record)
         query = self._yapo_identity_query({**record, "url": url})
-        existing = collection.find_one(query, {
+        projection = {
             "_id": 1, "created_at": 1, "classification": 1,
             "fecha_publicacion": 1, "fecha_actualizacion": 1,
             "contact_phone": 1, "contact_email": 1, "manual_review": 1,
             "contact_whatsapp_url": 1, "manual_review_required": 1,
-        })
+            "manual_review_batches": 1, "manual_audit_observations": 1,
+            "images": 1, "image_urls": 1, "main_image_url": 1,
+            "publicador": 1, "vendedor_nombre": 1, "whatsapp_phone": 1,
+            "telefono": 1, "email": 1, "vendedor_email": 1,
+        }
+        if compact_legacy_yapo:
+            projection.update({
+                "details.publicador": 1, "details.contact_phone": 1,
+                "details.whatsapp_phone": 1, "details.telefono": 1, "details.phone": 1,
+                "details.contact_email": 1, "details.email": 1,
+                "details.vendedor_email": 1, "details.vendedor_nombre": 1,
+                "details.contact_whatsapp_url": 1, "details.whatsapp_url": 1,
+                "publisher_history": 1, "details.publisher_history": 1,
+                "publisher_history_summary": 1,
+                "publisher_profile_context": 1, "details.publisher_profile_context": 1,
+                "publisher_more_ads": 1, "details.publisher_more_ads": 1,
+                "publisher_field_provenance": 1, "details.publisher_field_provenance": 1,
+            })
+        existing = collection.find_one(query, projection)
+        protected_existing_contact_fields: set[str] = set()
+        promoted_nested_fields: set[str] = set()
         protected = {
             "_id", "created_at", "gestion", "asignacion", "asignaciones", "executive_assignments",
             "assigned_to", "assigned_executive", "historial_gestion", "management_history",
             "captacion_management_events", "captacion_management_date", "manual_review",
+            "manual_review_required",
             "telefono_normalizado", "phone_identity",
             "phone_identity_decision", "captacion_priority", "captacion_probability_sort",
             "captacion_comuna_sort", "captacion_price_sort", "captacion_sort_date",
         }
         if existing:
+            if compact_legacy_yapo:
+                old_details = existing.get("details") if isinstance(existing.get("details"), dict) else {}
+                if not payload.get("publisher_history_summary"):
+                    old_history = existing.get("publisher_history") or old_details.get("publisher_history")
+                    old_summary = existing.get("publisher_history_summary")
+                    if isinstance(old_summary, dict):
+                        payload["publisher_history_summary"] = old_summary
+                    elif isinstance(old_history, list):
+                        payload["publisher_history_summary"] = _publisher_history_summary(old_history)
+                for field in ("publisher_profile_context", "publisher_more_ads", "publisher_field_provenance"):
+                    if not payload.get(field):
+                        old_value = existing.get(field) or old_details.get(field)
+                        if isinstance(old_value, dict):
+                            payload[field] = old_value
+                nested_manual_fields = {
+                    "publicador": ("publicador",),
+                    "vendedor_nombre": ("vendedor_nombre",),
+                    "contact_phone": ("contact_phone", "telefono", "phone", "whatsapp_phone"),
+                    "whatsapp_phone": ("whatsapp_phone",),
+                    "telefono": ("telefono", "contact_phone"),
+                    "contact_email": ("contact_email", "email", "vendedor_email"),
+                    "email": ("email", "contact_email"),
+                    "vendedor_email": ("vendedor_email", "email", "contact_email"),
+                    "contact_whatsapp_url": ("contact_whatsapp_url", "whatsapp_url"),
+                }
+                for target, nested_keys in nested_manual_fields.items():
+                    root_value = existing.get(target)
+                    if root_value not in (None, "", [], {}):
+                        payload[target] = root_value
+                        protected_existing_contact_fields.add(target)
+                        continue
+                    old_value = next((old_details.get(key) for key in nested_keys
+                                      if old_details.get(key) not in (None, "", [], {})), None)
+                    if old_value is not None:
+                        payload[target] = old_value
+                        promoted_nested_fields.add(target)
+                for field in ("publicador", "vendedor_nombre", "contact_phone", "contact_email",
+                              "contact_whatsapp_url", "whatsapp_phone", "telefono", "email", "vendedor_email"):
+                    if field not in promoted_nested_fields and existing.get(field) not in (None, "", [], {}):
+                        payload[field] = existing[field]
+                        protected_existing_contact_fields.add(field)
+            protected.update(protected_existing_contact_fields)
             protected |= {key for key in payload if key.startswith(("gestion_", "asignacion_", "executive_", "crm_"))}
             if self._human_confirmed_classification(existing.get("classification"), existing):
                 preserved_classification = dict(existing.get("classification") or {})
@@ -427,6 +600,27 @@ class MongoStore:
                     "classification_filter", "commercial_route",
                     "review_priority", "classification_evidence", "classification_debug",
                 })
+            if self._has_manual_audit_evidence(existing):
+                protected.update({
+                    "classification", "classification_filter", "commercial_route",
+                    "review_priority", "classification_evidence", "classification_debug",
+                })
+            if "classification" in protected and "images" in payload:
+                existing_state = str((existing.get("classification") or {}).get("state") or "").upper()
+                batch_state = str((payload.get("yapo_batch_classification") or {}).get("state") or "").upper()
+                visible_state = existing_state if existing_state else batch_state
+                if visible_state == "INCIERTO":
+                    photos = (payload.get("images") or record.get("images") or record.get("image_urls")
+                              or existing.get("images") or existing.get("image_urls")
+                              or existing.get("main_image_url") or [])
+                    if isinstance(photos, str):
+                        photos = [photos]
+                    first = photos[0] if isinstance(photos, list) and photos else ""
+                    if isinstance(first, dict):
+                        first = next((first.get(key) for key in ("url", "src", "image_url") if first.get(key)), "")
+                    payload["images"] = [first] if isinstance(first, str) and first.startswith("https://") else []
+                else:
+                    payload["images"] = []
             for date_field in ("fecha_publicacion", "fecha_actualizacion"):
                 if existing.get(date_field) and not payload.get(date_field):
                     protected.update({
@@ -439,7 +633,8 @@ class MongoStore:
                     prefix = key.removesuffix("_url")
                     protected.update({prefix + "_available", prefix + "_data_available"})
             update = {key: value for key, value in payload.items() if key not in protected}
-            result = collection.update_one(query, {"$set": update})
+            update_doc: dict[str, Any] = {"$set": update}
+            result = collection.update_one(query, update_doc)
         else:
             insert_only = {key: value for key, value in payload.items() if key in {
                 "schema_version", "run_id", "batch_id", "source", "source_portal", "origen",
@@ -469,6 +664,71 @@ class MongoStore:
             for doc in self.collection().find(query, {"listing_id": 1, "_id": 0})
         }
 
+    def verify_operational_readback(self, expected_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Check the stored decision, not merely existence of a listing ID.
+
+        Manual decisions are deliberately retained and reported separately.
+        A preserved override or inconsistent CRM-facing state is not a successful
+        automatic classification reconciliation.
+        """
+        expected = {str(row.get("listing_id") or ""): row for row in expected_rows}
+        alternatives = list(expected)
+        alternatives.extend(int(value) for value in expected if value.isdigit())
+        actual = {}
+        duplicates = set()
+        if expected:
+            query = {"$and": [
+                {"listing_id": {"$in": alternatives}}, self._yapo_portal_query()
+            ]}
+            projection = {"listing_id": 1, "batch_id": 1, "classification": 1,
+                          "classification_filter": 1, "commercial_route": 1,
+                          "operational_collection_hold": 1, "assignment_ready": 1,
+                          "exclude_from_assignment": 1, "manual_review": 1}
+            for row in self.collection().find(query, projection):
+                ident = str(row.get("listing_id") or "")
+                if ident in actual:
+                    duplicates.add(ident)
+                actual[ident] = row
+        mismatches = []
+        manual_preserved = []
+        confirmed = 0
+        canonical = {"CORREDOR_SEGURO": "BROKER_CONFIRMED", "CORREDOR_PROBABLE": "BROKER_PROBABLE",
+                     "DUEÑO_PROBABLE": "OWNER_PROBABLE", "DUEÑO_SEGURO": "OWNER_CONFIRMED",
+                     "INCIERTO": "UNCERTAIN"}
+        for ident, row in expected.items():
+            observed = actual.get(ident)
+            desired = row.get("classification") or {}
+            if not observed or ident in duplicates:
+                mismatches.append({"listing_id": ident, "reason": "duplicate" if ident in duplicates else "missing"})
+                continue
+            cls = observed.get("classification") or {}
+            if self._human_confirmed_classification(cls, observed):
+                manual_preserved.append(ident)
+                continue
+            fields = []
+            for field in ("state", "classification_filter", "classifier_version"):
+                if not desired.get(field) or cls.get(field) != desired.get(field):
+                    fields.append("classification." + field)
+            if observed.get("classification_filter") != desired.get("classification_filter"):
+                fields.append("classification_filter")
+            if cls.get("effective_state") != desired.get("state"):
+                fields.append("classification.effective_state")
+            if cls.get("final") != canonical.get(desired.get("state")):
+                fields.append("classification.final")
+            if observed.get("commercial_route") != desired.get("commercial_route"):
+                fields.append("commercial_route")
+            if observed.get("batch_id") != row.get("batch_id"):
+                fields.append("batch_id")
+            if observed.get("operational_collection_hold") is not True or observed.get("assignment_ready") is not False or observed.get("exclude_from_assignment") is not True:
+                fields.append("assignment_hold")
+            if fields:
+                mismatches.append({"listing_id": ident, "fields": fields})
+            else:
+                confirmed += 1
+        return {"status": "confirmed" if not mismatches and not manual_preserved else "mismatch",
+                "requested": len(expected), "confirmed": confirmed,
+                "mismatches": mismatches, "manual_preserved": manual_preserved}
+
     @staticmethod
     def normalize_listing_url(url: str) -> str:
         value = str(url or "").strip()
@@ -486,7 +746,7 @@ class MongoStore:
 
     @staticmethod
     def _listing_id_from_url(url: str) -> str:
-        match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+        match = re.search(r"/(\d{6,})/?$", urlparse(url).path)
         return match.group(1) if match else ""
 
     def existing_listing_urls(self, listing_urls: list[str]) -> set[str]:

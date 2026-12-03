@@ -155,6 +155,7 @@ def parse_publisher_profile_page(
             "listing_id": listing_id,
             "url": href.split("#", 1)[0],
             "title": title,
+            "card_text": card_text,
             "comuna": location,
             "operation": operation,
             "property_type": property_type,
@@ -370,7 +371,8 @@ def enrich_batch_publisher_profiles(
         profile_id = str(record.get("seller_profile_id") or "").strip()
         if profile_id:
             groups[profile_id].append(index)
-    maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50))
+    lookup_enabled = bool(getattr(config, "yapo_profile_lookup_enabled", False))
+    maximum = max(0, min(int(getattr(config, "yapo_profile_max_profiles", 12) or 0), 50)) if lookup_enabled else 0
     # Resolve ambiguous commercial identities before spending the limited
     # profile budget on advertisers already classified with strong evidence.
     def profile_priority(profile_id: str) -> tuple[int, int, int, str]:
@@ -387,9 +389,14 @@ def enrich_batch_publisher_profiles(
 
     resolved_identity = set()
     if skip_known_identity:
-        from .operational_classifier import identity_gate
+        from .operational_classifier import identity_gate, multiple_ads_gate
+        def already_decisive(i):
+            record = records[i]
+            row = {**(record.get("details") or {}),
+                   **{k: v for k, v in record.items() if k != "details" and v not in (None, "", [], {})}}
+            return bool(identity_gate(row) or multiple_ads_gate(row)[0])
         for profile_id, indexes in groups.items():
-            if all(identity_gate({**(records[i].get("details") or {}), **{k: v for k, v in records[i].items() if k != "details" and v not in (None, "", [], {})}}) for i in indexes):
+            if all(already_decisive(i) for i in indexes):
                 resolved_identity.add(profile_id)
     ordered = sorted(set(groups) - resolved_identity, key=profile_priority)
     cache: dict[str, dict[str, Any]] = {}
@@ -452,7 +459,8 @@ def enrich_batch_publisher_profiles(
                 "local_batch_scope": "current_search_batch",
                 "profile_enumeration_complete": False,
                 "profile_status": "NO_VERIFICADO",
-                "profile_reason": "profile_request_limit_reached" if profile_id not in cache else "profile_not_observed",
+                "profile_reason": ("profile_lookup_disabled" if not lookup_enabled else
+                                   "profile_request_limit_reached" if profile_id not in cache else "profile_not_observed"),
             }
             if remote is not None:
                 local_context.update(remote)
@@ -466,6 +474,8 @@ def enrich_batch_publisher_profiles(
             if isinstance(record.get("details"), dict):
                 record["details"]["publisher_profile_context"] = dict(record["publisher_profile_context"])
     return {
+        "mode": "enabled" if lookup_enabled else "disabled_by_default",
+        "profile_lookup_enabled": lookup_enabled,
         "distinct_seller_profile_ids": len(groups),
         "profiles_skipped_decisive_identity": len(resolved_identity),
         "profile_requests_attempted": attempted,

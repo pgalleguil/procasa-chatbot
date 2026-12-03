@@ -3,6 +3,106 @@ import unicodedata
 from typing import Any
 from urllib.parse import urlparse
 
+# Surface values have a different contract from prices. In particular 130.000
+# may be a portal decimal representation; do not blindly multiply by 1000.
+def _area_number(value):
+    match = re.search(r"(?<![\d.,])\d+(?:[.,]\d+)*", str(value or ""))
+    if not match:
+        return None
+    token = match.group()
+    if "," in token and "." in token:
+        decimal = "," if token.rfind(",") > token.rfind(".") else "."
+        token = token.replace("." if decimal == "," else ",", "").replace(decimal, ".")
+    elif token.count(".") > 1 or token.count(",") > 1:
+        token = token.replace(".", "").replace(",", "")
+    else:
+        token = token.replace(",", ".")
+    try:
+        value = float(token)
+        return value if value > 0 else None
+    except ValueError:
+        return None
+
+
+def reconcile_surfaces(parsed):
+    """Keep explicitly labelled built/land areas separate, and preserve conflicts."""
+    from html import unescape
+    attrs = parsed.get("attributes") or {}
+    def norm(value):
+        value = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode().lower()
+        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", value)).strip()
+    aliases = {
+        "built": {"superficie construida", "superficie construida util", "area construida", "m2 construido", "m2 construidos", "superficie de construccion"},
+        "total": {"superficie total", "area total", "superficie terreno", "superficie del terreno", "area del terreno", "terreno", "m2 total", "m2 totales"},
+        "usable": {"superficie util", "area util", "util"},
+    }
+    evidence = {"built": [], "total": [], "usable": []}
+    for label, value in attrs.items():
+        for kind, names in aliases.items():
+            if norm(label) in names:
+                number = _area_number(value)
+                if number is not None:
+                    evidence[kind].append({"value": number, "source": "listing_attribute:" + norm(label)})
+    raw = unescape(str(parsed.get("description") or parsed.get("descripcion") or ""))
+    text = unicodedata.normalize("NFKD", re.sub(r"<[^>]*>", " ", raw)).encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"[^a-z0-9.,]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    units = r"(?:m2|mt2|mts2|m\s*2|metros cuadrados)"
+    number = r"(\d+(?:[.,]\d+)*)"
+    labels = {"built": r"(?:superficie\s+construida(?:\s*(?:\([^)]*\)|util|habitable))?|construccion|construidos?|construidas?)",
+              "total": r"(?:superficie\s+total(?:\s+del?\s+terreno)?|superficie\s+(?:del?|de)\s+terreno|terreno(?:\s+total)?|totales)",
+              "usable": r"(?:superficie\s+util|utiles)"}
+    # m2 -> explicit label, or label -> m2. No unlabelled m2 guesses.
+    for kind, label in labels.items():
+        for pattern in (
+            rf"(?<![\d.,]){number}\s*{units}\s+(?:de\s+)?{label}\b",
+            rf"\b{label}\s*(?:de|:)?\s*{number}\s*{units}\b",
+        ):
+            for m in re.finditer(pattern, text):
+                value = _area_number(m.group(1))
+                item = {"value": value, "source": "description_explicit_area"}
+                if value is not None and item not in evidence[kind]:
+                    evidence[kind].append(item)
+    issues = []
+    def resolve(kind):
+        candidates = evidence[kind]
+        stated = {x["value"] for x in candidates if x["source"] == "description_explicit_area"}
+        structured = {x["value"] for x in candidates if x["source"].startswith("listing_attribute:")}
+        if len(stated) == 1 and len(structured) == 1:
+            stated_value, structured_value = next(iter(stated)), next(iter(structured))
+            if abs(stated_value - structured_value) <= max(stated_value, structured_value) * .015:
+                return stated_value
+        # A single explicit value can clarify a mislabeled portal attribute,
+        # but a conflicting value is held for review, not silently overwritten.
+        if len(stated) > 1 or len(structured) > 1 or (stated and structured and stated != structured):
+            issues.append("surface_" + kind + "_conflict")
+            return None
+        values = stated or structured
+        return next(iter(values)) if len(values) == 1 else None
+    built, total, usable = resolve("built"), resolve("total"), resolve("usable")
+    explicit_built = {x["value"] for x in evidence["built"] if x["source"] == "description_explicit_area"}
+    explicit_total = {x["value"] for x in evidence["total"] if x["source"] == "description_explicit_area"}
+    structured_built = {x["value"] for x in evidence["built"] if x["source"].startswith("listing_attribute:")}
+    # Some Yapo cards copy the land area into the built-area attribute. When
+    # the complete description labels both surfaces and the portal's built
+    # value exactly equals the stated land area, trust the two explicit labels
+    # while preserving a traceable mismatch flag.
+    if len(explicit_built) == len(explicit_total) == len(structured_built) == 1:
+        stated_built, stated_total, portal_built = next(iter(explicit_built)), next(iter(explicit_total)), next(iter(structured_built))
+        if stated_built != stated_total and portal_built == stated_total:
+            built, total = stated_built, stated_total
+            issues.append("surface_built_portal_value_matches_explicit_total")
+    parsed.update(m2_construidos=built, m2_totales=total,
+                  superficie_total=total, superficie_util=usable,
+                  surface_evidence=evidence, surface_validation_issues=issues)
+    # For an ordinary house, flag a huge value rather than assuming it is
+    # a decimal error. Large plots are allowed; no global land-area ceiling.
+    if parsed.get("tipo_propiedad") == "casa" and built is not None and built > 10000:
+        parsed["m2_construidos"] = None
+        issues.append("house_built_area_implausible")
+    return parsed
+
+
 def _enrich_property_fields(parsed: dict[str, Any], url: str, uf_valor_clp: float, uf_fecha: str) -> dict[str, Any]:
     # URL extraction
     parsed["listing_id"] = ""
@@ -89,8 +189,7 @@ def _enrich_property_fields(parsed: dict[str, Any], url: str, uf_valor_clp: floa
     parsed["dormitorios"] = parse_int(get_attr("dormitorio", "habitación", "habitacion"))
     parsed["banos"] = parse_int(get_attr("baño", "bano"))
     parsed["estacionamientos"] = parse_int(get_attr("estacionamiento"))
-    parsed["m2_construidos"] = parse_float(get_attr("superficie construida", "m2 construido", "m² construido", "útil", "área construida", "área útil"))
-    parsed["m2_totales"] = parse_float(get_attr("superficie total", "m2 total", "m² total", "terreno", "área total"))
+    reconcile_surfaces(parsed)
     parsed["gastos_comunes"] = parse_int(get_attr("gasto común", "gastos comunes"))
     parsed["direccion_exacta"] = get_attr("dirección", "direccion exact")
 

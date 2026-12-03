@@ -52,6 +52,9 @@ def test_no_beautifulsoup_fallback_keeps_entire_heading(monkeypatch):
     assert result["title"] == title.strip()
     assert len(result["title"]) > 120
     assert "Texto íntegro." in result["description"]
+    assert result["descripcion_source"] == "html_paragraph_fallback"
+    assert result["descripcion_is_truncated"] is True
+    assert result["description_truncation_reason"] == "parser_unavailable"
 
 
 def test_publisher_more_ads_extraction_excludes_similar_cards_and_current_listing():

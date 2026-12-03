@@ -1,4 +1,4 @@
-"""PROCASA operational routing: publisher identity -> ads -> text/IA.
+"""PROCASA operational routing: publisher identity -> ads -> deterministic text.
 
 The secure broker label is an operational exclusion from owner capture, not
 a claim of legally verified occupation. Preserve old evidence separately.
@@ -16,13 +16,18 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v11-identity-first"
+VERSION = "yapo-operational-v18-distinct-property-activity"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
-TEXT = "3_TITLE_DESCRIPTION_IA"
+TEXT = "3_TITLE_DESCRIPTION_RULES"
 TERMS = {"propiedad", "propiedades", "inmobiliaria", "inmobiliarias",
          "inmobiliario", "inmobiliarios", "corredor", "corredora", "corredores",
          "corretaje", "broker", "brokers", "casa", "casas", "realty"}
+# Distinctive real-estate markers remain informative when glued to a
+# commercial brand (e.g. MarcaPropiedades). Do not use broad substrings
+# such as "casa" or "propiedad" inside arbitrary personal names.
+COMPOUND_TERMS = {"propiedades", "inmobiliaria", "inmobiliarias",
+                  "inmobiliario", "inmobiliarios", "corretaje", "realestate"}
 OWNER_CODES = {"OWNER_FIRST_PERSON_EXPLICIT", "OWNER_FIRST_PERSON_POSSESSION"}
 BROKER_CODES = {"EXPLICIT_COMMERCIAL_IDENTITY", "COMMISSION_OR_BROKERAGE_FEES", "COMMERCIAL_DESCRIPTION"}
 
@@ -33,8 +38,11 @@ def identity_gate(extracted):
             and registry.get("matched") is True and not registry.get("conflict")
             and registry.get("entity_type") == "BROKER" and registry.get("active") is True):
         match_type = str(registry.get("match_type") or "EXACT_REGISTRY_KEY")
-        return {"reason": "Perfil o alias coincidente con identidad de corredor confirmada en el registro interno.",
-                "evidence": ["broker_registry:" + match_type], "source": "broker_identity_registry"}
+        collection = str(registry.get("registry_collection") or "broker_identities")
+        ref = str(registry.get("registry_identity_id") or "")
+        return {"reason": "Identidad coincidente con corredor registrado en MongoDB.",
+                "evidence": ["broker_registry:" + match_type, "registry_collection:" + collection] + (["registry_identity_id:" + ref] if ref else []),
+                "source": "broker_identity_registry"}
     confirmed = _confirmed_identity_values(extracted)
     if not confirmed:
         return None
@@ -46,7 +54,9 @@ def identity_gate(extracted):
         normalized = normalize_text(value)
         tokens = set(normalized.split())
         match = sorted(tokens & TERMS)
-        if match or "real estate" in normalized:
+        compact = "".join(normalized.split())
+        compound = sorted(term for term in COMPOUND_TERMS if term in compact)
+        if match or compound or "real estate" in normalized:
             return {"reason": "Nombre del publicador con denominación inmobiliaria.",
                     "evidence": [field + ":" + str(value)], "source": "publisher_commercial_name"}
     return None
@@ -73,9 +83,35 @@ def _route_broker(result, source, reason, evidence, stage):
     return result
 
 
+def multiple_ads_gate(row):
+    """Use the same property-level gate in classification and enrichment."""
+    from .property_activity import assess_activity
+    activity = assess_activity(row)
+    distinct = activity["distinct"]
+    if not distinct:
+        return [], "", activity["unresolved"]
+    sources = sorted({source for item in distinct for source in item["sources"]})
+    return [str(row["listing_id"]), *[item["listing_id"] for item in distinct]], "+".join(sources), activity["unresolved"]
+
+
 def classify_operational_batch(records, *, adjudicator=None):
-    """Only unresolved, verified text records reach the optional IA adjudicator."""
-    rows = list(records)
+    """Three sequential rules-only gates. The legacy adjudicator is never invoked."""
+    # Persisted and checkpoint rows may carry the original seller rail only
+    # inside details. Never let a missing/empty flattened field erase it.
+    rows = []
+    for record in records:
+        details = record.get("details")
+        row = dict(details) if isinstance(details, dict) else {}
+        row.update({k: v for k, v in record.items() if k != "details" and v not in (None, "", [], {})})
+        nested_rail = details.get("publisher_more_ads") if isinstance(details, dict) else None
+        rail = row.get("publisher_more_ads")
+        if isinstance(nested_rail, dict) and (not isinstance(rail, dict) or not rail.get("real_estate_listing_ids")):
+            nested_id = str(nested_rail.get("publisher_profile_id") or "")
+            row_id = str(row.get("seller_profile_id") or "")
+            if nested_id and nested_id == row_id:
+                row["publisher_more_ads"] = nested_rail
+        rows.append(row)
+    details_by_id = {str(row.get("listing_id")): row for row in rows if row.get("listing_id")}
     results = [None] * len(rows)
     groups = defaultdict(list)
     for i, row in enumerate(rows):
@@ -96,72 +132,51 @@ def classify_operational_batch(records, *, adjudicator=None):
         if identity:
             _route_broker(result, identity["source"], identity["reason"], identity["evidence"], IDENTITY)
             continue
-        ids, source = _multiple_publisher_ads(row)
-        if not ids:
-            # The seller-specific rail is an attributed inventory of ads. A
-            # verified distinct ID suffices for our commercial rule, except
-            # demonstrable republications. Missing card data is disclosed.
-            rail = row.get("publisher_more_ads") or {}
-            ev = _publisher_more_ads_evidence(row)
-            current = str(row.get("listing_id") or "")
-            if ev and current.isdigit():
-                by_id = {str(card.get("listing_id")): card for card in rail.get("real_estate_listing_cards") or [] if isinstance(card, dict)}
-                others = sorted(set(str(v) for v in rail.get("real_estate_listing_ids") or []) & set(ev[0]["listing_ids"]))
-                others = [v for v in others if v.isdigit() and v != current and not _same_property_candidate(row, by_id.get(v, {}))]
-                if others:
-                    ids, source = [current, *others], "attributed_seller_rail_distinct_ad_ids"
-                    result["distinct_property_metadata_incomplete"] = any(not _confirmed_distinct_property(row, by_id.get(v, {})) for v in others)
-        if not ids:
-            profile = str(row.get("seller_profile_id") or "")
-            current = str(row.get("listing_id") or "")
-            other_ids = {str(rows[j].get("listing_id") or "") for j in groups.get(profile, [])
-                         if j != i and not is_removed_listing(rows[j])
-                         and str(rows[j].get("html_validation_status") or "").upper() not in {"BLOCKED", "INVALID", "NOT_CHECKED_AFTER_PORTAL_BLOCK"}
-                         and _confirmed_distinct_property(row, rows[j])}
-            other_ids = {v for v in other_ids if v.isdigit() and v != current}
-            if current.isdigit() and other_ids:
-                ids, source = [current, *sorted(other_ids)], "exact_profile_current_batch"
+        from .property_activity import assess_activity
+        profile = str(row.get("seller_profile_id") or "")
+        activity = assess_activity(row, (rows[j] for j in groups.get(profile, []) if j != i), details_by_id)
+        distinct = activity["distinct"]
+        ids = [str(row.get("listing_id") or ""), *[item["listing_id"] for item in distinct]] if distinct else []
+        source = "+".join(sorted({name for item in distinct for name in item["sources"]}))
+        result["distinct_property_metadata_incomplete"] = bool(activity["unresolved"])
+        result["property_activity_audit"] = activity
         if ids:
+            # Preserve the decisive identifiers so a persisted decision can be audited.
+            result["decisive_listing_ids"] = sorted(set(ids))
+            result["decisive_ads_source"] = source
             _apply_multiple_ads_policy(result, ids, source)
             _route_broker(result, "operational_multiple_publisher_ads", result["reason"], result.get("evidence") or [], MULTIPLE)
             result["requires_review"] = True
             continue
-        result = _classify_yapo_listing_evidence(row) or result
-        results[i] = result
+        from .text_rules import classify_text
+        # F3 sees the same adjudicated activity: duplicates are not new
+        # properties, unresolved candidates are a veto on owner promotion.
+        row = {**row, "property_activity_audit": activity}
+        result = classify_text(row)
         result.update(classification_filter=TEXT, classifier_version=VERSION,
-                      deepseek_required=True, deepseek_call_executed=False,
-                      deepseek_status="PENDING_IA", assignment_ready=False,
-                      exclude_from_assignment=True, requires_review=True)
-        old_state = result.get("state")
-        result["pre_ia_state"] = old_state
-        # No false owner confirmation if IA is disabled or unavailable.
-        result.update(state="INCIERTO", classification_state="INCIERTO", commercial_route="REVISION",
-                      reason="Sin decisión final: requiere análisis IA de título y descripción.",
-                      classification_reason="Sin decisión final: requiere análisis IA de título y descripción.")
-        if adjudicator is None or row.get("filter_status") in {"FUERA_DE_FILTRO", "PENDIENTE_VALIDACION"}:
-            continue
-        answer = adjudicator(row)
-        result.update(deepseek_status=answer.get("status", "ERROR"),
-                      deepseek_call_executed=bool(answer.get("executed")),
-                      deepseek_cache_hit=bool(answer.get("cached")))
-        if answer.get("status") != "VALID":
-            continue
-        evidence = [v for v in answer.get("evidence", []) if isinstance(v, dict) and v.get("source_field") in {"title", "description"}]
-        result["deepseek_structured_evidence"] = evidence
-        codes = {v.get("code") for v in evidence}
-        # A confirmed broker identity never reaches this stage. Text signals
-        # may still show brokerage, but an unsupported label cannot promote ownership.
-        if codes & BROKER_CODES:
-            state = "CORREDOR_PROBABLE"
-        elif codes & OWNER_CODES and old_state == "DUEÑO_PROBABLE" and not result.get("contradictions"):
-            state = "DUEÑO_PROBABLE"
-        else:
-            state = "INCIERTO"
-        reason = "Análisis IA de texto con citas verificadas; no acredita titularidad legal."
-        result.update(state=state, classification_state=state, reason=reason,
-                      classification_reason=reason, deepseek_required=False,
-                      commercial_route="CANJE_POTENCIAL" if state.startswith("CORREDOR") else "CAPTACION_POTENCIAL" if state.startswith("DUEÑO") else "REVISION")
-        result["evidence"] = list(dict.fromkeys([*(result.get("evidence") or []), *(str(v.get("quote")) for v in evidence if v.get("quote"))]))
+                      property_activity_audit=activity,
+                      distinct_property_metadata_incomplete=activity["unresolved"])
+        from .property_activity import geographic_mismatch
+        geo_conflict = geographic_mismatch(row)
+        if geo_conflict:
+            result["geographic_conflict"] = geo_conflict
+            result.setdefault("classification_rule_ids", []).append("LISTING_DESCRIPTION_COMMUNE_MISMATCH")
+            result["evidence"] = list(dict.fromkeys([
+                *(result.get("evidence") or []),
+                "La ubicación explícita de la descripción contradice la comuna publicada.",
+            ]))
+            result.setdefault("contradictions", []).append({
+                "rule_id": "LISTING_DESCRIPTION_COMMUNE_MISMATCH",
+                "reason": f"La ficha indica {geo_conflict['listing_commune']} y la descripción ubica el inmueble en {geo_conflict['description_commune_label']}.",
+            })
+            if str(result.get("state") or "").startswith("DUEÑO"):
+                result["state"] = result["classification_state"] = "INCIERTO"
+                result["commercial_route"] = "REVISION"
+                result["reason"] = result["classification_reason"] = "La ubicación indicada en la descripción contradice la comuna de la ficha; requiere validación humana."
+            result["assignment_ready"] = False
+            result["exclude_from_assignment"] = True
+            result["requires_review"] = True
+        results[i] = result
     return results
 
 

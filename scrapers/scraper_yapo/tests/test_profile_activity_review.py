@@ -114,7 +114,7 @@ def test_profile_budget_prioritizes_uncertain_over_repeated_broker(monkeypatch):
         {"seller_profile_id": "22222", "listing_id": "22222222", "classification": {"state": "INCIERTO"}},
     ]
     publisher_profile.enrich_batch_publisher_profiles(
-        records, SimpleNamespace(yapo_profile_max_profiles=1), batch_id="test",
+        records, SimpleNamespace(yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=1), batch_id="test",
     )
     assert called == ["22222"]
 
@@ -167,7 +167,7 @@ def test_blocked_profile_page_stops_following_profile_requests(monkeypatch):
         {"seller_profile_id": "22222", "listing_id": "22222222"},
     ]
     result = publisher_profile.enrich_batch_publisher_profiles(
-        records, SimpleNamespace(yapo_profile_max_profiles=2), batch_id="test",
+        records, SimpleNamespace(yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=2), batch_id="test",
     )
     assert called == ["11111"]
     assert result["profile_requests_skipped_after_block"] == 1
@@ -185,7 +185,7 @@ def test_failed_profile_refresh_does_not_retain_old_commercial_identity(monkeypa
         },
     }]
     publisher_profile.enrich_batch_publisher_profiles(
-        records, SimpleNamespace(yapo_profile_max_profiles=1), batch_id="test",
+        records, SimpleNamespace(yapo_profile_lookup_enabled=True, yapo_profile_max_profiles=1), batch_id="test",
     )
     assert "commercial_identity_confirmed" not in records[0]["publisher_profile_context"]
     assert "confirmed_broker_count" not in records[0]["publisher_profile_context"]

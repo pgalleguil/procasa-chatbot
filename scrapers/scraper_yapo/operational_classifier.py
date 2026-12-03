@@ -16,7 +16,7 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v17-full-description-integrity"
+VERSION = "yapo-operational-v18-distinct-property-activity"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
 TEXT = "3_TITLE_DESCRIPTION_RULES"
@@ -84,27 +84,14 @@ def _route_broker(result, source, reason, evidence, stage):
 
 
 def multiple_ads_gate(row):
-    """Use only attributable real-estate IDs; reject explicit duplicates.
-
-    Reusable by the profile-enrichment scheduler to avoid needless requests.
-    """
-    metadata_incomplete = False
-    ids, source = _multiple_publisher_ads(row)
-    if not ids:
-        # The seller-specific rail is an attributed inventory of ads. A
-        # verified distinct ID suffices for our commercial rule, except
-        # demonstrable republications. Missing card data is disclosed.
-        rail = row.get("publisher_more_ads") or {}
-        ev = _publisher_more_ads_evidence(row)
-        current = str(row.get("listing_id") or "")
-        if ev and current.isdigit():
-            by_id = {str(card.get("listing_id")): card for card in rail.get("real_estate_listing_cards") or [] if isinstance(card, dict)}
-            others = sorted(set(str(v) for v in rail.get("real_estate_listing_ids") or []) & set(ev[0]["listing_ids"]))
-            others = [v for v in others if v.isdigit() and v != current and not _same_property_candidate(row, by_id.get(v, {}))]
-            if others:
-                ids, source = [current, *others], "attributed_seller_rail_distinct_ad_ids"
-                metadata_incomplete = any(not _confirmed_distinct_property(row, by_id.get(v, {})) for v in others)
-    return ids, source, metadata_incomplete
+    """Use the same property-level gate in classification and enrichment."""
+    from .property_activity import assess_activity
+    activity = assess_activity(row)
+    distinct = activity["distinct"]
+    if not distinct:
+        return [], "", activity["unresolved"]
+    sources = sorted({source for item in distinct for source in item["sources"]})
+    return [str(row["listing_id"]), *[item["listing_id"] for item in distinct]], "+".join(sources), activity["unresolved"]
 
 
 def classify_operational_batch(records, *, adjudicator=None):
@@ -144,19 +131,15 @@ def classify_operational_batch(records, *, adjudicator=None):
         if identity:
             _route_broker(result, identity["source"], identity["reason"], identity["evidence"], IDENTITY)
             continue
-        ids, source, incomplete_metadata = multiple_ads_gate(row)
-        if incomplete_metadata:
+        from .property_activity import assess_activity
+        profile = str(row.get("seller_profile_id") or "")
+        activity = assess_activity(row, (rows[j] for j in groups.get(profile, []) if j != i))
+        distinct = activity["distinct"]
+        ids = [str(row.get("listing_id") or ""), *[item["listing_id"] for item in distinct]] if distinct else []
+        source = "+".join(sorted({name for item in distinct for name in item["sources"]}))
+        if activity["unresolved"]:
             result["distinct_property_metadata_incomplete"] = True
-        if not ids:
-            profile = str(row.get("seller_profile_id") or "")
-            current = str(row.get("listing_id") or "")
-            other_ids = {str(rows[j].get("listing_id") or "") for j in groups.get(profile, [])
-                         if j != i and not is_removed_listing(rows[j])
-                         and str(rows[j].get("html_validation_status") or "").upper() not in {"BLOCKED", "INVALID", "NOT_CHECKED_AFTER_PORTAL_BLOCK"}
-                         and _confirmed_distinct_property(row, rows[j])}
-            other_ids = {v for v in other_ids if v.isdigit() and v != current}
-            if current.isdigit() and other_ids:
-                ids, source = [current, *sorted(other_ids)], "exact_profile_current_batch"
+        result["property_activity_audit"] = activity
         if ids:
             # Preserve the decisive identifiers so a persisted decision can be audited.
             result["decisive_listing_ids"] = sorted(set(ids))
@@ -166,8 +149,13 @@ def classify_operational_batch(records, *, adjudicator=None):
             result["requires_review"] = True
             continue
         from .text_rules import classify_text
+        # F3 sees the same adjudicated activity: duplicates are not new
+        # properties, unresolved candidates are a veto on owner promotion.
+        row = {**row, "property_activity_audit": activity}
         result = classify_text(row)
-        result.update(classification_filter=TEXT, classifier_version=VERSION)
+        result.update(classification_filter=TEXT, classifier_version=VERSION,
+                      property_activity_audit=activity,
+                      distinct_property_metadata_incomplete=activity["unresolved"])
         results[i] = result
     return results
 

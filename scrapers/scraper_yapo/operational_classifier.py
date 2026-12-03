@@ -111,6 +111,7 @@ def classify_operational_batch(records, *, adjudicator=None):
             if nested_id and nested_id == row_id:
                 row["publisher_more_ads"] = nested_rail
         rows.append(row)
+    details_by_id = {str(row.get("listing_id")): row for row in rows if row.get("listing_id")}
     results = [None] * len(rows)
     groups = defaultdict(list)
     for i, row in enumerate(rows):
@@ -133,7 +134,7 @@ def classify_operational_batch(records, *, adjudicator=None):
             continue
         from .property_activity import assess_activity
         profile = str(row.get("seller_profile_id") or "")
-        activity = assess_activity(row, (rows[j] for j in groups.get(profile, []) if j != i))
+        activity = assess_activity(row, (rows[j] for j in groups.get(profile, []) if j != i), details_by_id)
         distinct = activity["distinct"]
         ids = [str(row.get("listing_id") or ""), *[item["listing_id"] for item in distinct]] if distinct else []
         source = "+".join(sorted({name for item in distinct for name in item["sources"]}))

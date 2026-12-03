@@ -4,7 +4,7 @@ import hashlib
 import html as html_lib
 import json
 import re
-import time
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -22,10 +22,12 @@ try:
     from .classifier_rules import load_rule_sets
     from .config import AppConfig
     from .proxy_manager import ProxyChoice, ProxyManager
+    from .request_control import ProxyRequestController, ProxyRequestsStopped
 except ImportError:  # direct script execution
     from classifier_rules import load_rule_sets
     from config import AppConfig
     from proxy_manager import ProxyChoice, ProxyManager
+    from request_control import ProxyRequestController, ProxyRequestsStopped
 
 # HTTP 403/429 responses are rejected explicitly below. These HTML markers are
 # reserved for challenge pages returned with HTTP 200; generic words such as
@@ -280,6 +282,7 @@ def check_yapo_availability_live(
     url: str,
     config: AppConfig,
     proxy_manager: ProxyManager | None = None,
+    request_controller: ProxyRequestController | None = None,
 ) -> dict[str, Any]:
     """Check a listing with a fresh FlashProxy request without reading or writing HTML cache."""
     no_result = {
@@ -303,74 +306,102 @@ def check_yapo_availability_live(
     proxy = proxy_manager.next_proxy()
     if proxy is None:
         return {**no_result, "availability_transport_error": "flashproxy_unavailable"}
+    if request_controller is None:
+        return {**no_result, "availability_transport_error": "shared_request_controller_required"}
 
-    session = requests.Session()
-    session.trust_env = False
+    session, close_session = _request_session(request_controller)
     response = None
     last_error: Exception | None = None
     try:
         for attempt in range(3):
+            lease = request_controller.acquire(
+                "requests_availability", url, worker=threading.current_thread().name
+            ) if request_controller else None
             try:
-                time.sleep(1.0)
+                request_controller.mark_transport_handoff(lease, transport="requests.get")
                 response = session.get(
                     url, headers=_headers(config), proxies=_requests_proxies(proxy),
                     timeout=config.request_timeout_seconds,
                 )
+                response_status = int(getattr(response, "status_code", 0) or 0)
+                response_headers = getattr(response, "headers", {}) or {}
+                response_body = str(getattr(response, "text", "") or "")
+                denial_reason = _response_denial_reason(response_status, response, response_body)
+                if lease and request_controller:
+                    request_controller.complete(
+                        lease,
+                        status_code=response_status,
+                        response_headers=response_headers,
+                        response_bytes=_response_body_size(response),
+                        denial_reason=denial_reason,
+                    )
                 last_error = None
                 break
+            except ProxyRequestsStopped:
+                raise
             except Exception as exc:
+                if lease and request_controller:
+                    request_controller.complete(lease, error_type=type(exc).__name__)
                 last_error = exc
                 if attempt < 2:
-                    time.sleep(1.0 + attempt)
+                    # The shared controller, not a per-worker sleep, determines
+                    # when the next retry may actually reach the proxy.
+                    continue
+        if last_error is not None:
+            return {**no_result, "availability_transport_error": type(last_error).__name__}
+        if response is None:
+            return {**no_result, "availability_transport_error": "empty_response"}
+
+        status_code = int(getattr(response, "status_code", 0) or 0)
+        html = str(getattr(response, "text", "") or "")
+        final_url = str(getattr(response, "url", "") or url)
+        validation = validate_html(html) if 200 <= status_code < 400 else {"status": "INVALID", "reason": f"http_{status_code}"}
+        if _response_is_challenge(response):
+            validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
+        if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(final_url, url):
+            validation = {"status": "INVALID", "reason": "current_url_redirected_away_from_requested_listing"}
+        checked_at = datetime.now(timezone.utc).isoformat()
+        availability = assess_yapo_availability(
+            html,
+            fetch_source="flashproxy",
+            validation_status=str(validation.get("status") or "INVALID"),
+            status_code=status_code,
+            checked_at=checked_at,
+            flashproxy_verified=True,
+            detail_page=_same_yapo_listing_url(final_url, url),
+        )
+        if validation.get("status") == "BLOCKED" and request_controller:
+            request_controller.stop("HTTP_200_CHALLENGE", source="requests_availability", url=url)
+
+        canonical_url = ""
+        if BeautifulSoup is not None and html:
+            try:
+                soup = BeautifulSoup(html, "html.parser")
+                canonical = soup.select_one("link[rel~='canonical'][href]")
+                canonical_url = str(canonical.get("href") or "").strip() if canonical else ""
+            except Exception:
+                canonical_url = ""
+        return {
+            **availability,
+            "availability_http_status": status_code,
+            "availability_html_validation_status": str(validation.get("status") or ""),
+            "availability_transport_error": "",
+            "availability_http_diagnostics": (
+                _response_diagnostics(response)
+                if status_code >= 400 or validation.get("status") == "BLOCKED" else {}
+            ),
+            "current_resolved_url": final_url,
+            "current_canonical_url": canonical_url,
+            "availability_url_changed": bool(
+                (canonical_url and canonical_url.rstrip("/") != url.rstrip("/"))
+                or (final_url and final_url.rstrip("/") != url.rstrip("/"))
+            ),
+            "availability_check_blocked": status_code in {401, 403, 407, 429, 451}
+            or validation.get("status") == "BLOCKED",
+        }
     finally:
-        _close_session(session)
-    if last_error is not None:
-        return {**no_result, "availability_transport_error": type(last_error).__name__}
-    if response is None:
-        return {**no_result, "availability_transport_error": "empty_response"}
-
-    status_code = int(getattr(response, "status_code", 0) or 0)
-    html = str(getattr(response, "text", "") or "")
-    final_url = str(getattr(response, "url", "") or url)
-    validation = validate_html(html) if 200 <= status_code < 400 else {"status": "INVALID", "reason": f"http_{status_code}"}
-    if _response_is_challenge(response):
-        validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
-    if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(final_url, url):
-        validation = {"status": "INVALID", "reason": "current_url_redirected_away_from_requested_listing"}
-    checked_at = datetime.now(timezone.utc).isoformat()
-    availability = assess_yapo_availability(
-        html,
-        fetch_source="flashproxy",
-        validation_status=str(validation.get("status") or "INVALID"),
-        status_code=status_code,
-        checked_at=checked_at,
-        flashproxy_verified=True,
-        detail_page=_same_yapo_listing_url(final_url, url),
-    )
-
-    canonical_url = ""
-    if BeautifulSoup is not None and html:
-        try:
-            soup = BeautifulSoup(html, "html.parser")
-            canonical = soup.select_one("link[rel~='canonical'][href]")
-            canonical_url = str(canonical.get("href") or "").strip() if canonical else ""
-        except Exception:
-            canonical_url = ""
-    return {
-        **availability,
-        "availability_http_status": status_code,
-        "availability_html_validation_status": str(validation.get("status") or ""),
-        "availability_transport_error": "",
-        "availability_http_diagnostics": _response_diagnostics(response) if status_code >= 400 or validation.get("status") == "BLOCKED" else {},
-        "current_resolved_url": final_url,
-        "current_canonical_url": canonical_url,
-        "availability_url_changed": bool(
-            (canonical_url and canonical_url.rstrip("/") != url.rstrip("/"))
-            or (final_url and final_url.rstrip("/") != url.rstrip("/"))
-        ),
-        "availability_check_blocked": status_code in {401, 403, 407, 429, 451}
-        or validation.get("status") == "BLOCKED",
-    }
+        if close_session:
+            _close_session(session)
 
 
 def _has_listing_detail_evidence(source: str) -> bool:
@@ -380,8 +411,6 @@ def _has_listing_detail_evidence(source: str) -> bool:
 def validate_html(html: str) -> dict[str, Any]:
     source = html or ""
     normalized_source = re.sub(r"\s+", " ", source).strip().lower()
-    if len(normalized_source) < 200:
-        return {"status": "INVALID", "reason": "too_short"}
     primary_text, status_nodes = _plain_primary_listing_text(source)
     scoped_text = " ".join((primary_text, *status_nodes))
     normalized_scoped = _normalize_status_text(scoped_text)[0]
@@ -405,6 +434,8 @@ def validate_html(html: str) -> dict[str, Any]:
     visible_text = re.sub(r"\s+", " ", visible_text).strip().lower()
     if any(pattern in visible_text for pattern in BLOCK_VISIBLE_PATTERNS):
         return {"status": "BLOCKED", "reason": "strong_block_signal"}
+    if len(normalized_source) < 200:
+        return {"status": "INVALID", "reason": "too_short"}
     if not any(pattern in normalized_source for pattern in HTML_HINTS):
         return {"status": "INVALID", "reason": "not_html"}
     return {"status": "OK", "reason": "valid_html"}
@@ -428,8 +459,40 @@ def _requests_proxies(proxy: ProxyChoice | None) -> dict[str, str] | None:
     return proxy.requests_proxies
 
 
+def _request_session(
+    request_controller: ProxyRequestController | None,
+) -> tuple[Any, bool]:
+    """Return a reusable per-worker session, or a caller-owned fallback."""
+    if requests is None:
+        raise RuntimeError("requests_unavailable")
+    if request_controller is not None:
+        return request_controller.http_session(requests.Session), False
+    session = requests.Session()
+    session.trust_env = False
+    return session, True
+
+
+def _close_session(session: Any) -> None:
+    """Close only caller-owned sessions; pooled worker sessions live until controller shutdown."""
+    close = getattr(session, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception:
+        # Cleanup must not mask the HTTP result or the original exception.
+        pass
+
+
+def _response_body_size(response: Any) -> int:
+    body = getattr(response, "content", None)
+    if isinstance(body, (bytes, bytearray)):
+        return len(body)
+    return len(str(getattr(response, "text", "") or "").encode("utf-8"))
+
+
 def _listing_id_from_url(url: str) -> str:
-    match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+    match = re.search(r"/(\d{6,})/?$", urlparse(url).path)
     return match.group(1) if match else ""
 
 
@@ -440,47 +503,58 @@ def _same_yapo_listing_url(candidate_url: str, requested_url: str) -> bool:
     return (host == "yapo.cl" or host.endswith(".yapo.cl")) and bool(requested_id and candidate_id == requested_id)
 
 
+SAFE_DIAGNOSTIC_HEADERS = frozenset({
+    "cf-ray", "cf-mitigated", "server", "retry-after", "content-type", "via",
+})
+
+
 def _response_diagnostics(response: Any) -> dict[str, Any]:
-    """Allowlisted response metadata; never store cookies, tokens or URLs."""
     headers = getattr(response, "headers", None) or {}
-    allowed = {"cf-ray", "cf-mitigated", "server", "retry-after", "content-type", "via"}
-    filtered = {
-        str(key).lower(): str(value)[:256]
-        for key, value in headers.items() if str(key).lower() in allowed
+    safe_headers = {
+        str(key).strip().lower(): " ".join(str(value or "").split())[:256]
+        for key, value in headers.items()
+        if str(key).strip().lower() in SAFE_DIAGNOSTIC_HEADERS
     }
     elapsed = getattr(response, "elapsed", None)
-    duration = elapsed.total_seconds() if callable(getattr(elapsed, "total_seconds", None)) else None
+    elapsed_seconds = elapsed.total_seconds() if callable(getattr(elapsed, "total_seconds", None)) else None
     return {
         "status_code": int(getattr(response, "status_code", 0) or 0),
-        "response_headers": filtered,
-        "elapsed_seconds": duration,
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "response_headers": safe_headers,
+        "elapsed_seconds": elapsed_seconds,
+        "observed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
 
 
 def _response_is_challenge(response: Any) -> bool:
-    headers = _response_diagnostics(response)["response_headers"]
-    return headers.get("cf-mitigated", "").strip().lower() == "challenge"
+    headers = getattr(response, "headers", None) or {}
+    return any(
+        str(key).strip().lower() == "cf-mitigated"
+        and str(value or "").strip().lower() == "challenge"
+        for key, value in headers.items()
+    )
 
 
-def _close_session(session: Any) -> None:
-    close = getattr(session, "close", None)
-    if callable(close):
-        close()
+def _response_denial_reason(status_code: int, response: Any, body: str = "") -> str:
+    if int(status_code or 0) in {401, 403, 407, 429, 451}:
+        return f"HTTP_{int(status_code)}"
+    if _response_is_challenge(response):
+        return "CF_MITIGATED_CHALLENGE"
+    if int(status_code or 0) == 200 and body and validate_html(body).get("status") == "BLOCKED":
+        return "HTTP_200_CHALLENGE"
+    return ""
 
 
-def _write_response_diagnostic(html_path: Path, status_code: int | None, body: str,
-                               *, response: Any = None) -> Path:
-    """Persist the response and allowlisted diagnostic metadata locally.
-
-    Request headers, proxy URLs, cookies and credentials are excluded from metadata.
-    """
+def _write_response_diagnostic(
+    html_path: Path, status_code: int | None, body: str, *, response: Any = None,
+) -> Path:
     suffix = f".http_{status_code}.html" if status_code is not None else ".http_error.html"
     diagnostic_path = html_path.with_suffix(suffix)
     diagnostic_path.write_text(body or "", encoding="utf-8")
     if response is not None:
         diagnostic_path.with_suffix(".json").write_text(
-            json.dumps(_response_diagnostics(response), ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(_response_diagnostics(response), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     return diagnostic_path
 
 
@@ -491,6 +565,7 @@ def download_html(
     *,
     batch_id: str | None = None,
     force_refresh: bool = False,
+    request_controller: ProxyRequestController | None = None,
 ) -> DownloadResult:
     html_path = html_path_for_url(url, config, batch_id=batch_id)
     html_path.parent.mkdir(parents=True, exist_ok=True)
@@ -515,94 +590,113 @@ def download_html(
     proxy = proxy_manager.next_proxy() if proxy_manager and proxy_manager.has_proxies() else None
     if proxy is None:
         raise RuntimeError("YAPO_PROXY_REQUIRED: no se realiza una conexión directa.")
+    if request_controller is None:
+        raise RuntimeError("YAPO_REQUEST_CONTROLLER_REQUIRED: se bloqueó una solicitud sin control global.")
     headers = _headers(config)
     timeout = config.request_timeout_seconds
 
     if requests is not None:
-        # The operational runner bounds detail requests to 1–4 workers. Keep a
-        # per-worker pause before each attempt and never retry an HTTP denial.
-        time.sleep(1.0)
-        session = requests.Session()
-        session.trust_env = False
+        # Worker count bounds local work; the shared request controller alone
+        # decides when a request may reach FlashProxy.
+        session, close_session = _request_session(request_controller)
         response = None
         last_error: Exception | None = None
         try:
             for attempt in range(3):
+                lease = request_controller.acquire(
+                    "requests_detail", url, worker=threading.current_thread().name
+                )
                 try:
-                    response = session.get(url, headers=headers, proxies=_requests_proxies(proxy), timeout=timeout)
+                    request_controller.mark_transport_handoff(lease, transport="requests.get")
+                    response = session.get(
+                        url, headers=headers, proxies=_requests_proxies(proxy), timeout=timeout
+                    )
+                    response_status = int(getattr(response, "status_code", 0) or 0)
+                    response_headers = getattr(response, "headers", {}) or {}
+                    response_body = str(getattr(response, "text", "") or "")
+                    denial_reason = _response_denial_reason(response_status, response, response_body)
+                    request_controller.complete(
+                        lease,
+                        status_code=response_status,
+                        response_headers=response_headers,
+                        response_bytes=_response_body_size(response),
+                        denial_reason=denial_reason,
+                    )
                     last_error = None
                     break
+                except ProxyRequestsStopped:
+                    raise
                 except Exception as exc:
+                    request_controller.complete(lease, error_type=type(exc).__name__)
                     last_error = exc
                     if attempt < 2:
-                        # Retry transport failures through the same paid proxy.
-                        # HTTP denials are handled below and are never retried.
-                        time.sleep(1.0 + attempt)
-        finally:
-            _close_session(session)
-        if last_error is not None:
-            raise RuntimeError(f"YAPO_PROXY_REQUEST_FAILED: {type(last_error).__name__}") from None
-        if response is None:  # pragma: no cover - defensive for unusual transports
-            raise RuntimeError("YAPO_PROXY_REQUEST_FAILED: no response")
-        if response.status_code >= 400:
-            diagnostic_path = _write_response_diagnostic(
-                html_path,
-                response.status_code,
-                str(getattr(response, "text", "") or ""),
-                response=response,
-            )
-            if response.status_code == 407:
+                        # Transport retries use the same endpoint and obtain a
+                        # new global rate-limit slot. HTTP denials are never retried.
+                        continue
+            if last_error is not None:
+                raise RuntimeError(f"YAPO_PROXY_REQUEST_FAILED: {type(last_error).__name__}") from None
+            if response is None:  # pragma: no cover - defensive for unusual transports
+                raise RuntimeError("YAPO_PROXY_REQUEST_FAILED: no response")
+            if response.status_code >= 400:
+                diagnostic_path = _write_response_diagnostic(
+                    html_path,
+                    response.status_code,
+                    str(getattr(response, "text", "") or ""),
+                    response=response,
+                )
+                if response.status_code == 407:
+                    raise RuntimeError(
+                        "YAPO_PROXY_AUTH_407: autenticación HTTP del proxy rechazada; "
+                        f"respuesta guardada en {diagnostic_path}."
+                    )
+                if response.status_code in {401, 403, 429, 451}:
+                    raise RuntimeError(
+                        f"YAPO_BLOCKED: HTTP {response.status_code}; solicitudes detenidas; "
+                        f"respuesta guardada en {diagnostic_path}."
+                    )
                 raise RuntimeError(
-                    "YAPO_PROXY_AUTH_407: autenticación HTTP del proxy rechazada; "
+                    f"YAPO_HTTP_ERROR: HTTP {response.status_code}; "
                     f"respuesta guardada en {diagnostic_path}."
                 )
-            if response.status_code in {401, 403, 429, 451}:
-                raise RuntimeError(
-                    f"YAPO_BLOCKED: HTTP {response.status_code}; solicitudes detenidas; "
-                    f"respuesta guardada en {diagnostic_path}."
-                )
-            raise RuntimeError(
-                f"YAPO_HTTP_ERROR: HTTP {response.status_code}; "
-                f"respuesta guardada en {diagnostic_path}."
-            )
-        response.raise_for_status()
-        html = response.text
-        validation = validate_html(html)
-        if _response_is_challenge(response):
-            validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
-        resolved_url = str(getattr(response, "url", "") or url)
-        if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(resolved_url, url):
-            validation = {"status": "INVALID", "reason": "detail_redirected_away_from_requested_listing"}
-        if validation["status"] == "BLOCKED":
-            # Keep the exact response in the batch directory for post-run
-            # inspection, while leaving the canonical cache absent so a later
-            # run is still allowed to retry the URL.
-            _write_response_diagnostic(html_path, response.status_code, html, response=response)
-            html_path.with_suffix(".blocked.html").write_text(html, encoding="utf-8")
-        elif validation["status"] == "INVALID":
-            html_path.with_suffix(".invalid.html").write_text(html, encoding="utf-8")
-        else:
-            html_path.write_text(html, encoding="utf-8")
-        return DownloadResult(
-            url=url,
-            html=html,
-            status_code=response.status_code,
-            fetch_source="requests_proxy" if proxy else "requests",
-            html_path=html_path,
-            validation_status=validation["status"],
-            validation_reason=validation["reason"],
-            blocked=validation["status"] == "BLOCKED",
-            proxy_provider=str(getattr(proxy_manager, "provider", "generic") or "generic"),
-            resolved_url=resolved_url,
-            **assess_yapo_availability(
-                html,
-                fetch_source="requests_proxy",
-                validation_status=validation["status"],
+            response.raise_for_status()
+            html = response.text
+            validation = validate_html(html)
+            if _response_is_challenge(response):
+                validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
+            resolved_url = str(getattr(response, "url", "") or url)
+            if validation.get("status") == "OK" and _listing_id_from_url(url) and not _same_yapo_listing_url(resolved_url, url):
+                validation = {"status": "INVALID", "reason": "detail_redirected_away_from_requested_listing"}
+            if validation["status"] == "BLOCKED":
+                request_controller.stop("HTTP_200_CHALLENGE", source="requests_detail", url=url)
+                _write_response_diagnostic(html_path, response.status_code, html, response=response)
+                html_path.with_suffix(".blocked.html").write_text(html, encoding="utf-8")
+            elif validation["status"] == "INVALID":
+                html_path.with_suffix(".invalid.html").write_text(html, encoding="utf-8")
+            else:
+                html_path.write_text(html, encoding="utf-8")
+            return DownloadResult(
+                url=url,
+                html=html,
                 status_code=response.status_code,
-                flashproxy_verified=str(getattr(proxy_manager, "provider", "")) == "flashproxy",
-                detail_page=bool(_listing_id_from_url(url)),
-            ),
-        )
+                fetch_source="requests_proxy" if proxy else "requests",
+                html_path=html_path,
+                validation_status=validation["status"],
+                validation_reason=validation["reason"],
+                blocked=validation["status"] == "BLOCKED",
+                proxy_provider=str(getattr(proxy_manager, "provider", "generic") or "generic"),
+                resolved_url=resolved_url,
+                **assess_yapo_availability(
+                    html,
+                    fetch_source="requests_proxy",
+                    validation_status=validation["status"],
+                    status_code=response.status_code,
+                    flashproxy_verified=str(getattr(proxy_manager, "provider", "")) == "flashproxy",
+                    detail_page=bool(_listing_id_from_url(url)),
+                ),
+            )
+        finally:
+            if close_session:
+                _close_session(session)
 
     # urllib has no safe proxy configuration here. Fail closed rather than
     # silently bypassing the configured proxy.

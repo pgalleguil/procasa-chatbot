@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 from typing import Any, Callable
+from datetime import datetime, timezone
 
 from .config import AppConfig
 from .mongo_store import MongoStore
@@ -22,6 +23,8 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
                            ai_max_budget_usd: float | None = None,
                            workers: int = DEFAULT_DOWNLOAD_WORKERS) -> dict[str, Any]:
     workers = normalize_download_workers(workers)
+    if workers != 1:
+        raise ValueError("La búsqueda operativa está fijada temporalmente en un trabajador de descarga.")
     if not search.live or any(value is not None for value in (
         search.max_pages, search.max_listings, search.candidate_pool_size,
     )):
@@ -32,9 +35,12 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         raise RuntimeError("Destino incorrecto: configura MONGO_DB=URLS y CAPTACION_COLLECTION_NAME=propiedades_captacion.")
     from dataclasses import replace
     from .proxy_manager import ProxyManager
+    from .request_control import ProxyRequestController
     proxy = ProxyManager.from_config(config)
     if not proxy.has_proxies() or proxy.provider != "flashproxy":
         raise RuntimeError("Se requiere el transporte autorizado configurado para Yapo.")
+    config.yapo_proxy_max_in_flight = 1
+    config.yapo_local_parse_workers = 4
     # Profile pages are not part of this operational path. Keep the opt-in
     # setting forcibly off so GUI or environment values cannot trigger them.
     config.yapo_profile_lookup_enabled = False
@@ -53,18 +59,29 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     out.mkdir(parents=True, exist_ok=True)
     search = replace(search, batch_id=batch, output_dir=str(out))
     journal = out / f"yapo_operational_{batch}_checkpoint.jsonl"
-    from .local_recovery import load_verified_records, scope_key
+    from .local_recovery import load_discovery_snapshot, scope_key
     manifest = out / f"yapo_operational_{batch}_manifest.json"
     recovered = {}
+    recovery_snapshot = None
     if resume:
         if not manifest.is_file() or not journal.is_file():
             raise RuntimeError("No existe un checkpoint con manifiesto para reanudar.")
-        if json.loads(manifest.read_text(encoding="utf-8")).get("scope") != scope_key(search):
+        saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+        if saved_manifest.get("scope") != scope_key(search):
             raise RuntimeError("Los filtros no coinciden con el lote guardado.")
-        recovered = load_verified_records(journal)
+        if str(saved_manifest.get("batch_id") or "") != batch:
+            raise RuntimeError("El manifiesto no corresponde al lote solicitado.")
+        recovery_snapshot = load_discovery_snapshot(
+            out / f"yapo_search_{batch}_records.json",
+            out / f"yapo_operational_{batch}_summary.json",
+            journal,
+            expected_scope=scope_key(search),
+        )
+        recovered = recovery_snapshot.pop("verified_records")
     elif manifest.exists() or journal.exists():
         raise RuntimeError("El lote ya existe; usa --resume tras confirmar acceso autorizado o un ID nuevo.")
-    manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
+    if not resume:
+        manifest.write_text(json.dumps({"scope": scope_key(search), "batch_id": batch}, ensure_ascii=False), encoding="utf-8")
     store = MongoStore(config)
     counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
               "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
@@ -84,7 +101,10 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         # Persist local recovery evidence before touching Mongo. Do not write
         # preliminary classification: the batch correlation is not finished.
         with journal.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"phase": phase, "record": record}, ensure_ascii=False, default=str) + "\n")
+            event = {"phase": phase, "record": record}
+            if record.get("listing_id_corrected_from_url"):
+                event["supersedes_listing_id"] = str(record.get("listing_id_original") or "")
+            handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         if phase != "final":
             detail_done += 1
             progress({"phase": "processing", "stage": "details", "done": detail_done,
@@ -137,6 +157,14 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     # has produced its final summary. Keep an empty summary available so early
     # progress events cannot fail with an unbound local.
     summary: dict[str, Any] = {}
+    event_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    event_dir = Path(getattr(config, "reports_dir", None) or out)
+    event_dir.mkdir(parents=True, exist_ok=True)
+    request_controller = ProxyRequestController(
+        min_interval_seconds=float(getattr(config, "yapo_proxy_min_interval_seconds", 5.0)),
+        max_in_flight=int(getattr(config, "yapo_proxy_max_in_flight", 1)),
+        event_log_path=event_dir / f"yapo_proxy_events_{batch}_{event_stamp}.jsonl",
+    )
     try:
         summary = run_search(
             search, config, include_existing=True, prioritize_new_with_control=False,
@@ -145,12 +173,20 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
             operational_priority=True, adjudicator=adjudicator,
             download_workers=workers,
+            request_controller=request_controller,
             **({"resume_records": recovered} if resume else {}),
+            **({"discovery_snapshot": recovery_snapshot} if recovery_snapshot else {}),
             **({"progress_callback": progress} if progress_callback else {}),
         )
     except Exception as exc:
         summary = {"batch_id": batch, "pagination_complete": False, "detail_processing_complete": False,
                    "operational_error_type": type(exc).__name__}
+    finally:
+        # The outermost operational entrypoint owns cleanup even if a parser,
+        # callback, or downstream validation raises unexpectedly.
+        request_controller.close_http_sessions()
+    summary.setdefault("proxy_request_events_path", str(request_controller.event_log_path or ""))
+    summary.setdefault("proxy_request_telemetry", request_controller.snapshot())
     summary["mode"] = "operational_dry_run" if dry_run else "operational_mongo_write"
     summary["resume_requested"] = resume
     summary["text_ia_enabled"] = use_ai
@@ -356,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-ai", action="store_true", help="Analizar solo fichas que pasaron ambos filtros; requiere límites de llamadas y presupuesto configurados.")
     parser.add_argument("--ai-max-calls", type=int, default=None, help="Máximo explícito de llamadas IA (1–187).")
     parser.add_argument("--ai-max-budget-usd", type=float, default=None, help="Presupuesto máximo explícito de IA (0–3.74 USD).")
-    parser.add_argument("--workers", type=int, choices=range(1, 5), default=DEFAULT_DOWNLOAD_WORKERS,
-                        help="Descargas de fichas simultáneas (1–4; predeterminado 2).")
+    parser.add_argument("--workers", type=int, choices=[1], default=DEFAULT_DOWNLOAD_WORKERS,
+                        help="Descargas de fichas simultáneas; durante la validación se permite solo 1.")
     args = parser.parse_args(argv)
     search = SearchConfig(
         region=args.region, communes=tuple(args.comuna), operation=args.operacion,

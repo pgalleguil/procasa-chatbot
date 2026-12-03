@@ -15,6 +15,17 @@ def test_portal_block_reason_reports_only_status_code():
     assert _portal_block_reason("YAPO_BLOCKED: transport refused") == "YAPO_BLOCKED_STATUS_UNKNOWN"
 
 
+def test_listing_identity_uses_terminal_numeric_segment_when_profile_id_is_in_url():
+    from scrapers.scraper_yapo.downloader import _listing_id_from_url
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    from scrapers.scraper_yapo.pilot import _listing_id
+
+    url = "https://www.yapo.cl/bienes-raices-venta-de-propiedades-apartamentos/173327/32634146"
+    assert _listing_id(url) == "32634146"
+    assert _listing_id_from_url(url) == "32634146"
+    assert MongoStore._listing_id_from_url(url) == "32634146"
+
+
 def test_publication_dates_validate_and_never_invent():
     result = normalize_publication_date([{"raw": "30/11/2024", "source": "listing_attribute"}])
     assert result["fecha_publicacion"] == "2024-11-30"
@@ -89,6 +100,121 @@ def test_run_search_passes_discovery_progress_callback_once(monkeypatch, tmp_pat
     assert result["ads_discovered_unique"] == 0
 
 
+def test_run_search_reuses_saved_discovery_without_calling_portal(monkeypatch, tmp_path):
+    from scrapers.scraper_yapo import pilot, proxy_manager
+    from scrapers.scraper_yapo.config import AppConfig
+    from scrapers.scraper_yapo.local_recovery import scope_key
+
+    config = AppConfig()
+    config.data_dir = tmp_path / "data"
+    config.html_dumps_dir = tmp_path / "html"
+    config.llm_cache_dir = tmp_path / "llm"
+    config.reports_dir = tmp_path / "reports"
+    config.uf_auto_refresh_on_live = False
+    monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda _config: SimpleNamespace(
+        provider="flashproxy", has_proxies=lambda: True))
+    monkeypatch.setattr(
+        pilot, "discover_listing_urls",
+        lambda *_args, **_kwargs: pytest.fail("discovery must be skipped during checkpoint recovery"),
+    )
+    search = _search(tmp_path)
+    rows = [{
+        "listing_id": "12345678", "url": "https://www.yapo.cl/ad/12345678",
+        "page_number": 1, "discovery_comuna": "Maipú",
+    }]
+    snapshot = {
+        "scope": scope_key(search), "pagination_complete": True,
+        "page_log": [{"page_number": 1, "status": "complete", "listing_count": 1,
+                       "filter_validation": {"verified": True}}],
+        "records": rows,
+    }
+
+    result = pilot.run_search(search, config, discovery_snapshot=snapshot)
+
+    assert result["discovery_reused_from_checkpoint"] is True
+    assert result["pages_visited"] == 0
+    assert result["pages_restored_from_checkpoint"] == 1
+    assert result["pages_complete"] == 1
+    assert result["ads_discovered_unique"] == 1
+    assert result["proxy_requests"] == result["request_attempts"] == 0
+
+
+def test_cf_mitigated_response_sidecar_is_allowlisted(tmp_path):
+    import json
+    from datetime import timedelta
+    from scrapers.scraper_yapo.downloader import (
+        _response_diagnostics, _response_is_challenge, _write_response_diagnostic,
+    )
+
+    response = SimpleNamespace(
+        status_code=200,
+        headers={
+            "CF-Ray": "cf-ray-test", "cf-mitigated": "challenge",
+            "Server": "cloudflare", "Retry-After": "60",
+            "Content-Type": "text/html", "Set-Cookie": "private-cookie",
+            "Authorization": "private-token",
+        },
+        elapsed=timedelta(milliseconds=240),
+    )
+    assert _response_is_challenge(response)
+    diagnostic = _write_response_diagnostic(
+        tmp_path / "listing.html", 200, "Just a moment...", response=response,
+    )
+    data = json.loads(diagnostic.with_suffix(".json").read_text(encoding="utf-8"))
+    assert data["status_code"] == 200
+    assert data["elapsed_seconds"] == 0.24
+    assert data["response_headers"]["cf-mitigated"] == "challenge"
+    serialized = json.dumps(_response_diagnostics(response))
+    assert "private-cookie" not in serialized and "private-token" not in serialized
+
+
+def test_live_availability_check_stops_on_cf_mitigated_http_200(monkeypatch):
+    from scrapers.scraper_yapo import downloader
+    from scrapers.scraper_yapo.config import AppConfig
+    from scrapers.scraper_yapo.proxy_manager import ProxyManager
+    from scrapers.scraper_yapo.request_control import ProxyRequestController
+
+    response = SimpleNamespace(
+        status_code=200,
+        text="<!doctype html><html><body>Just a moment...</body></html>",
+        content=b"<!doctype html><html><body>Just a moment...</body></html>",
+        headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+        url="https://www.yapo.cl/ad/12345678",
+    )
+
+    class Session:
+        trust_env = True
+        closed = False
+
+        def get(self, *_args, **_kwargs):
+            return response
+
+        def close(self):
+            self.closed = True
+
+    created = []
+
+    def make_session():
+        session = Session()
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(downloader.requests, "Session", make_session)
+    controller = ProxyRequestController(min_interval_seconds=0)
+    result = downloader.check_yapo_availability_live(
+        response.url, AppConfig(), ProxyManager(["proxy.test:9000"], provider="flashproxy"), controller,
+    )
+
+    assert result["availability_http_status"] == 200
+    assert result["availability_check_blocked"] is True
+    assert result["availability_http_diagnostics"]["response_headers"]["cf-mitigated"] == "challenge"
+    assert controller.stopped is True
+    assert controller.stop_reason == "CF_MITIGATED_CHALLENGE"
+    assert created[0].closed is False  # shared per-worker session remains reusable
+    controller.close_http_sessions()
+    assert created[0].closed is True
+
+
 def test_operational_refuses_caps_and_wrong_collection(tmp_path):
     config = SimpleNamespace(mongo_uri="configured", mongo_db="yapo", mongo_collection="propiedades_captacion")
     with pytest.raises(ValueError):
@@ -126,10 +252,27 @@ def test_operational_forces_remote_profile_lookup_off_and_passes_worker_limit(mo
         }
 
     monkeypatch.setattr(operational, "run_search", fake_run_search)
-    operational.run_operational_search(_search(tmp_path), config, dry_run=True, workers=4)
-    assert observed["download_workers"] == 4
+    operational.run_operational_search(_search(tmp_path), config, dry_run=True, workers=1)
+    assert observed["download_workers"] == 1
+    assert observed["request_controller"].max_in_flight == 1
+    assert config.yapo_proxy_max_in_flight == 1
+    assert config.yapo_local_parse_workers == 4
     assert config.yapo_profile_lookup_enabled is False
     assert config.yapo_profile_max_profiles == 0
+
+
+def test_operational_refuses_download_worker_increase_before_initializing_services(tmp_path):
+    config = SimpleNamespace()
+    with pytest.raises(ValueError, match="un trabajador de descarga"):
+        operational.run_operational_search(_search(tmp_path), config, workers=4)
+
+
+def test_live_search_engine_rejects_download_worker_increase(tmp_path):
+    from scrapers.scraper_yapo import pilot
+    from scrapers.scraper_yapo.config import AppConfig
+
+    with pytest.raises(ValueError, match="búsqueda live está fijada"):
+        pilot.run_search(_search(tmp_path), AppConfig(), download_workers=2)
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

@@ -9,6 +9,7 @@ import pytest
 
 from scrapers.scraper_yapo import discovery, pilot
 from scrapers.scraper_yapo.ejecutar_busqueda import main
+from scrapers.scraper_yapo.request_control import ProxyRequestController
 from scrapers.scraper_yapo.search_config import SearchConfig, verify_search_page
 
 
@@ -291,9 +292,12 @@ def test_max_listings_keeps_one_record_but_continues_through_bounded_pagination(
     page_html = "<!doctype html><html><body>" + ("search results " * 30) + "</body></html>"
     downloads = []
 
-    def fake_download(url, _config, _manager, *, batch_id=None):
+    def fake_download(url, _config, _manager, *, batch_id=None, request_controller=None):
         downloads.append(url)
         path = tmp_path / f"{len(downloads)}.html"
+        if request_controller is not None:
+            lease = request_controller.acquire("requests_discovery", url)
+            request_controller.complete(lease, status_code=200, response_bytes=len(page_html))
         return DownloadResult(url, page_html, 200, "requests_proxy", path, "OK", "valid_html")
 
     monkeypatch.setattr(discovery, "download_html", fake_download)
@@ -315,6 +319,7 @@ def test_max_listings_keeps_one_record_but_continues_through_bounded_pagination(
     records = discovery.discover_listing_urls(
         [first], max_pages=2, max_urls=1, until_end=True, batch_id="page-cap-test",
         report=report, config=config, proxy_manager=_Proxy(),
+        request_controller=ProxyRequestController(min_interval_seconds=0),
         page_filter_validator=lambda *_a: {"verified": True, "reason": "test_canonical"},
     )
     assert len(records) == 1

@@ -72,7 +72,7 @@ def test_web_builds_exact_cli_and_scope_without_arbitrary_commands(tmp_path):
     assert json.loads(cmd[cmd.index("--detail-filters-json")+1]) == {"bathrooms": ["2", None]}
     assert scope_key(search)["detail_filters"] == {"bathrooms": ["2", None]}
     assert not resume
-    assert workers == 2 and cmd[cmd.index("--workers") + 1] == "2"
+    assert workers == 1 and cmd[cmd.index("--workers") + 1] == "1"
 
 
 def test_web_ai_requires_explicit_bounded_budget(tmp_path):
@@ -104,15 +104,24 @@ def test_web_source_assets_exist_and_have_no_external_script():
     html = (ui / "index.html").read_text(encoding="utf-8")
     assert "__LOCAL_TOKEN__" in html and 'src="/app.js"' in html
     assert 'id="workers"' in html and "workers:Number" in (ui / "app.js").read_text(encoding="utf-8")
+    assert '<option value="1" selected>1 · Conservador</option>' in html
+    assert 'workers:Number($("workers").value||1)' in (ui / "app.js").read_text(encoding="utf-8")
+    assert '$("workers").value="1"' in (ui / "app.js").read_text(encoding="utf-8")
     assert "https://" not in html and (ui / "app.css").is_file()
 
 
-@pytest.mark.parametrize("workers", [1, 2, 3, 4])
-def test_web_allows_only_configured_worker_range(tmp_path, workers):
+def test_web_keeps_single_download_worker_by_default_and_in_command(tmp_path):
+    workers = 1
     search, batch, resume, dry, use_ai, calls, budget, parsed_workers = parse_request(request(workers=workers))
     assert parsed_workers == workers
     cmd = build_command(search, batch, resume, dry, tmp_path / "stop", workers=parsed_workers)
     assert cmd[cmd.index("--workers") + 1] == str(workers)
+
+
+@pytest.mark.parametrize("workers", [2, 3, 4])
+def test_web_rejects_increased_download_workers_until_limits_are_verified(workers):
+    with pytest.raises(ValueError, match="fijada temporalmente"):
+        parse_request(request(workers=workers))
 
 
 @pytest.mark.parametrize("workers", [0, 5, -1, 1.0, True, "2"])

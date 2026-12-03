@@ -54,6 +54,8 @@ def parse_request(body):
         raise ValueError("Modo de ejecución inválido.")
     from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, normalize_download_workers
     workers = normalize_download_workers(body.get("workers", DEFAULT_DOWNLOAD_WORKERS))
+    if workers != 1:
+        raise ValueError("La descarga está fijada temporalmente en un trabajador.")
     use_ai = body.get("use_ai", False)
     if type(use_ai) is not bool:
         raise ValueError("Opción de IA inválida.")
@@ -90,11 +92,13 @@ def parse_request(body):
 
 
 def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max_calls=0,
-                  ai_max_budget_usd=0, workers=2):
+                  ai_max_budget_usd=0, workers=1):
     if not BATCH.fullmatch(batch):
         raise ValueError("ID inválido.")
     from .download_concurrency import normalize_download_workers
     workers = normalize_download_workers(workers)
+    if workers != 1:
+        raise ValueError("La descarga está fijada temporalmente en un trabajador.")
     cmd = [sys.executable, "-u", "-m", "scrapers.scraper_yapo.run_operational_search",
            "--region", search.region, "--operacion", search.operation, "--tipo", search.property_type,
            "--batch-id", batch, "--output-dir", str(REPORTS), "--progress-json", "--workers", str(workers),

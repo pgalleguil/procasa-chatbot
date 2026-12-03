@@ -7,7 +7,9 @@ import json
 import re
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -28,6 +30,7 @@ try:
     from .extractor import extract_listing_fields
     from .mongo_store import MongoStore
     from .proxy_manager import ProxyManager
+    from .request_control import ProxyRequestController
     from .publisher_profile import enrich_batch_publisher_profiles
     from .quality import calculate_quality_score
     from .uf_rate import OfficialUFRetrievalError, chile_today, refresh_config_uf
@@ -51,6 +54,7 @@ except ImportError:  # direct script execution
     from scrapers.scraper_yapo.extractor import extract_listing_fields
     from scrapers.scraper_yapo.mongo_store import MongoStore
     from scrapers.scraper_yapo.proxy_manager import ProxyManager
+    from scrapers.scraper_yapo.request_control import ProxyRequestController
     from scrapers.scraper_yapo.publisher_profile import enrich_batch_publisher_profiles
     from scrapers.scraper_yapo.quality import calculate_quality_score
     from scrapers.scraper_yapo.uf_rate import OfficialUFRetrievalError, chile_today, refresh_config_uf
@@ -67,8 +71,15 @@ except ImportError:  # direct script execution
 
 
 def _listing_id(url: str) -> str:
-    match = re.search(r"/(\d{6,})(?:[/?#]|$)", url)
+    match = re.search(r"/(\d{6,})/?$", urlparse(url).path)
     return match.group(1) if match else ""
+
+
+@dataclass(slots=True)
+class _PrefetchedDetail:
+    downloaded: Any
+    validation: dict[str, Any]
+    parsed_fields: Future[Any] | None
 
 
 def _portal_block_reason(evidence: Any) -> str:
@@ -1022,12 +1033,16 @@ def run_search(
     operational_priority: bool = False,
     adjudicator=None,
     download_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+    request_controller: ProxyRequestController | None = None,
+    discovery_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the shared read-only search engine; offline simulation is the default."""
     started_monotonic = time.perf_counter()
     if not isinstance(search, SearchConfig):
         raise TypeError("run_search requiere SearchConfig validado.")
     download_workers = normalize_download_workers(download_workers)
+    if search.live and download_workers != 1:
+        raise ValueError("La búsqueda live está fijada temporalmente en un trabajador de descarga.")
     config = config or AppConfig()
     if search.live:
         config.yapo_profile_lookup_enabled = False
@@ -1095,6 +1110,9 @@ def run_search(
         "commercial_candidate_count": 0, "broker_excluded_count": 0,
         "preliminary_classification_counts": {}, "extraction_error_counts": {},
         "proxy_requests": 0, "request_attempts": 0, "successful_downloads": 0,
+        "discovery_reused_from_checkpoint": False,
+        "pages_reused_from_checkpoint": 0,
+        "recorded_pagination_request_events_not_replayed": 0,
         "detail_download_workers": download_workers,
         "cache_responses": 0, "invalid_or_removed_ads": 0,
         "availability_checks": 0, "availability_live_confirmed": 0,
@@ -1119,6 +1137,7 @@ def run_search(
         "elapsed_seconds": 0.0, "elapsed_minutes": 0.0,
     }
     records_out: list[dict[str, Any]] = []
+    active_request_controller = request_controller
 
     def notify_progress(event: dict[str, Any]) -> None:
         if progress_callback is None:
@@ -1136,6 +1155,11 @@ def run_search(
             record_callback(record, phase)
             summary["staging_upsert_callbacks"] += 1
             if phase == "preliminary":
+                if active_request_controller is not None:
+                    controller_snapshot = active_request_controller.snapshot()
+                    summary["proxy_request_telemetry"] = controller_snapshot
+                    summary["proxy_requests"] = controller_snapshot["metrics"]["responses_received"]
+                    summary["request_attempts"] = controller_snapshot["metrics"]["request_attempts"]
                 notify_progress({
                     "phase": "processing",
                     "stage": "details",
@@ -1176,33 +1200,88 @@ def run_search(
         summary["files"] = _save_search_outputs(summary, records_out, output_dir)
         return summary
 
-    discovery_report: dict[str, Any] = {}
-    try:
-        discovered = discover_listing_urls(
-            [url for url, _ in scopes],
-            max_pages=search.max_pages,
-            max_urls=search.candidate_pool_size or search.max_listings,
-            until_end=True,
-            batch_id=batch_id,
-            target_communes=list(search.communes),
-            report=discovery_report,
-            config=config,
-            proxy_manager=proxy_manager,
-            page_filter_validator=_page_validator(search),
-            progress_callback=progress_callback,
-            should_stop=should_stop,
+    event_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    safe_batch_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(batch_id))[:100]
+    if active_request_controller is None:
+        active_request_controller = ProxyRequestController(
+            min_interval_seconds=float(getattr(config, "yapo_proxy_min_interval_seconds", 5.0)),
+            max_in_flight=int(getattr(config, "yapo_proxy_max_in_flight", 1)),
+            event_log_path=config.reports_dir / f"yapo_proxy_events_{safe_batch_id}_{event_stamp}.jsonl",
         )
-    except Exception as exc:
-        discovered = []
+    summary["proxy_request_events_path"] = str(active_request_controller.event_log_path or "")
+    summary["proxy_request_policy"] = {
+        "min_interval_seconds": active_request_controller.min_interval_seconds,
+        "max_in_flight": active_request_controller.max_in_flight,
+        "download_workers": download_workers,
+        "local_parse_workers": max(1, min(8, int(getattr(config, "yapo_local_parse_workers", 4)))),
+    }
+
+    discovery_report: dict[str, Any] = {}
+    if discovery_snapshot is not None:
+        try:
+            from .local_recovery import scope_key
+        except ImportError:  # pragma: no cover - direct script execution
+            from local_recovery import scope_key
+        if not search.live:
+            raise ValueError("checkpoint_discovery_reuse_requires_live_search")
+        if discovery_snapshot.get("scope") != scope_key(search):
+            raise ValueError("checkpoint_discovery_scope_mismatch")
+        if discovery_snapshot.get("pagination_complete") is not True:
+            raise ValueError("checkpoint_discovery_not_complete")
+        recovered_records = discovery_snapshot.get("records")
+        recovered_pages = discovery_snapshot.get("page_log")
+        if not isinstance(recovered_records, list) or not isinstance(recovered_pages, list):
+            raise ValueError("checkpoint_discovery_payload_invalid")
+        discovered = [dict(row) for row in recovered_records if isinstance(row, dict)]
+        if len(discovered) != len(recovered_records) or not discovered:
+            raise ValueError("checkpoint_discovery_records_invalid")
         discovery_report.update({
-            "pages": [], "pagination_complete": False,
-            "pagination_cause": "discovery_exception",
-            "errors": [f"{type(exc).__name__}: {exc}"],
+            "pages": list(recovered_pages),
+            "pagination_complete": True,
+            "pagination_cause": "reused_complete_local_checkpoint",
+            "errors": [],
+            "proxy_requests": 0,
+            "request_attempts": 0,
+            "successful_downloads": 0,
+            "cache_responses": 0,
+            "playwright_internal_events": 0,
+            "reused_from_checkpoint": True,
         })
+        summary["discovery_reused_from_checkpoint"] = True
+        summary["pages_reused_from_checkpoint"] = len(recovered_pages)
+        summary["recorded_pagination_request_events_not_replayed"] = sum(
+            len(page.get("pagination_request_urls") or []) for page in recovered_pages
+            if isinstance(page, dict)
+        )
+    else:
+        try:
+            discovered = discover_listing_urls(
+                [url for url, _ in scopes],
+                max_pages=search.max_pages,
+                max_urls=search.candidate_pool_size or search.max_listings,
+                until_end=True,
+                batch_id=batch_id,
+                target_communes=list(search.communes),
+                report=discovery_report,
+                config=config,
+                proxy_manager=proxy_manager,
+                request_controller=active_request_controller,
+                page_filter_validator=_page_validator(search),
+                progress_callback=progress_callback,
+                should_stop=should_stop,
+            )
+        except Exception as exc:
+            discovered = []
+            discovery_report.update({
+                "pages": [], "pagination_complete": False,
+                "pagination_cause": "discovery_exception",
+                "errors": [f"{type(exc).__name__}: {exc}"],
+            })
 
     pages = discovery_report.get("pages") or []
     summary.update({
-        "pages_visited": len(pages),
+        "pages_visited": 0 if discovery_report.get("reused_from_checkpoint") else len(pages),
+        "pages_restored_from_checkpoint": len(pages) if discovery_report.get("reused_from_checkpoint") else 0,
         "pagination_complete": bool(discovery_report.get("pagination_complete")),
         "pagination_cause": discovery_report.get("pagination_cause") or "unknown",
         "listing_selection_complete": not bool(discovery_report.get("selection_truncated")),
@@ -1215,7 +1294,11 @@ def run_search(
         "successful_downloads": int(discovery_report.get("successful_downloads") or 0),
         "cache_responses": int(discovery_report.get("cache_responses") or 0),
         "stopped_by_user": bool(discovery_report.get("stopped_by_user")),
+        "playwright_internal_events": int(discovery_report.get("playwright_internal_events") or 0),
     })
+    summary["proxy_request_telemetry"] = active_request_controller.snapshot()
+    summary["proxy_requests"] = summary["proxy_request_telemetry"]["metrics"]["responses_received"]
+    summary["request_attempts"] = summary["proxy_request_telemetry"]["metrics"]["request_attempts"]
     notify_progress({
         "phase": "discovery_complete",
         "pages_visited": summary["pages_visited"],
@@ -1229,7 +1312,9 @@ def run_search(
     ) or summary["pagination_cause"] in {
         "html_blocked", "proxy_blocked", "blocked_or_download_error",
     } or any("yapo_blocked" in str(error).casefold() for error in summary["errors_or_blocks"])
+    discovery_was_blocked = discovery_was_blocked or active_request_controller.stopped
     if discovery_was_blocked:
+        active_request_controller.close_http_sessions()
         summary["portal_blocked_count"] += 1
         discovery_block_evidence = [
             *(discovery_report.get("errors") or []),
@@ -1243,6 +1328,7 @@ def run_search(
         summary["errors_or_blocks"].append("search_stopped_after_portal_block")
         summary["elapsed_seconds"] = round(time.perf_counter() - started_monotonic, 3)
         summary["elapsed_minutes"] = round(summary["elapsed_seconds"] / 60, 3)
+        summary["proxy_request_telemetry"] = active_request_controller.snapshot()
         summary["files"] = _save_search_outputs(summary, records_out, output_dir)
         return summary
     if uf_refresh_error:
@@ -1452,11 +1538,33 @@ def run_search(
             for candidate in download_rows
         }
 
+        parse_workers = max(1, min(8, int(getattr(config, "yapo_local_parse_workers", 4))))
+        parse_executor = ThreadPoolExecutor(
+            max_workers=parse_workers, thread_name_prefix="yapo-local-html"
+        )
+
+        def schedule_local_parse(downloaded, source_url: str) -> _PrefetchedDetail:
+            validation = validate_html(downloaded.html)
+            parsed_future = None
+            if validation.get("status") == "OK":
+                parsed_future = parse_executor.submit(
+                    extract_listing_fields, downloaded.html, source_url=source_url
+                )
+            return _PrefetchedDetail(downloaded, validation, parsed_future)
+
         def fetch_detail(candidate):
             if fresh_detail_only:
-                return download_html(candidate["url"], config, proxy_manager,
-                                     batch_id=batch_id, force_refresh=True)
-            return download_html(candidate["url"], config, proxy_manager, batch_id=batch_id)
+                downloaded = download_html(
+                    candidate["url"], config, proxy_manager,
+                    batch_id=batch_id, force_refresh=True,
+                    request_controller=active_request_controller,
+                )
+            else:
+                downloaded = download_html(
+                    candidate["url"], config, proxy_manager,
+                    batch_id=batch_id, request_controller=active_request_controller,
+                )
+            return schedule_local_parse(downloaded, candidate["url"])
 
         detail_prefetcher = OrderedDownloadPrefetcher(
             download_rows, fetch_detail, workers=download_workers,
@@ -1498,23 +1606,36 @@ def run_search(
             summary["request_attempts"] += int(network_request_expected.get(str(row.get("listing_id") or ""), False))
             try:
                 detail_prefetcher.refill()
-                downloaded = detail_prefetcher.get(str(row.get("listing_id") or row.get("url") or ""))
+                prefetched = detail_prefetcher.get(str(row.get("listing_id") or row.get("url") or ""))
+                if isinstance(prefetched, _PrefetchedDetail):
+                    downloaded = prefetched.downloaded
+                    validation = prefetched.validation
+                    parsed_fields_future = prefetched.parsed_fields
+                else:  # compatibility for injected test fetchers
+                    downloaded = prefetched
+                    validation = validate_html(downloaded.html)
+                    parsed_fields_future = None
                 if downloaded.fetch_source == "cache":
                     summary["cache_responses"] += 1
                 elif downloaded.fetch_source == "requests_proxy":
                     summary["successful_downloads"] += 1
-                    summary["proxy_requests"] += 1
-                validation = validate_html(downloaded.html)
                 # A historical tombstone is not conclusive for an ad discovered live.
                 # Refresh this conflict once; never promote a cached removal to AD_REMOVED.
                 if downloaded.fetch_source == "cache" and validation["status"] == "LISTING_REMOVED":
                     summary["cached_removal_rechecks"] = summary.get("cached_removal_rechecks", 0) + 1
                     summary["request_attempts"] += 1
-                    downloaded = download_html(row["url"], config, proxy_manager, batch_id=batch_id, force_refresh=True)
+                    downloaded = download_html(
+                        row["url"], config, proxy_manager, batch_id=batch_id,
+                        force_refresh=True, request_controller=active_request_controller,
+                    )
                     if downloaded.fetch_source == "requests_proxy":
                         summary["successful_downloads"] += 1
-                        summary["proxy_requests"] += 1
                     validation = validate_html(downloaded.html)
+                    parsed_fields_future = None
+                    if validation.get("status") == "OK":
+                        parsed_fields_future = parse_executor.submit(
+                            extract_listing_fields, downloaded.html, source_url=row["url"]
+                        )
                 availability = assess_yapo_availability(
                     downloaded.html,
                     fetch_source=str(getattr(downloaded, "fetch_source", "unknown") or "unknown"),
@@ -1533,7 +1654,10 @@ def run_search(
                                 "availability_check_blocked": True,
                             }
                         else:
-                            live_availability = check_yapo_availability_live(row["url"], config, proxy_manager)
+                            live_availability = check_yapo_availability_live(
+                                row["url"], config, proxy_manager,
+                                request_controller=active_request_controller,
+                            )
                             availability = {
                                 key: value for key, value in live_availability.items()
                                 if key.startswith("availability_")
@@ -1617,7 +1741,11 @@ def run_search(
                     records_out[-1].update(calculate_quality_score(records_out[-1]))
                     emit_staging_checkpoint(records_out[-1], "preliminary")
                     continue
-                extracted = extract_listing_fields(downloaded.html, source_url=row["url"])
+                extracted = (
+                    parsed_fields_future.result()
+                    if parsed_fields_future is not None
+                    else extract_listing_fields(downloaded.html, source_url=row["url"])
+                )
                 if verify_current_availability and downloaded.fetch_source != "cache":
                     availability_extra["current_canonical_url"] = str(extracted.get("canonical_url") or "")
                     current_url = normalize_yapo_url(str(
@@ -1850,11 +1978,19 @@ def run_search(
                     summary["pending_filter_validation"] += 1
             except RuntimeError as exc:
                 if str(exc).startswith("yapo_staging_checkpoint_failed:"):
+                    detail_prefetcher.cancel()
+                    parse_executor.shutdown(wait=True, cancel_futures=True)
+                    active_request_controller.close_http_sessions()
                     raise
-                if "YAPO_BLOCKED" in str(exc).upper():
+                if active_request_controller.stopped or "YAPO_BLOCKED" in str(exc).upper() or "YAPO_PROXY_STOPPED" in str(exc).upper():
                     summary["portal_blocked_count"] += 1
                     availability_stop_due_to_block = True
-                    summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(exc)
+                    summary["portal_block_reason"] = (
+                        summary["portal_block_reason"]
+                        or active_request_controller.stop_reason
+                        or _portal_block_reason(exc)
+                    )
+                    detail_prefetcher.cancel()
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1867,10 +2003,15 @@ def run_search(
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
             except Exception as exc:
-                if "YAPO_BLOCKED" in str(exc).upper():
+                if active_request_controller.stopped or "YAPO_BLOCKED" in str(exc).upper() or "YAPO_PROXY_STOPPED" in str(exc).upper():
                     summary["portal_blocked_count"] += 1
                     availability_stop_due_to_block = True
-                    summary["portal_block_reason"] = summary["portal_block_reason"] or _portal_block_reason(exc)
+                    summary["portal_block_reason"] = (
+                        summary["portal_block_reason"]
+                        or active_request_controller.stop_reason
+                        or _portal_block_reason(exc)
+                    )
+                    detail_prefetcher.cancel()
                 summary["errors_or_blocks"].append(f"detail_error:{row['listing_id']}:{type(exc).__name__}")
                 records_out.append({
                     **row, "filter_status": "PENDIENTE_VALIDACION",
@@ -1883,6 +2024,8 @@ def run_search(
                 })
                 emit_staging_checkpoint(records_out[-1], "preliminary")
         detail_prefetcher.close()
+        parse_executor.shutdown(wait=True, cancel_futures=availability_stop_due_to_block)
+        active_request_controller.close_http_sessions()
 
     commercial_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
     owner_states = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE"}
@@ -2042,6 +2185,20 @@ def run_search(
         item.get("scrape_stage") == "needs_rescrape" or item.get("needs_rescrape") is True
         for item in records_out
     )
+    active_request_controller.close_http_sessions()
+    summary["proxy_request_telemetry"] = active_request_controller.snapshot()
+    request_metrics = summary["proxy_request_telemetry"]["metrics"]
+    summary["proxy_requests"] = request_metrics["responses_received"]
+    summary["request_attempts"] = request_metrics["request_attempts"]
+    summary["requests_rejected_after_stop"] = request_metrics["requests_rejected_after_stop"]
+    summary["requests_with_http_response"] = request_metrics["responses_received"]
+    summary["proxy_transport_failures"] = request_metrics["transport_failures"]
+    summary["proxy_blocked_responses"] = request_metrics["blocked_responses"]
+    summary["resources_blocked_locally"] = request_metrics["locally_blocked_resources"]
+    summary["playwright_internal_events"] = request_metrics["playwright_internal_events"]
+    summary["response_bytes_reported"] = request_metrics["response_bytes_reported"]
+    summary["request_bytes_reported"] = request_metrics["request_bytes_reported"]
+    summary["peak_proxy_requests_in_flight"] = request_metrics["peak_in_flight"]
     summary["duplicate_listing_id_after_resolution_count"] = len(records_out) - len({
         str(item.get("listing_id") or "") for item in records_out if item.get("listing_id")
     })

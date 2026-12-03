@@ -80,6 +80,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+        return value if value >= 0 else default
+    except ValueError:
+        return default
+
+
 def _flashproxy_endpoint_from_env() -> str:
     """Resolve explicit or legacy FlashProxy config without relabeling generic proxies."""
     explicit = os.getenv("FLASHPROXY_PROXY_URL", "").strip()
@@ -164,6 +175,15 @@ class AppConfig:
     uf_refresh_error: str = ""
     uf_auto_refresh_on_live: bool = True
     request_timeout_seconds: int = field(default_factory=lambda: _env_int("REQUEST_TIMEOUT_SECONDS", 25))
+    # These are independent from download-worker count. The defaults are local
+    # conservative guardrails, not evidence of provider/portal authorization.
+    yapo_proxy_min_interval_seconds: float = field(
+        default_factory=lambda: _env_float("YAPO_PROXY_MIN_INTERVAL_SECONDS", 5.0)
+    )
+    # Keep portal requests single-flight until the provider's authorized limit
+    # and a stable live canary are verified. Download worker count is separate.
+    yapo_proxy_max_in_flight: int = 1
+    yapo_local_parse_workers: int = 4
     user_agent: str = field(
         default_factory=lambda: os.getenv(
             "USER_AGENT",

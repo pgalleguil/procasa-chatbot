@@ -22,8 +22,6 @@ import logging
 import re
 import unicodedata
 from typing import Any
-from urllib.error import URLError
-from urllib.request import Request, urlopen
 
 LOGGER = logging.getLogger("yapo_scraper.visual")
 
@@ -145,28 +143,14 @@ def _try_ocr_image(image_bytes: bytes) -> tuple[str, str]:
 
 def _download_image(url: str, timeout: int) -> tuple[bytes, str]:
     """
-    Download image bytes from URL.
-    Returns (image_bytes, error_message).
+    Do not fetch remote Yapo images outside the shared request controller.
+
+    The controlled operational flow keeps image URLs as listing evidence but
+    does not need to download image bytes for recovery or availability checks.
+    Returns (empty_bytes, error_message) until this optional legacy detector is
+    migrated to a controller-aware transport.
     """
-    try:
-        req = Request(
-            url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/126.0.0.0 Safari/537.36"
-                ),
-                "Accept": "image/webp,image/avif,image/*,*/*;q=0.8",
-            },
-        )
-        with urlopen(req, timeout=timeout) as resp:
-            # Refuse to read more than 5 MB per image
-            return resp.read(5 * 1024 * 1024), ""
-    except URLError as exc:
-        return b"", f"download_error:{exc.reason}"
-    except Exception as exc:
-        return b"", f"download_error:{exc!s}"
+    return b"", "YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED"
 
 
 def detect_watermarks(

@@ -746,7 +746,7 @@ class MongoStore:
 
     @staticmethod
     def _listing_id_from_url(url: str) -> str:
-        match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+        match = re.search(r"/(\d{6,})/?$", urlparse(url).path)
         return match.group(1) if match else ""
 
     def existing_listing_urls(self, listing_urls: list[str]) -> set[str]:

@@ -15,6 +15,7 @@ from scrapers.scraper_yapo import config, deepseek_classifier, discovery, downlo
 from scrapers.scraper_yapo.config import AppConfig
 from scrapers.scraper_yapo.downloader import DownloadResult
 from scrapers.scraper_yapo.proxy_manager import ProxyManager, load_proxies_from_env
+from scrapers.scraper_yapo.request_control import ProxyRequestController
 
 
 def _listing(listing_id: str, *, commune: str = "Maipú", title: str = "Casa amplia") -> str:
@@ -83,9 +84,11 @@ def test_valid_proxy_is_the_only_transport(monkeypatch, tmp_path):
             return response
 
     monkeypatch.setattr(downloader.requests, "Session", Session)
-    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
     manager = ProxyManager(["proxy.test:9000"])
-    result = downloader.download_html("https://www.yapo.cl/test", AppConfig(html_dumps_dir=tmp_path), manager)
+    result = downloader.download_html(
+        "https://www.yapo.cl/test", AppConfig(html_dumps_dir=tmp_path), manager,
+        request_controller=ProxyRequestController(min_interval_seconds=0),
+    )
     assert result.fetch_source == "requests_proxy"
     assert captured == [("https://www.yapo.cl/test", False, {"http": "http://proxy.test:9000", "https": "http://proxy.test:9000"})]
 
@@ -104,9 +107,11 @@ def test_proxy_transport_retries_transient_errors_without_changing_proxy(monkeyp
             return response
 
     monkeypatch.setattr(downloader.requests, "Session", Session)
-    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
     manager = ProxyManager(["proxy.test:9000"])
-    result = downloader.download_html("https://www.yapo.cl/test", AppConfig(html_dumps_dir=tmp_path), manager)
+    result = downloader.download_html(
+        "https://www.yapo.cl/test", AppConfig(html_dumps_dir=tmp_path), manager,
+        request_controller=ProxyRequestController(min_interval_seconds=0),
+    )
 
     expected_proxy = {"http": "http://proxy.test:9000", "https": "http://proxy.test:9000"}
     assert result.validation_status == "OK"
@@ -125,13 +130,13 @@ def test_blocked_response_is_preserved_in_batch_sidecar(monkeypatch, tmp_path):
             return response
 
     monkeypatch.setattr(downloader.requests, "Session", Session)
-    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
     config_value = AppConfig(html_dumps_dir=tmp_path)
     result = downloader.download_html(
         "https://www.yapo.cl/searchresult/test",
         config_value,
         ProxyManager(["proxy.test:9000"]),
         batch_id="blocked-evidence",
+        request_controller=ProxyRequestController(min_interval_seconds=0),
     )
     assert result.validation_status == "BLOCKED"
     assert not result.html_path.exists()
@@ -178,7 +183,6 @@ def test_http_denial_saves_private_body_without_proxy_credentials(monkeypatch, t
             return response
 
     monkeypatch.setattr(downloader.requests, "Session", Session)
-    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
     config_value = AppConfig(html_dumps_dir=tmp_path)
     config_value.proxy_url = "proxy.test:9000"
     monkeypatch.setenv("PROXY_USER", "private-user")
@@ -190,6 +194,7 @@ def test_http_denial_saves_private_body_without_proxy_credentials(monkeypatch, t
             config_value,
             ProxyManager.from_config(config_value),
             batch_id="http-denial",
+            request_controller=ProxyRequestController(min_interval_seconds=0),
         )
 
     message = str(error.value)
@@ -213,13 +218,13 @@ def test_http_server_error_saves_private_body(monkeypatch, tmp_path):
             return response
 
     monkeypatch.setattr(downloader.requests, "Session", Session)
-    monkeypatch.setattr(downloader.time, "sleep", lambda _: None)
     with pytest.raises(RuntimeError, match=r"YAPO_HTTP_ERROR: HTTP 500"):
         downloader.download_html(
             "https://www.yapo.cl/searchresult/test",
             AppConfig(html_dumps_dir=tmp_path),
             ProxyManager(["proxy.test:9000"]),
             batch_id="http-error",
+            request_controller=ProxyRequestController(min_interval_seconds=0),
         )
     diagnostic = next((tmp_path / "http-error").glob("*.http_500.html"))
     assert diagnostic.read_text(encoding="utf-8") == response.text
@@ -441,9 +446,20 @@ def test_external_pagination_link_is_rejected(monkeypatch):
 def test_discovery_counters_separate_attempts_success_and_cache(monkeypatch, tmp_path):
     url = "https://www.yapo.cl/searchresult/test"
     monkeypatch.setattr(discovery.ProxyManager, "from_config", lambda _: ProxyManager(["proxy.test:9000"]))
-    monkeypatch.setattr(discovery, "download_html", lambda u, *args, **kwargs: _download(u, _html('<nav class="pagination"><span class="active">1</span><span data-total-pages="1"></span></nav>')))
+    def fake_download(u, *args, **kwargs):
+        controller = kwargs.get("request_controller")
+        if controller is not None:
+            lease = controller.acquire("requests_discovery", u)
+            controller.complete(lease, status_code=200, response_bytes=64)
+        return _download(u, _html('<nav class="pagination"><span class="active">1</span><span data-total-pages="1"></span></nav>'))
+
+    monkeypatch.setattr(discovery, "download_html", fake_download)
     report = {}
-    discovery.discover_listing_urls([url], config=AppConfig(html_dumps_dir=tmp_path), proxy_manager=ProxyManager(["proxy.test:9000"]), report=report)
+    discovery.discover_listing_urls(
+        [url], config=AppConfig(html_dumps_dir=tmp_path),
+        proxy_manager=ProxyManager(["proxy.test:9000"]), report=report,
+        request_controller=ProxyRequestController(min_interval_seconds=0),
+    )
     assert report["request_attempts"] == 1
     assert report["successful_downloads"] == 1
     assert report["cache_responses"] == 0

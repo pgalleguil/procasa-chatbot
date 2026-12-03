@@ -68,7 +68,8 @@ def test_general_dns_ok_and_proxy_dns_fails_is_specific(no_proxy_env, tmp_path):
     saved = Path(report["report_file"])
     assert saved.name.startswith("diagnose_proxy_")
     payload = (tmp_path / saved.name).read_text(encoding="utf-8")
-    assert "proxy.invalid" not in payload and "private hostname" not in payload
+    assert "proxy.invalid" in payload and "private hostname" not in payload
+    assert '"endpoint_port": 8080' in payload
 
 
 def test_general_dns_failure_is_runtime_dns(no_proxy_env, tmp_path):

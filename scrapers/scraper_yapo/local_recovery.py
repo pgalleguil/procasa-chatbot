@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 
 def load_verified_records(path: Path, *, max_age_hours: int = 24) -> dict[str, dict[str, Any]]:
@@ -20,6 +21,9 @@ def load_verified_records(path: Path, *, max_age_hours: int = 24) -> dict[str, d
                 continue
             if event.get("phase") not in {"preliminary", "final"}:
                 continue
+            supersedes_id = str(event.get("supersedes_listing_id") or "").strip()
+            if supersedes_id:
+                rows.pop(supersedes_id, None)
             row = event.get("record")
             if not isinstance(row, dict):
                 continue
@@ -55,10 +59,167 @@ def read_checkpoint(path: Path) -> list[dict[str, Any]]:
                 continue
             if event.get("phase") not in {"preliminary", "final"}:
                 continue
+            supersedes_id = str(event.get("supersedes_listing_id") or "").strip()
+            if supersedes_id:
+                rows.pop(supersedes_id, None)
             row = event.get("record")
             if isinstance(row, dict) and str(row.get("listing_id") or "").isdigit():
                 rows[str(row["listing_id"])] = row
     return list(rows.values())
+
+
+def load_discovery_snapshot(
+    records_path: str | Path,
+    summary_path: str | Path,
+    checkpoint_path: str | Path,
+    *,
+    expected_scope: dict[str, Any],
+) -> dict[str, Any]:
+    """Restore a complete discovery universe from local artifacts only.
+
+    This deliberately does not contact Yapo, MongoDB, FlashProxy, or write a
+    checkpoint. It validates agreement between the saved records, final
+    checkpoint rows, page log, batch id, and search scope before returning a
+    replayable candidate list.
+    """
+    records_file = Path(records_path)
+    summary_file = Path(summary_path)
+    checkpoint_file = Path(checkpoint_path)
+    summary = json.loads(summary_file.read_text(encoding="utf-8"))
+    records = json.loads(records_file.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("recovery_records_not_a_list")
+    if summary.get("pagination_complete") is not True:
+        raise ValueError("recovery_discovery_was_not_complete")
+    saved_scope = summary.get("scope")
+    if not isinstance(saved_scope, dict):
+        raise ValueError("recovery_scope_missing")
+    saved_scope_projection = {key: saved_scope.get(key) for key in expected_scope}
+    if saved_scope_projection != expected_scope:
+        raise ValueError("recovery_scope_mismatch")
+    pages = summary.get("page_log")
+    if not isinstance(pages, list) or len(pages) != int(summary.get("pages_visited") or -1):
+        raise ValueError("recovery_page_log_incomplete")
+    if not pages or any(
+        str(page.get("status") or "").lower() not in {"complete", "empty"}
+        or not bool((page.get("filter_validation") or {}).get("verified"))
+        for page in pages if isinstance(page, dict)
+    ):
+        raise ValueError("recovery_page_log_unverified")
+    if any(not isinstance(page, dict) for page in pages):
+        raise ValueError("recovery_page_log_invalid")
+
+    expected_batch = str(summary.get("batch_id") or "")
+    if not expected_batch:
+        raise ValueError("recovery_batch_id_missing")
+    if len({str(row.get("listing_id") or "") for row in records if isinstance(row, dict)}) != len(records):
+        raise ValueError("recovery_records_duplicate_ids")
+    records_by_url: dict[str, dict[str, Any]] = {}
+    for row in records:
+        if not isinstance(row, dict):
+            raise ValueError("recovery_record_invalid")
+        listing_id = str(row.get("listing_id") or "").strip()
+        if not listing_id.isdigit():
+            raise ValueError("recovery_record_id_invalid")
+        url_key = _recovery_url_key(str(row.get("url") or ""))
+        if not url_key or url_key in records_by_url:
+            raise ValueError("recovery_records_duplicate_urls")
+        records_by_url[url_key] = row
+
+    checkpoint_rows = read_checkpoint(checkpoint_file)
+    checkpoint_by_url = {
+        _recovery_url_key(str(row.get("url") or "")): row
+        for row in checkpoint_rows
+        if str(row.get("listing_id") or "").strip().isdigit()
+        and _recovery_url_key(str(row.get("url") or ""))
+    }
+    if set(records_by_url) != set(checkpoint_by_url):
+        raise ValueError("recovery_checkpoint_universe_mismatch")
+    expected_total = int(summary.get("ads_discovered_unique") or summary.get("ads_discovered") or 0)
+    if expected_total and expected_total != len(records_by_url):
+        raise ValueError("recovery_universe_count_mismatch")
+
+    candidates: list[dict[str, Any]] = []
+    id_corrections: list[dict[str, str]] = []
+    valid_saved_html = 0
+    for url_key, record in records_by_url.items():
+        checkpoint_row = checkpoint_by_url[url_key]
+        saved_url = str(record.get("url") or "").strip()
+        checkpoint_url = str(checkpoint_row.get("url") or "").strip()
+        if saved_url and checkpoint_url and saved_url != checkpoint_url:
+            raise ValueError("recovery_record_url_mismatch")
+        url = checkpoint_url or saved_url
+        parsed = urlparse(url)
+        if parsed.hostname not in {"www.yapo.cl", "yapo.cl"}:
+            raise ValueError("recovery_record_host_invalid")
+        path_id = next((part for part in reversed(parsed.path.rstrip("/").split("/")) if part.isdigit()), "")
+        candidate = {**record, **checkpoint_row}
+        prior_id = str(checkpoint_row.get("listing_id") or record.get("listing_id") or "").strip()
+        if not path_id:
+            raise ValueError("recovery_record_url_id_missing")
+        candidate["listing_id"] = path_id
+        if path_id != prior_id:
+            candidate["listing_id_original"] = prior_id
+            candidate["listing_id_corrected_from_url"] = True
+            candidate["listing_id_source"] = "terminal_url_segment"
+            id_corrections.append({
+                "prior_listing_id": prior_id, "listing_id": path_id,
+                "url": url,
+            })
+        elif str(record.get("listing_id") or "") != str(checkpoint_row.get("listing_id") or ""):
+            candidate["listing_id_original"] = str(record.get("listing_id") or "")
+            candidate["listing_id_corrected_from_url"] = True
+            candidate["listing_id_source"] = "terminal_url_segment"
+            id_corrections.append({
+                "prior_listing_id": str(record.get("listing_id") or ""),
+                "listing_id": path_id, "url": url,
+            })
+        candidate["url"] = url
+        candidate["page_number"] = checkpoint_row.get("page_number") or record.get("page_number")
+        if not candidate.get("page_number"):
+            raise ValueError("recovery_page_number_missing")
+        candidates.append(candidate)
+        html_path = Path(str(candidate.get("html_path") or ""))
+        if (
+            candidate.get("html_validation_status") == "OK"
+            and candidate.get("availability_status") == "ACTIVO"
+            and not candidate.get("needs_rescrape")
+            and html_path.is_file()
+        ):
+            valid_saved_html += 1
+
+    if len({str(row.get("listing_id") or "") for row in candidates}) != len(candidates):
+        raise ValueError("recovery_url_listing_id_collision")
+
+    reusable_recent = load_verified_records(checkpoint_file)
+    return {
+        "batch_id": expected_batch,
+        "scope": expected_scope,
+        "pagination_complete": True,
+        "page_log": pages,
+        "pages_reused_from_checkpoint": len(pages),
+        "records": candidates,
+        "discovered_unique": len(candidates),
+        "id_corrections": id_corrections,
+        "id_correction_count": len(id_corrections),
+        "valid_saved_html_records": valid_saved_html,
+        "pending_records": len(candidates) - valid_saved_html,
+        "recent_verified_records": len(reusable_recent),
+        "verified_records": reusable_recent,
+        "source_paths": {
+            "records": str(records_file),
+            "summary": str(summary_file),
+            "checkpoint": str(checkpoint_file),
+        },
+    }
+
+
+def _recovery_url_key(url: str) -> str:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if host not in {"www.yapo.cl", "yapo.cl"}:
+        return ""
+    return f"{host}{parsed.path.rstrip('/')}"
 
 
 def scope_key(search) -> dict[str, Any]:

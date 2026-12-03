@@ -976,7 +976,7 @@ def extract_listing_fields(
     if profile_link:
         match = re.search(r"/user/profile/id/(\d+)", str(profile_link.get("href") or ""))
         seller_profile_id = match.group(1) if match else ""
-    listing_id_match = re.search(r"/(\d{6,})(?:/|$)", urlsplit(source_url).path)
+    listing_id_match = re.search(r"/(\d{6,})/?$", urlsplit(source_url).path)
     current_listing_id = listing_id_match.group(1) if listing_id_match else ""
     publisher_more_ads = extract_yapo_publisher_more_ads(
         soup,

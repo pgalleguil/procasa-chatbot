@@ -92,7 +92,7 @@ def _md5_url(url: str) -> str:
 
 def _listing_id_from_url(url: str) -> str:
     from urllib.parse import urlparse
-    match = re.search(r"/(\d{6,})(?:/|$)", urlparse(url).path)
+    match = re.search(r"/(\d{6,})/?$", urlparse(url).path)
     return match.group(1) if match else ""
 
 
@@ -386,27 +386,11 @@ def _usable_phone_from_contact_values(values: Any) -> tuple[str, str]:
 
 
 def _fetch_data_contact(url: str, timeout: int = 15) -> dict[str, Any]:
-    """Make an HTTP request to data-contact endpoint to get phone."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "Accept-Language": "es-CL,es;q=0.9,en;q=0.7",
-        "Referer": "https://www.yapo.cl/",
+    """Fail closed: the legacy direct HTTP path has no shared request gate."""
+    return {
+        "success": False, "phone": "", "body": "", "status_code": 0,
+        "error": "YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED",
     }
-    try:
-        import urllib.request
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            phone = _extract_phone_from_response_body(body)
-            return {
-                "success": phone is not None,
-                "phone": phone or "",
-                "body": body[:2000],
-                "status_code": resp.status,
-            }
-    except Exception as exc:
-        return {"success": False, "phone": "", "body": "", "status_code": 0, "error": str(exc)}
 
 
 def _extract_via_playwright(
@@ -414,9 +398,10 @@ def _extract_via_playwright(
     data_contact: str | None = None,
     timeout: int = 20_000,
 ) -> dict[str, Any]:
-    """Use Playwright to load the listing page, click show-phone, and capture the response."""
-    if sync_playwright is None:
-        return {"success": False, "error": "playwright not installed", "phone": ""}
+    """Fail closed until this legacy helper shares the global request gate."""
+    return {
+        "success": False, "error": "YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED", "phone": "",
+    }
 
     captured: dict[str, Any] = {"phone": "", "success": False, "error": ""}
 
@@ -499,6 +484,10 @@ class YapoShowPhoneRevealer:
     """
 
     def __init__(self, proxy_url: str, *, timeout_ms: int = 18_000) -> None:
+        # Sync Playwright callbacks cannot safely wait on the shared gate while
+        # response callbacks must release its permits. Keep contact enrichment
+        # disabled until this helper is migrated to the async controlled adapter.
+        raise RuntimeError("YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED")
         if sync_playwright is None:
             raise RuntimeError("PLAYWRIGHT_UNAVAILABLE")
         if not proxy_url:
@@ -671,9 +660,8 @@ def _extract_via_form_submission(
     timeout: int = 30_000,
     proxy_config: dict | None = None,
 ) -> dict[str, Any]:
-    """Use Playwright to fill and submit the contact form, then extract phone from the response."""
-    if sync_playwright is None:
-        return {"success": False, "error": "playwright not installed", "phone": ""}
+    """Never send generated contact form messages from this utility."""
+    return {"success": False, "error": "CONTACT_FORM_SUBMISSION_DISABLED", "phone": ""}
 
     captured: dict[str, Any] = {"phone": "", "success": False, "error": ""}
     fake_data = _generate_fake_contact_data()

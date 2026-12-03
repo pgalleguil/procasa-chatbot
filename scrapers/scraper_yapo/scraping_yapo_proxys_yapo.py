@@ -660,7 +660,7 @@ def _extract_with_bs4(html: str) -> dict[str, Any]:
             r'https?://(?:photos\.encuentra24\.com|media\.yapo\.cl|img\.yapo\.cl)[^\s"\'\\><]+',
             body, re.I,
         ):
-            raw_u = raw_u.rstrip("\\'\"\)")
+            raw_u = raw_u.rstrip("\\'\"\u0029")
             if _is_real_photo(raw_u) and raw_u not in image_urls:
                 image_urls.append(raw_u)
 
@@ -671,7 +671,7 @@ def _extract_with_bs4(html: str) -> dict[str, Any]:
         r'https?://(?:photos\.encuentra24\.com|media\.yapo\.cl|img\.yapo\.cl)[^\s"\'\\><]+',
         _html_raw, re.I,
     ):
-        raw_u = raw_u.rstrip("\\'\"\)")
+        raw_u = raw_u.rstrip("\\'\"\u0029")
         if _is_real_photo(raw_u) and raw_u not in image_urls:
             image_urls.append(raw_u)
 
@@ -1005,7 +1005,7 @@ def _extract_without_bs4(html: str) -> dict[str, Any]:
         r'https?://(?:photos\.encuentra24\.com|media\.yapo\.cl|img\.yapo\.cl)[^\s"\'\\><]+',
         html, re.I,
     ):
-        raw_u = raw_u.rstrip("\\'\"\)")
+        raw_u = raw_u.rstrip("\\'\"\u0029")
         if _is_property_cdn(raw_u) and raw_u not in image_urls:
             image_urls.append(raw_u)
 
@@ -1377,33 +1377,21 @@ def _extract_next_page_url(html: str, page_url: str) -> str | None:
 
 
 async def _fetch_playwright(url: str, timeout_ms: int = 30_000) -> str:
-    try:
-        from playwright.async_api import async_playwright  # type: ignore
-    except Exception as exc:  # pragma: no cover - optional dependency.
-        raise RuntimeError("playwright not available") from exc
-
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
-        try:
-            page = await browser.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            await page.wait_for_timeout(1200)
-            return await page.content()
-        finally:
-            await browser.close()
+    # This legacy scraper has no ProxyRequestController wiring. Keep its cache
+    # parser usable, but fail closed before any uncapped browser request.
+    raise RuntimeError(
+        "YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED: el transporte legacy está deshabilitado; "
+        "usa el flujo run_operational_search."
+    )
 
 
 def _fetch_http(url: str, cfg: ScraperConfig) -> str:
-    headers = _build_headers(cfg)
-    if curl_requests is not None:
-        resp = curl_requests.get(url, headers=headers, timeout=cfg.request_timeout)
-        resp.raise_for_status()
-        return resp.text
-
-    request = Request(url, headers=headers, method="GET")
-    with urlopen(request, timeout=cfg.request_timeout) as response:
-        data = response.read()
-    return data.decode("utf-8", errors="replace")
+    # This legacy scraper has no shared gate, telemetry, or global stop hook.
+    # It must not send HTTP requests outside the controlled operational flow.
+    raise RuntimeError(
+        "YAPO_SHARED_REQUEST_CONTROLLER_REQUIRED: el transporte legacy está deshabilitado; "
+        "usa el flujo run_operational_search."
+    )
 
 
 def _fetch_html(url: str, cfg: ScraperConfig, *, allow_playwright_fallback: bool = True) -> tuple[str, str]:

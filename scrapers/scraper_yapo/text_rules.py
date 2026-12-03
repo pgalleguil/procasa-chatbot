@@ -82,6 +82,50 @@ OTHER_CONTACT_OWNER = re.compile(r"\b(?:trato|contacto|comunicarse)\s+direct[oa]
 MARKETING_CONTEXT = re.compile(r"\b(?:contactenos|contactanos|agendamos visitas|coordinamos visitas|te asesoramos|le asesoramos|asesoramos en|gestionamos el credito|ayudamos a gestionar|canje|cartera de propiedades|comision de venta|comision del comprador)\b")
 
 
+# A contact signature may follow the label on a separate HTML line.
+# Require a capitalized multi-token personal name; do not mistake phone,
+# channel or generic appointment instructions for a person's identity.
+NAMED_CONTACT = re.compile(
+    r"(?:^|[\r\n.!?;])\s*(?:[Cc]ontacto|[Cc]ontactar\s+a|[Cc]omunicarse\s+con)"
+    r"\s*:?\s*([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+(?:[ \t]+(?:de|del|la|los|las|[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ'-]+)){1,4})"
+    r"(?=\s*(?:[\r\n.!?;,:]|$))"
+)
+GENERIC_CONTACT = {"informacion", "whatsapp", "telefono", "celular", "correo", "numero",
+                   "interesados", "visita", "visitas", "contacto", "ventas", "via", "por"}
+
+
+def _named_contact_conflict(row):
+    """Check explicit named contacts, including a single-token publisher alias.
+
+    An unrelated name is a review signal, never an automatic broker label.
+    """
+    names = []
+    for field in ("publicador_visible", "contact_name", "seller_name", "seller_jsonld_name"):
+        value = _confirmed_identity_values(row).get(field)
+        if value:
+            names.append(set(normalize_text(value).split()))
+    if not names:
+        return ""
+    raw = str(row.get("description") or row.get("descripcion") or "")
+    plain = re.sub(r"<(?:br\b[^>]*|/p|/div|/li)>", "\n", unescape(raw), flags=re.I)
+    plain = re.sub(r"<[^>]*>", " ", plain)
+    for match in NAMED_CONTACT.finditer(plain):
+        tokens = set(normalize_text(match.group(1)).split())
+        if len(tokens) < 2 or tokens & GENERIC_CONTACT:
+            continue
+        if not any(tokens & known for known in names):
+            return match.group(1)
+    return ""
+
+
+def _description_has_substance(row):
+    """Do not promote a bare 'Casa' or a nearly empty description using metadata alone."""
+    description = str(row.get("description") or row.get("descripcion") or "")
+    plain = normalize_text(re.sub(r"<[^>]*>", " ", unescape(description)))
+    tokens = [token for token in plain.split() if token not in {"de", "la", "el", "en", "y", "con", "un", "una", "se"}]
+    return len(tokens) >= 6 and len(set(tokens)) >= 5
+
+
 def _owner_corroboration(row):
     """A portal's self-reported owner attribute supports probability, not title.
     
@@ -126,15 +170,17 @@ def _owner_corroboration(row):
                                profile_status in {"BLOCKED", "ERROR", "INVALID", "NO_VERIFICADO"} and
                                any(word in str(profile.get("reason") or "").lower() for word in ("block", "error", "fail")))
     valid = str(row.get("html_validation_status") or "").upper() == "OK" and row.get("filter_status") == "PASA"
-    no_match = registry.get("available") is True and registry.get("matched") is not True and not registry.get("conflict")
+    no_match = registry.get("available") is True and registry.get("matched") is False and not registry.get("conflict")
+    description_substantial = _description_has_substance(row)
     return {"portal_owner_attribute": positive, "professional_type": professional,
             "publisher_identity_confirmed": name_ok, "profile_id_available": pid.isdigit(),
             "profile_enumeration_complete": profile_complete,
             "additional_real_estate_ads_observed": len(rail_ids | other_profile_ids),
             "activity_unresolved": unresolved_activity, "rail_status": rail_status or "unknown",
             "registry_checked_no_match": no_match, "valid_in_scope": valid,
+            "description_substantial": description_substantial,
             "eligible": bool(positive and name_ok and pid.isdigit() and valid and no_match
-                             and not professional and not unresolved_activity),
+                             and not professional and not unresolved_activity and description_substantial),
             "profile_scope": "COMPLETE_OBSERVED" if profile_complete else "INCOMPLETE_NOT_PROOF_OF_SINGLE_AD"}
 
 
@@ -194,8 +240,12 @@ def classify_text(row):
         add(broker, "TEXT_PORTAL_PROFESSIONAL_TYPE", "listing_advertiser_type",
             str(row.get("listing_advertiser_type") or row.get("seller_type") or ""),
             family="portal_attribute", strength="MEDIA")
-    if _explicit_seller_contact_mismatch(row):
+    named_contact = _named_contact_conflict(row)
+    if named_contact or _explicit_seller_contact_mismatch(row):
         owner_conflict = True
+        add(weak, "TEXT_NAMED_CONTACT_MISMATCH", "description",
+            "Contacto explícito distinto de las identidades confirmadas del publicador.",
+            family="contact_identity", strength="BAJA")
     if owners and broker:
         contradictions.append({"rule_id": "TEXT_OWNER_AND_BROKER_CONFLICT",
                                "reason": "Declaración de propietario y señales de corretaje simultáneas."})
@@ -230,6 +280,8 @@ def classify_text(row):
     else:
         state = "INCIERTO"
         reason = "Evidencia insuficiente o contradictoria; requiere revisión del equipo comercial."
+        if corroboration["portal_owner_attribute"] and not corroboration["description_substantial"] and not owners:
+            reason = "Atributo Propietario presente, pero descripción demasiado breve para evaluar señales comerciales."
     return {"state": state, "classification_state": state, "reason": reason, "classification_reason": reason,
             "source": "deterministic_text_rules", "text_analysis_mode": "RULES_ONLY",
             "broker_evidence": broker, "owner_evidence": owners,

@@ -526,6 +526,7 @@ def _extraction_issues(extracted: dict[str, Any]) -> list[str]:
     commune_evidence = extracted.get("comuna_evidence") if isinstance(extracted.get("comuna_evidence"), dict) else {}
     if not extracted.get("comuna") or commune_evidence.get("status") != "confirmed_detail":
         issues.append("detail_commune_not_confirmed")
+    issues.extend(extracted.get("surface_validation_issues") or [])
     return issues
 
 
@@ -1702,7 +1703,9 @@ def run_search(
                     "body_text_len": len(description),
                     "descripcion_len": len(description),
                     "descripcion_is_truncated": bool(extracted.get("descripcion_is_truncated")),
-                    "descripcion_source": extracted.get("description_source") or "",
+                    "descripcion_source": extracted.get("descripcion_source") or extracted.get("description_source") or "",
+                    "description_truncation_reason": extracted.get("description_truncation_reason") or "",
+                    "listing_advertiser_type_source": extracted.get("listing_advertiser_type_source") or "",
                     "description_available": bool(description.strip()),
                     "publicador_visible": extracted.get("publicador_visible") or "",
                     "publicador": extracted.get("publicador_visible") or extracted.get("contact_name") or "",
@@ -1749,7 +1752,9 @@ def run_search(
                     "m2_construidos": extracted.get("m2_construidos"),
                     "m2_totales": extracted.get("m2_totales"),
                     "superficie_total": extracted.get("superficie_total") or extracted.get("m2_totales"),
-                    "superficie_util": extracted.get("superficie_util") or extracted.get("m2_construidos"),
+                    "superficie_util": extracted.get("superficie_util"),
+                    "surface_evidence": extracted.get("surface_evidence") or {},
+                    "surface_validation_issues": extracted.get("surface_validation_issues") or [],
                     "direccion_exacta": extracted.get("direccion_exacta"),
                     "fecha_publicacion": extracted.get("fecha_publicacion") or "",
                     "fecha_publicacion_raw": extracted.get("fecha_publicacion_raw") or "",

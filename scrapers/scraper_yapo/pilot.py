@@ -85,6 +85,8 @@ class _PrefetchedDetail:
 def _portal_block_reason(evidence: Any) -> str:
     """Reduce a portal-block exception to a safe status label for batch metrics."""
     text = str(evidence or "").upper()
+    if "HTTP_200_CHALLENGE" in text or "CF_MITIGATED_CHALLENGE" in text:
+        return "HTTP_200_CHALLENGE"
     match = re.search(r"\b(?:HTTP(?:_STATUS)?\s*[:=]?\s*)?(401|403|407|429|503|520|521|522|523)\b", text)
     return f"HTTP_{match.group(1)}" if match else "YAPO_BLOCKED_STATUS_UNKNOWN"
 

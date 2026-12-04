@@ -201,3 +201,104 @@ async def test_admin_alert_has_no_customer_link_and_records_provider_id():
     assert "WhatsApp no vinculado" in sender.call_args.args[2]
     assert "https://" not in sender.call_args.args[2]
     assert docs.update_one.call_args.args[1]["$set"]["whatsapp_invitation.admin_alert.provider_message_id"] == "admin-1"
+
+
+@pytest.mark.parametrize("collection", ["visitas", "contracts"])
+@pytest.mark.parametrize("kind", ["otp", "confirmation"])
+@pytest.mark.parametrize("scenario,expected_calls,expected_state,expected_transport", [
+    ("connected", ["exec"], "accepted", "executive_wasender_api"),
+    ("disconnected", ["office"], "accepted", "office_wasender_api"),
+    ("definite_rejection", ["exec", "office"], "accepted", "office_wasender_api"),
+    ("uncertain", ["exec"], "delivery_unknown", "executive_wasender_api"),
+    ("recipient_rejected", ["exec"], "rejected", "executive_wasender_api"),
+    ("office_unavailable", [], "rejected", "office_wasender_api"),
+    ("duplicate", [], "not_claimed", None),
+    ("superseded", [], "superseded", None),
+])
+def test_commercial_document_lifecycle(collection, kind, scenario, expected_calls, expected_state, expected_transport):
+    from datetime import datetime, timezone
+    from chatbot import document_executive_delivery as mod
+    generation = datetime.now(timezone.utc)
+    doc = {"_id": "doc", "created_by": "owner", "phone": "+56912345678",
+           "status": "otp_requested" if kind == "otp" else "signed"}
+    docs = Mock()
+    docs.find_one.side_effect = [doc, None if scenario == "superseded" else {"_id": "doc"}, {"_id": "doc"}]
+    docs.update_one.return_value = SimpleNamespace(modified_count=0 if scenario == "duplicate" else 1)
+    executive = {"user_id": "owner", "session_id": "133526", "token": "exec"}
+    office = {"user_id": "office", "session_id": "office", "token": "office"}
+    owner = Mock(return_value=executive)
+    if scenario in ("disconnected", "office_unavailable"):
+        owner.side_effect = mod.OfficeDocumentFallback("session_disconnected")
+    sends = []
+    def dispatch(session, recipient, message):
+        sends.append(session["token"])
+        assert recipient == doc["phone"]
+        if session == executive:
+            if scenario == "definite_rejection":
+                return "rejected", None, "session_disconnected"
+            if scenario == "uncertain":
+                return "delivery_unknown", None, "provider_transport_uncertain"
+            if scenario == "recipient_rejected":
+                return "rejected", None, "recipient_not_registered"
+        return "accepted", "provider-1", None
+    with patch.object(mod, "resolve_document_owner_session", owner), \
+         patch.object(mod, "office_session", return_value=None if scenario == "office_unavailable" else office), \
+         patch.object(mod, "dispatch_document", side_effect=dispatch), \
+         patch("chatbot.whatsapp_client.throttle_outgoing_message_sync"):
+        result = mod.send_document_lifecycle({collection: docs}, collection, "doc", doc["phone"],
+                                             "sensitive-test-otp" if kind == "otp" else "signed",
+                                             kind, generation=generation if kind == "otp" else None)
+    assert result == expected_state
+    assert sends == expected_calls
+    if expected_transport is None:
+        return
+    claim = docs.update_one.call_args_list[0].args[0]
+    slot = "whatsapp_lifecycle." + kind
+    if kind == "otp":
+        assert claim["security.last_otp_request"] == generation
+        assert claim[slot + ".generation"] == {"$ne": generation}
+    else:
+        assert "delivery_unknown" in claim[slot + ".state"]["$nin"]
+        assert claim["notifications.whatsapp_sent_at"] is None
+    update = docs.update_one.call_args.args[1]
+    assert update["$set"][slot + ".state"] == expected_state
+    assert update["$set"][slot + ".transport"] == expected_transport
+    assert "sensitive-test-otp" not in str(update)
+    if expected_state == "accepted":
+        msg = update["$push"]["messages"]
+        assert msg["sender_session_id"] == ("office" if expected_transport == "office_wasender_api" else "133526")
+        assert msg["provider_message_id"] == "provider-1"
+        assert msg["message_type"] == kind + "_sent"
+        assert ("notifications.whatsapp_sent_at" in update["$set"]) == (kind == "confirmation")
+    else:
+        assert "messages" not in update["$push"]
+        assert "notifications.whatsapp_sent_at" not in update["$set"]
+
+
+def test_lifecycle_owner_resolution_does_not_require_customer_login():
+    from chatbot import document_executive_delivery as mod
+    users = Mock()
+    users.find_one.return_value = {"_id": "owner", "telefono": "+56912345678", "wasender": {"session_id": "123"}}
+    session = {"user_id": "owner", "session_id": "123", "token": "test"}
+    doc = {"created_by": "owner-email", "status": "signed",
+           "whatsapp_invitation": {"transport": "executive_wasender_api", "sender_user_id": "owner"}}
+    with patch.object(mod, "_session", return_value=session), \
+         patch.object(mod, "_session_status", return_value="connected"), \
+         patch.object(mod, "verify_provider_sender_identity") as verify:
+        assert mod.resolve_document_owner_session({"usuarios": users}, doc) == session
+        users.find_one.assert_called_once_with({"username": "owner-email", "is_active": True, "rol": "agente"})
+        verify.assert_called_once_with(session, expected_phone="+56912345678", force=True)
+        doc["whatsapp_invitation"]["sender_user_id"] = "other"
+        with pytest.raises(HTTPException):
+            mod.resolve_document_owner_session({"usuarios": users}, doc)
+
+
+@pytest.mark.parametrize("recipient,pilot", [("+56998765432", False), ("+56912345678", True)])
+def test_lifecycle_rejects_recipient_changes_and_pilot_scope(recipient, pilot):
+    from chatbot import document_executive_delivery as mod
+    docs = Mock()
+    docs.find_one.return_value = {"_id": "doc", "phone": "+56912345678", "pilot_test": pilot}
+    with patch.object(mod, "dispatch_document") as dispatch, pytest.raises(HTTPException):
+        mod.send_document_lifecycle({"visitas": docs}, "visitas", "doc", recipient, "message", "confirmation")
+    dispatch.assert_not_called()
+    docs.update_one.assert_not_called()

@@ -514,3 +514,44 @@ async def test_office_pilot_alert_and_customer_questions_are_separate_and_unique
     assert db.visitas_pilot.count_documents({}) == 0
     db.leads.update_one({"_id":legacy},{"$set":{"lifecycle.current_assignment_cycle_id":"active-cycle"}})
     assert not effects._contact_isolated(db,p.ADMIN_PHONE)
+
+
+def test_real_visit_typo_escalates_existing_assignment_to_hot(db, monkeypatch):
+    from chatbot import crm_service
+    from chatbot.conversation_policy import should_offer_visit_data
+    from chatbot.constants import LeadIntent
+    from chatbot.executive_semantics import intent
+    phone = "+56900001234"
+    lead_id = db[crm_service.COLLECTION_CONVERSATIONS].insert_one({
+        "phone": phone, "lead_temperature_effective":"COLD",
+        "stage":"NEW", "last_intent":"ASK_INFO"
+    }).inserted_id
+    cycle_id = db.crm_assignment_cycles.insert_one({
+        "lead_id":lead_id, "assignment_cycle_id":"visit-hot-regression-cycle",
+        "assigned_to_user_id":str(OWNER), "cycle_status":"active",
+        "unassigned_at":None, "temperature_at_assignment":"COLD",
+        "sla_segments":[{"policy":"NON_HOT","segment_start":NOW-timedelta(minutes=30),
+                         "segment_end":None,"end_reason":None}]
+    }).inserted_id
+    monkeypatch.setattr(crm_service,"get_db",lambda:db)
+    monkeypatch.setattr(crm_service,"log_event",lambda *a,**k:None)
+    msg = "me interesa visistarla"
+    assert should_offer_visit_data(msg,"consulta_general")
+    assert intent(msg) == "ASK_VISIT"
+    assert crm_service.CrmService.update_intent(phone,LeadIntent.ASK_VISIT)
+    saved = db[crm_service.COLLECTION_CONVERSATIONS].find_one({"_id":lead_id})
+    cycle = db.crm_assignment_cycles.find_one({"_id":cycle_id})
+    assert saved["last_intent"] == "ASK_VISIT"
+    assert saved["lead_temperature_effective"] == "HOT"
+    assert saved["lifecycle"]["hot_since"]
+    assert cycle["temperature_at_assignment"] == "HOT"
+    assert cycle["hot_started_at"]
+    assert cycle["sla_segments"][0]["segment_end"] is not None
+    assert cycle["sla_segments"][1]["policy"] == "HOT"
+    assert cycle["assigned_to_user_id"] == str(OWNER)
+    original_hot = cycle["hot_started_at"]
+    crm_service.CrmService.update_intent(phone,LeadIntent.ASK_VISIT)
+    after = db.crm_assignment_cycles.find_one({"_id":cycle_id})
+    assert after["hot_started_at"] == original_hot
+    assert len(after["sla_segments"]) == 2
+    assert db.crm_assignment_cycles.count_documents({"lead_id":lead_id}) == 1

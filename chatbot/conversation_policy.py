@@ -322,6 +322,7 @@ def replace_repeated_visit_question(
 
 def is_explicit_visit_intent(message: str) -> bool:
     """Detect operational visit intent without treating generic interest as a visit."""
+    from .visit_intent_signal import explicit_visit_request
     normalized = _normalize_text(message)
     if not normalized:
         return False
@@ -350,7 +351,7 @@ def is_explicit_visit_intent(message: str) -> bool:
         normalized,
     ):
         return False
-    return bool(any(pattern.search(normalized) for pattern in _VISIT_INTENT_RE))
+    return explicit_visit_request(message) or bool(any(pattern.search(normalized) for pattern in _VISIT_INTENT_RE))
 
 
 

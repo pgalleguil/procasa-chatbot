@@ -57,6 +57,10 @@ def intent(text, previous_agent=""):
         return "MIXED_NEEDS" if re.search(r'\bcomprar\b', msg) else "OWNER_SELL"
     if not re.match(r'no\b', msg) and re.search(r'\b(?:quiero|necesito) (?:arrendar|alquilar) mi\b', msg):
         return "OWNER_RENT"
+    # Run the shared affirmative visit recognizer before generic interest.
+    from .visit_intent_signal import explicit_visit_request
+    if explicit_visit_request(text):
+        return "ASK_VISIT"
     # Explicit visit language from real conversations, without inventing a date.
     if any(re.search(r'\b(?:coordinar verl[oa]|me (?:gustaria|encantaria) (?:verl[oa]|visitarl[oa])|es posible visitar|podemos agendar visita|cuando se puede (?:ver|visitar))\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
         return "ASK_VISIT"

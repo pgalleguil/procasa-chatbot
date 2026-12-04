@@ -39,7 +39,10 @@ def reserve_owner_check(db, *, key, code, operation, owner_identity,
     try:
         result = coll.update_one(query, {"$set": fields, "$unset": {
             "confirmed_at": "", "verified": "", "evidence_provider_id": "",
-            "request_provider_id": "", "sent_at": "", "clarification_provider_id": ""}}, upsert=not bool(record))
+            "request_provider_id": "", "sent_at": "", "clarification_provider_id": "",
+            "reply_action": "", "reply_evidence_id": "", "reply_observed_at": "",
+            "clarification_content_sha256": "", "clarification_state": "", "clarification_reason": "",
+            "request_echo_id": "", "clarification_echo_id": "", "clarification_reserved_at": ""}}, upsert=not bool(record))
         return bool(result.modified_count or result.upserted_id is not None)
     except DuplicateKeyError:
         return False

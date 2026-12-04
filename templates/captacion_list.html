@@ -4650,6 +4650,7 @@
                             <th>Origen</th>
                             <th>Operación</th>
                             <th>Tipo</th>
+                            <th>Contacto utilizable</th>
                             {% set precio_sort = current_sorts.get('precio') %}
                             <th class="text-center sortable" data-col="precio" title="{{ 'Orden actual: ascendente.' if precio_sort and precio_sort.direction == 'asc' else 'Orden actual: descendente.' if precio_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Precio {% if precio_sort %}<span class="sort-direction">{{ '↑ asc.' if precio_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             {% set probability_sort = current_sorts.get('owner_probability') %}
@@ -4668,7 +4669,14 @@
                                 <div class="mobile-cell-value"><span class="operation-text">{{ item.operacion|title }}</span></div>
                             </td>
                             <td data-label="Tipo">
-                                <div class="mobile-cell-value">{{ item.tipo_propiedad }}</div>
+                                <div class="mobile-cell-value">
+                                    {{ item.tipo_propiedad }}
+                                    {% if item.dormitorios or item.banos %}<div class="small text-secondary">{{ item.dormitorios if item.dormitorios is not none else '—' }} dorm. · {{ item.banos if item.banos is not none else '—' }} baños</div>{% endif %}
+                                    {% if item.m2_construidos or item.superficie_total or item.superficie_util %}<div class="small text-secondary">{% if item.m2_construidos %}Construida {{ item.m2_construidos }} m²{% endif %}{% if item.superficie_total %} · Total {{ item.superficie_total }} m²{% endif %}{% if item.superficie_util %} · Útil {{ item.superficie_util }} m²{% endif %}</div>{% endif %}
+                                </div>
+                            </td>
+                            <td data-label="Contacto utilizable">
+                                <div class="mobile-cell-value small" title="{{ item.contact_status }}">{{ item.contact_display }}</div>
                             </td>
                             <td class="text-center price-cell" data-label="Precio">
                                 <div class="mobile-cell-value">
@@ -4903,6 +4911,7 @@
                             <th class="sortable" data-col="comuna" title="Clic: agregar, cambiar dirección o quitar este criterio." style="cursor:pointer;user-select:none;">Comuna <i class="fa-solid {{ 'fa-sort-up' if comuna_sort and comuna_sort.direction == 'asc' else 'fa-sort-down' if comuna_sort else 'fa-sort' }} ms-1"></i>{% if comuna_sort %}<span class="sort-priority">{{ comuna_sort.priority }}</span>{% endif %}</th>
                             <th>Origen</th>
                             <th class="text-center">Precio</th>
+                            <th>Contacto utilizable</th>
                             {% if has_new_yapo_items %}
                             <th class="text-center">Anunciante</th>
                             {% endif %}
@@ -4932,6 +4941,9 @@
                                 {% if item.price_source_warning %}
                                 <div class="price-source-warning"><i class="fa-solid fa-triangle-exclamation me-1"></i>{{ item.price_source_warning }}</div>
                                 {% endif %}
+                            </td>
+                            <td data-label="Contacto utilizable">
+                                <span class="small" title="{{ item.contact_status }}">{{ item.contact_display }}</span>
                             </td>
                             {% if has_new_yapo_items %}
                             <td class="text-center" data-label="Anunciante">

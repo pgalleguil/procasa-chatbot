@@ -15,6 +15,11 @@ def _area_number(value):
         token = token.replace("." if decimal == "," else ",", "").replace(decimal, ".")
     elif token.count(".") > 1 or token.count(",") > 1:
         token = token.replace(".", "").replace(",", "")
+    elif re.fullmatch(r"\d{1,3}[.,]\d{3}", token):
+        # Chilean area listings commonly use 1.500 m² for one thousand five
+        # hundred square metres. A single three-digit group is a thousands
+        # separator in this domain; decimal areas remain supported otherwise.
+        token = token.replace(".", "").replace(",", "")
     else:
         token = token.replace(",", ".")
     try:
@@ -49,9 +54,9 @@ def reconcile_surfaces(parsed):
     text = re.sub(r"\s+", " ", text)
     units = r"(?:m2|mt2|mts2|m\s*2|metros cuadrados)"
     number = r"(\d+(?:[.,]\d+)*)"
-    labels = {"built": r"(?:superficie\s+construida(?:\s*(?:\([^)]*\)|util|habitable))?|construccion|construidos?|construidas?)",
-              "total": r"(?:superficie\s+total(?:\s+del?\s+terreno)?|superficie\s+(?:del?|de)\s+terreno|terreno(?:\s+total)?|totales)",
-              "usable": r"(?:superficie\s+util|utiles)"}
+    labels = {"built": r"(?:(?:superficie|area)\s+construida(?:\s*(?:\([^)]*\)|util|habitable))?|construccion|construidos?|construidas?)",
+              "total": r"(?:(?:superficie|area)\s+total(?:\s+del?\s+terreno)?|superficie\s+(?:del?|de)\s+terreno|terreno(?:\s+total)?|totales)",
+              "usable": r"(?:(?:superficie|area)\s+util|utiles)"}
     # m2 -> explicit label, or label -> m2. No unlabelled m2 guesses.
     for kind, label in labels.items():
         for pattern in (

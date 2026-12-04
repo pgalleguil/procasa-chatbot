@@ -219,7 +219,12 @@ def test_contact_channels_are_reported_only_from_current_publisher_card():
         html,
         source_url="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/87654321",
     )
+    assert fields["contact_button_available"] is True
     assert fields["contact_available"] is True
+    assert fields["contact_data_available"] is True
+    assert fields["contact_status"] == "CONTACT_DATA_AVAILABLE"
+    assert fields["contact_phone"] == "+56911112222"
+    assert fields["contact_email"] == ""
     assert fields["contact_phone_available"] is True
     assert fields["contact_phone_data_available"] is True
     assert fields["contact_email_available"] is False
@@ -255,7 +260,9 @@ def test_current_detail_schema_extracts_area_jsonld_address_and_contact_actions(
     assert enriched["direccion_exacta"] == "Avenida de prueba 123"
     assert enriched["m2_totales"] == 250
     assert enriched["m2_construidos"] == 120
-    assert fields["contact_available"] is True
+    assert fields["contact_available"] is False
+    assert fields["contact_data_available"] is False
+    assert fields["contact_status"] == "CONTACT_BUTTON_ONLY"
     assert fields["contact_phone_button_available"] is True
     assert fields["contact_phone_available"] is False
     assert fields["contact_phone_data_available"] is False

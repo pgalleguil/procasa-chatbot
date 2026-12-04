@@ -12,6 +12,7 @@ from captacion_visibility import (
     commercial_visibility_exclusion_reasons,
     is_commercially_usable_yapo_document,
     is_new_yapo_cohort,
+    is_new_yapo_operational_cohort,
 )
 
 
@@ -282,6 +283,97 @@ def test_kpi_query_builder_uses_visibility_predicate():
     })
     assert collection.count_documents(queries["available"]) == 71
     assert collection.count_documents(queries["management"]) == 0
+
+
+def _new_operational_yapo_doc(listing_id, **overrides):
+    url = f"https://www.yapo.cl/bienes-raices-venta-de-propiedades-departamentos/santiago/{listing_id}"
+    doc = _complete_yapo_doc(
+        listing_id,
+        state="INCIERTO",
+        batch_id="yapo_santiago_depto_venta_uf_20261203",
+        source_batch_id="yapo_santiago_depto_venta_uf_20261203",
+        url=url,
+        canonical_url=url,
+        source="owner_hunt",
+        operational_collection_hold=False,
+        operational_batch_incomplete=False,
+        commercial_listing_eligible=True,
+        pipeline_state="CLASSIFIED",
+        pipeline_complete=True,
+        filter_status="PASA",
+        availability_status="ACTIVO",
+        html_validation_status="OK",
+        scrape_stage="processed",
+    )
+    doc.update(overrides)
+    return doc
+
+
+def test_new_operational_yapo_batches_require_explicit_commercial_release():
+    valid = _new_operational_yapo_doc("90050001")
+    held = _new_operational_yapo_doc("90050002", operational_collection_hold=True)
+    pending = _new_operational_yapo_doc("90050003", pipeline_complete=False, pipeline_state="UNCERTAIN_PENDING_REVIEW")
+    not_eligible = _new_operational_yapo_doc("90050004", commercial_listing_eligible=False)
+    removed = _new_operational_yapo_doc(
+        "90050005", availability_status="DESACTIVADO", html_validation_status="LISTING_REMOVED", scrape_stage="ad_removed",
+    )
+    out_of_filter = _new_operational_yapo_doc("90050006", filter_status="FUERA_DE_FILTRO")
+
+    assert is_new_yapo_cohort(valid)
+    assert is_new_yapo_operational_cohort(valid)
+    assert commercial_visibility_exclusion_reasons(valid) == []
+    assert "lote_yapo_retenido_para_auditoria" in commercial_visibility_exclusion_reasons(held)
+    assert "pipeline_yapo_incompleto" in commercial_visibility_exclusion_reasons(pending)
+    assert "sin_aprobacion_comercial_explicita" in commercial_visibility_exclusion_reasons(not_eligible)
+    assert "anuncio_retirado_confirmado" in commercial_visibility_exclusion_reasons(removed)
+    assert "fuera_de_filtros_comerciales" in commercial_visibility_exclusion_reasons(out_of_filter)
+
+
+def test_new_operational_yapo_is_hidden_from_list_count_and_distribution():
+    from captacion_assignment_eligibility import assignment_eligibility
+
+    collection = mongomock.MongoClient().URLS.propiedades_captacion
+    held = _new_operational_yapo_doc("90051001", operational_collection_hold=True)
+    candidate = _new_operational_yapo_doc("90051002")
+    collection.insert_many([held, candidate])
+    visible_query = apply_captacion_visibility({"classification.state": "INCIERTO"})
+    assert [row["listing_id"] for row in collection.find(visible_query)] == ["90051002"]
+
+    ready, reasons = assignment_eligibility(held)
+    assert ready is False
+    assert "yapo_operational_collection_hold" in reasons
+    assert "yapo_operational_batch_not_commercially_eligible" in reasons
+
+    distribution_query = apply_captacion_visibility(
+        api_captacion._distribution_candidate_query(candidate_portal="yapo")
+    )
+    distribution_ids = {row["listing_id"] for row in collection.find(distribution_query, {"listing_id": 1})}
+    assert distribution_ids == {"90051002"}
+
+
+def test_crm_model_separates_surface_types_and_contact_button_from_contact_data():
+    from bson import ObjectId
+
+    model = api_captacion.normalize_captacion_document({
+        "_id": ObjectId(), "origen": "yapo", "listing_id": "90052001",
+        "contact_button_available": True, "contact_data_available": False,
+        "dormitorios": 2, "banos": 1, "m2_construidos": 78,
+        "superficie_total": 92, "superficie_util": 72,
+    })
+    assert model["dormitorios"] == 2 and model["banos"] == 1
+    assert model["m2_construidos"] == 78
+    assert model["superficie_total"] == 92 and model["superficie_util"] == 72
+    assert model["contact_data_available"] is False
+    assert model["contact_status"] == "CONTACT_BUTTON_ONLY"
+    assert model["contact_display"] == "Botón del portal; dato no extraído"
+
+    actual = api_captacion.normalize_captacion_document({
+        "_id": ObjectId(), "origen": "yapo", "listing_id": "90052002",
+        "contact_button_available": True, "contact_phone": "+56912345678",
+    })
+    assert actual["contact_data_available"] is True
+    assert actual["contact_status"] == "CONTACT_DATA_AVAILABLE"
+    assert "Teléfono: +56912345678" in actual["contact_display"]
 
 
 def test_admin_diagnostics_http_endpoint_is_scoped_and_role_protected(monkeypatch):

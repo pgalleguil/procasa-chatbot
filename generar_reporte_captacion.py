@@ -35,6 +35,7 @@ try:
     from chatbot.storage import get_db
     from chatbot.constants import CHILE_TZ
     from config import Config
+    from captacion_visibility import apply_captacion_visibility
 except ImportError as e:
     print(f"[ERROR] No se pudo importar módulos del proyecto: {e}")
     print("Asegúrate de ejecutar desde el directorio raíz del proyecto.")
@@ -188,7 +189,7 @@ def cargar_captaciones(db):
     Devuelve una lista de dicts normalizados.
     """
     print("[DATA] Consultando MongoDB...")
-    query = {"details.es_propietario_directo": True}
+    query = apply_captacion_visibility({"details.es_propietario_directo": True})
     projection = {
         "_id": 1,
         "url": 1,

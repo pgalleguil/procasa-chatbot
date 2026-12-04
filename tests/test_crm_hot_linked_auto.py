@@ -855,3 +855,69 @@ def test_visit_context_existing_signed_order_blocks_repeat_data_request():
     assert docs.find_one.call_args.args[0]["pilot_test"] == {"$ne": True}
     assert "RUT" not in hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW,
                                           visit_document=result)
+
+
+def test_second_channel_fresh_visit_is_the_only_dispatch_trigger():
+    from chatbot.visit_data_dispatch import candidate
+    lead, add = _visit_history_fixture()
+    add("customer", "Mi correo es cliente@example.com", 1)
+    add("customer", "Me gustaría coordinar una visita", 2, executive=True,
+        timestamp=(NOW - timedelta(minutes=1)).isoformat())
+    kwargs = {"session_id": "123", "pending_message_id": "2", "now": NOW}
+    context, message = candidate(lead, **kwargs)
+    assert context["source"] == "executive"
+    assert "RUT" in message and "correo" not in message
+    assert "soy " not in message
+    assert candidate(lead, **{**kwargs, "pending_message_id": "1"}) is None
+    assert candidate(lead, **{**kwargs, "session_id": "999"}) is None
+    assert candidate(lead, **{**kwargs, "now": NOW + timedelta(minutes=11)}) is None
+    add("human_agent", "Perfecto, yo lo coordino", 3, executive=True,
+        timestamp=(NOW - timedelta(seconds=30)).isoformat())
+    assert candidate(lead, **kwargs) is None
+
+
+def test_second_channel_does_not_ask_again_after_hot_data_message():
+    from chatbot.visit_data_dispatch import candidate
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1)
+    add("automation", "Para preparar tu orden de visita, ¿me podrías indicar tu RUT y correo electrónico?",
+        2, executive=True, source="crm_hot_auto_api", timestamp=(NOW - timedelta(minutes=2)).isoformat())
+    add("customer", "Quiero visitar el departamento", 3, executive=True,
+        timestamp=(NOW - timedelta(minutes=1)).isoformat())
+    assert candidate(lead, session_id="123", pending_message_id="3", now=NOW) is None
+
+
+@pytest.mark.parametrize("result", ["accepted", "delivery_unknown", "rejected"])
+def test_visit_dispatch_reserves_one_attempt_and_never_credits_human(monkeypatch, result):
+    from unittest.mock import Mock
+    import mongomock
+    from chatbot import visit_data_dispatch as mod
+    now = datetime.now(timezone.utc)
+    lead, add = _visit_history_fixture()
+    lead["_id"] = ID
+    add("customer", "Me gustaría coordinar una visita", 2, executive=True,
+        timestamp=(now - timedelta(seconds=10)).isoformat())
+    db = mongomock.MongoClient().test
+    db.leads.insert_one(lead)
+    monkeypatch.setenv("PROCASA_VISIT_DATA_REQUESTS_ENABLED", "1")
+    monkeypatch.setattr(mod, "broker_evidence", lambda lead: False)
+    monkeypatch.setattr(mod, "eligible_manual_session", lambda *args, **kwargs: {
+        "session": {"session_id": "123", "user_id": OWNER, "token": "test"}, "recipient": lead["phone"]})
+    monkeypatch.setattr(mod, "_session_status", lambda session: "connected")
+    monkeypatch.setattr(mod, "throttle_outgoing_message_sync", lambda: None)
+    dispatch = Mock(return_value=(result, "provider-1" if result == "accepted" else None, None))
+    monkeypatch.setattr(mod, "dispatch_document", dispatch)
+    args = dict(lead_id=ID, cycle_id=CYCLE, owner_id=OWNER, session_id="123",
+                pending_message_id="2", now=now)
+    assert mod.maybe_send(db, **args) == result
+    assert mod.maybe_send(db, **args) in ("duplicate", "session_busy", "not_candidate")
+    dispatch.assert_called_once()
+    row = db[mod.OUTBOX].find_one({})
+    assert row["mode"] == mod.MODE and row["state"] == result
+    messages = db.leads.find_one({"_id": ID})["messages"]
+    sent = [m for m in messages if m.get("source") == mod.MODE]
+    assert len(sent) == (1 if result == "accepted" else 0)
+    if sent:
+        assert sent[0]["actor_type"] == "automation" and sent[0]["automatic"] is True
+    if result == "delivery_unknown":
+        assert db[mod.SESSION_GUARD].find_one({"_id": "123"})["state"] == "paused"

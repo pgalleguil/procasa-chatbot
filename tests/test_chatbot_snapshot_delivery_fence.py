@@ -228,3 +228,41 @@ def test_429_retry_rejects_new_inbound_during_new_generation(sandbox, monkeypatc
     assert second["state"] in {queue.ST_RESPONDED, queue.ST_FAILED_RETRYABLE}
     if second["state"] == queue.ST_RESPONDED:
         assert "nuevo dato" not in calls[-1] or len(calls) == 2
+
+
+def test_delayed_provider_timestamp_is_independent_of_queue_schedule(sandbox, caplog):
+    db = sandbox
+    queue.ensure_queue_indexes(db)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    original = now - timedelta(hours=10)
+    arrived = now - timedelta(seconds=2)
+    with caplog.at_level("WARNING", logger=queue.logger.name):
+        first = queue.create_inbound_job(
+            db, inbound_provider_message_id="id-delayed", phone="+56911112222",
+            text="hola", received_at=now, provider_message_at=original,
+            webhook_received_at=arrived,
+        )
+        second = queue.create_inbound_job(
+            db, inbound_provider_message_id="id-delayed", phone="+56911112222",
+            text="hola", received_at=now + timedelta(seconds=10),
+            provider_message_at=original, webhook_received_at=now + timedelta(seconds=9),
+        )
+    assert first == second
+    coll = db[queue.JOB_COLLECTION]
+    job = coll.find_one({"_id": first})
+    assert queue._as_utc(job["received_at"]) == now
+    assert queue._as_utc(job["provider_message_at"]) == original
+    assert queue._as_utc(job["webhook_received_at"]) == arrived
+    assert job["provider_ingress_delay_seconds"] == 35998
+    assert queue._as_utc(coll.find_one({"kind": queue.KIND_BATCH})["window_end_at"]) > now
+    assert coll.count_documents({"kind": queue.KIND_JOB}) == 1
+    assert coll.count_documents({"kind": queue.KIND_BATCH}) == 1
+    assert sum("[CHATBOT_INGRESS_DELAY]" in rec.message for rec in caplog.records) == 1
+
+
+def test_missing_provider_timestamp_keeps_original_queue_behavior(sandbox):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    job_id = inbound(sandbox, "id-no-ts", "hola", now)
+    job = sandbox[queue.JOB_COLLECTION].find_one({"_id": job_id})
+    assert queue._as_utc(job["received_at"]) == now
+    assert "provider_ingress_delay_seconds" not in job

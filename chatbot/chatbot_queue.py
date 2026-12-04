@@ -197,6 +197,8 @@ def create_inbound_job(
     phone,
     text,
     received_at=None,
+    provider_message_at=None,
+    webhook_received_at=None,
     is_from_me=False,
     max_wait_seconds=None,
     _sealed_attach_retries=0,
@@ -241,8 +243,21 @@ def create_inbound_job(
         "responsible_service": "chatbot_response_delivery",
         "idempotency_key": f"chatbot:inbound:{provider_id}",
     }
+    if provider_message_at is not None:
+        job["provider_message_at"] = _as_utc(provider_message_at)
+    if webhook_received_at is not None:
+        job["webhook_received_at"] = _as_utc(webhook_received_at)
+    if provider_message_at is not None and webhook_received_at is not None:
+        job["provider_ingress_delay_seconds"] = round(
+            (_as_utc(webhook_received_at) - _as_utc(provider_message_at)).total_seconds(), 3
+        )
     try:
         coll.insert_one(job)
+        if job.get("provider_ingress_delay_seconds", 0) >= 120:
+            logger.warning(
+                "[CHATBOT_INGRESS_DELAY] provider_message_id=%s delay_seconds=%s",
+                provider_id, job["provider_ingress_delay_seconds"],
+            )
     except DuplicateKeyError:
         existing = coll.find_one({
             "kind": KIND_JOB,
@@ -376,6 +391,8 @@ def create_inbound_job(
             db, inbound_provider_message_id=provider_id,
             conversation_id=conversation_id, lead_id=lead_id,
             phone=phone, text=clean_text, received_at=now,
+            provider_message_at=provider_message_at,
+            webhook_received_at=webhook_received_at,
             max_wait_seconds=max_wait_seconds,
             _sealed_attach_retries=_sealed_attach_retries + 1,
         )

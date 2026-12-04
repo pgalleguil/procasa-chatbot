@@ -200,15 +200,16 @@ def _request_owner(db, case, prop, info, *, now, post=None):
         {"$set": {"request_content_sha256": sha256(message.encode()).hexdigest()}})
     throttle_outgoing_message_sync()
     latest = current_case(db, case, datetime.now(timezone.utc))
-    if not latest or latest[3]["key"] != key or latest[3]["terms_key"] != prop["terms_key"]:
+    if not latest or latest[3]["key"] != key or latest[3]["terms_key"] != prop["terms_key"] or matching_visit(db, latest[0], latest[1]):
         db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
             {"$set": {"status": "failed", "reason": "superseded"}})
         db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
         return "superseded"
+    attempt_at = datetime.now(timezone.utc).replace(microsecond=0)
     state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
     if state == "accepted":
         if not mark_owner_sent(db, key=key, revision=revision, session_id=case["session_id"],
-                provider_id=pid, now=datetime.now(timezone.utc)):
+                provider_id=pid, now=attempt_at):
             return "delivery_unknown"
     elif state == "delivery_unknown":
         mark_owner_uncertain(db, key=key, revision=revision, session_id=case["session_id"])
@@ -251,20 +252,22 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
     if parsed.get("from_me"):
         # An executive may have asked a different question in this chat.
         # Require an explicit reply reference before accepting a short answer.
-        if (str(parsed["provider_message_id"]) != str(row["request_provider_id"])
-                and sha256(parsed["content"].encode()).hexdigest() not in
-                {row.get("request_content_sha256"), row.get("clarification_content_sha256")}):
-            db[AVAILABILITY].update_one({"_id": row["_id"], "revision": row["revision"], "status": "sent"},
-                {"$set": {"requires_exact_reply": True}})
+        digest = sha256(parsed["content"].encode()).hexdigest()
+        field = ("request_echo_id" if digest == row.get("request_content_sha256") else
+                 "clarification_echo_id" if digest == row.get("clarification_content_sha256") else None)
+        values = {field: parsed["provider_message_id"]} if field else {"requires_exact_reply": True}
+        db[AVAILABILITY].update_one({"_id": row["_id"], "revision": row["revision"], "status": "sent"},
+            {"$set": values})
         return True
     # A repeat inquiry may be answered in reference to an older message;
     # require explicit property link or provider reply identity on rechecks.
     text = parsed["content"]
     link = f"https://www.procasa.cl/{row['code']}"
-    explicit_link = bool(re.search(re.escape(link) + r"(?![0-9])", text))
+    links = re.findall(r"https?://[^\s]+", text)
+    explicit_link = len(links) == 1 and links[0].rstrip(".,") == link
     quoted = str(parsed.get("quoted_provider_message_id") or "")
-    exact = bool(quoted and quoted in {str(row["request_provider_id"]), str(row.get("clarification_provider_id") or "")}) or explicit_link
-    action = owner_reply_action(text.replace(link, "").strip(), correlated=True,
+    exact = bool(quoted and quoted in {str(row["request_provider_id"]), str(row.get("clarification_provider_id") or ""), str(row.get("request_echo_id") or ""), str(row.get("clarification_echo_id") or "")}) or explicit_link
+    action = owner_reply_action(text.replace(link, "").strip() if explicit_link else text, correlated=True,
         unique_open_request=True, operation=row["operation"],
         single_question=row.get("single_question") is True,
         clarification_sent=row.get("clarification_reserved") is True)
@@ -500,7 +503,10 @@ async def process_due(db, *, limit=3):
                 await asyncio.to_thread(_finish_case, db, case, "manual_review", "terms_changed")
                 continue
             state = availability_state(record, key=prop["key"], operation=prop["operation"], now=now)
-            if state == "needs_confirmation":
+            if state == "needs_confirmation" and now >= owner_deadline(case["opened_at"]):
+                await _notify(db, case, action="OWNER_QUEUE_TIMEOUT", reason="Consulta de disponibilidad pendiente de revisión.", admin=True)
+                await asyncio.to_thread(_finish_case, db, case, "manual_review", "owner_queue_timeout")
+            elif state == "needs_confirmation":
                 result = await asyncio.to_thread(request_owner, db, case, prop, info, now=now)
                 await asyncio.to_thread(_defer, db, case, result)
             elif state == "awaiting_owner":

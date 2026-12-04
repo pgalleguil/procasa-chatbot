@@ -225,6 +225,42 @@ def test_inbound_enqueue_records_stage_timings_and_claim_observability(caplog):
     assert any("[CHATBOT_BATCH_CLAIMED]" in record.message for record in caplog.records)
 
 
+def test_provider_delay_does_not_backdate_queue_or_duplicate_message(caplog):
+    db = DB()
+    original = NOW - timedelta(hours=10)
+    arrived = NOW - timedelta(seconds=2)
+    with caplog.at_level("WARNING", logger=queue.logger.name):
+        first = queue.create_inbound_job(
+            db, inbound_provider_message_id="wamid-delayed", phone="+56911112222",
+            text="hola", received_at=NOW, provider_message_at=original,
+            webhook_received_at=arrived,
+        )
+        second = queue.create_inbound_job(
+            db, inbound_provider_message_id="wamid-delayed", phone="+56911112222",
+            text="hola", received_at=NOW + timedelta(seconds=10),
+            provider_message_at=original, webhook_received_at=NOW + timedelta(seconds=9),
+        )
+    assert first == second
+    job = db.collection.find_one({"_id": first})
+    assert job["received_at"] == NOW
+    assert job["provider_message_at"] == original
+    assert job["webhook_received_at"] == arrived
+    assert job["provider_ingress_delay_seconds"] == 35998
+    batch = db.collection.find_one({"kind": queue.KIND_BATCH})
+    assert batch["window_end_at"] > NOW
+    assert len(db.collection.find({"kind": queue.KIND_JOB})) == 1
+    assert len(db.collection.find({"kind": queue.KIND_BATCH})) == 1
+    assert sum("[CHATBOT_INGRESS_DELAY]" in rec.message for rec in caplog.records) == 1
+
+
+def test_inbound_without_provider_timestamp_preserves_legacy_behavior():
+    db = DB()
+    job_id = add(db, "wamid-no-ts", "hola")
+    job = db.collection.find_one({"_id": job_id})
+    assert job["received_at"] == NOW
+    assert "provider_ingress_delay_seconds" not in job
+
+
 def test_webhook_acknowledges_job_already_attached_by_worker_race():
     class RaceCollection(Collection):
         def update_one(self, query, update):

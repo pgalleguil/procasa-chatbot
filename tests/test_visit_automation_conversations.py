@@ -194,3 +194,141 @@ def test_second_lead_reuses_owner_availability_until_day_15():
     third = Simulation(availability=first.availability, now=NOW+timedelta(days=15))
     assert third.turn() == ["REQUEST_OWNER_AVAILABILITY"]
     assert third.issued == 0
+
+
+def commercial_fixture(monkeypatch):
+    """Use the actual Mongo orchestration with a fake provider and no live calls."""
+    import mongomock
+    from bson import ObjectId
+    from chatbot import commercial_visit_orchestration as mod
+    db = mongomock.MongoClient().test
+    now = datetime.now(timezone.utc)
+    monkeypatch.setenv("PROCASA_COMMERCIAL_VISITS_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_COMMERCIAL_VISITS_CUTOVER_UTC", (now-timedelta(hours=1)).isoformat())
+    monkeypatch.setattr(mod, "broker_evidence", lambda lead: False)
+    monkeypatch.setattr(mod, "throttle_outgoing_message_sync", lambda: None)
+    monkeypatch.setattr(mod, "_session_status", lambda session: "connected")
+    owner_id = str(ObjectId())
+    sid = "123"
+    session = {"session_id": sid, "user_id": owner_id, "token": "synthetic"}
+    monkeypatch.setattr(mod, "eligible_manual_session", lambda *args, **kw:
+        {"session": session, "recipient": kw["lead"]["phone"]})
+    db[mod.PROPERTY_COLLECTION_NAME].insert_one({
+        "codigo": "5544", "estado": {"disponible_prop360": True, "estado_prop360": "Activa"},
+        "tipo_operacion": {"arriendo": True, "tipo": "Departamento",
+                           "precio_arriendo": {"precio_clp": 400000}},
+        "datos_propietario": {"telefono": "+56912345679", "fono_1": "+56912345679",
+                             "nombre": "Propietario Prueba", "rut": "synthetic"},
+    })
+    def lead_for(phone="+56912345678", age=1, source="office"):
+        lid, cycle = ObjectId(), str(ObjectId())
+        row = {"_id": lid, "phone": phone, "conversation_id": str(lid),
+               "conversation_owner": "human", "codigo_propiedad": "5544", "operacion": "Arriendo",
+               "lifecycle": {"current_assignment_cycle_id": cycle, "assigned_to_user_id": owner_id},
+               "prospecto": {"nombre": "Cliente Prueba", "rut": VALUES["rut"], "email": VALUES["email"]}}
+        msg = {"message_id": "msg", "conversation_id": str(lid), "actor_type": "customer",
+            "role": "user", "content": "Quiero visitar el departamento",
+            "timestamp": (now-timedelta(minutes=age)).isoformat()}
+        if source == "executive":
+            msg.update(channel="executive_whatsapp", source="executive_whatsapp",
+                       provider_message_id="pid", assigned_executive_id=owner_id,
+                       assignment_cycle_id=cycle, wasender_session_id=sid)
+        row["messages"] = [msg]
+        db.leads.insert_one(row)
+        return row, {"lead_id": lid, "cycle_id": cycle, "owner_id": owner_id,
+                     "session_id": sid, "source": source, "now": now,
+                     "pending_message_id": "msg" if source=="executive" else None}
+    return mod, db, now, session, lead_for
+
+
+def test_commercial_two_channels_owner_question_shared_and_ambiguous_reply(monkeypatch):
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    first, args = make_lead()
+    key = mod.open_case(db, **args)
+    assert key
+    assert mod.open_case(db, **args) is None
+    second, args2 = make_lead("+56987654321", source="executive")
+    other_key = mod.open_case(db, **args2)
+    assert other_key and other_key != key
+    _, stale = make_lead("+56934567890", age=90)
+    assert mod.open_case(db, **stale) is None
+    case = db[mod.CASES].find_one({"_id": key})
+    lead, ctx, info, prop = mod.current_case(db, case, now)
+    sends = []
+    def dispatch(session, phone, message, **kw):
+        sends.append((phone, message))
+        return "accepted", "request-1", None
+    monkeypatch.setattr(mod, "dispatch_document", dispatch)
+    assert mod.request_owner(db, case, prop, info, now=now) == "accepted"
+    assert len(sends) == 1 and sends[0][0] == prop["phone"]
+    assert "https://www.procasa.cl/5544" in sends[0][1]
+    assert "RUT" not in sends[0][1]
+    other = db[mod.CASES].find_one({"_id": other_key})
+    assert mod.request_owner(db, other, prop, info, now=now) == "owner_busy"
+    assert len(sends) == 1
+    reply_time = datetime.now(timezone.utc)+timedelta(seconds=2)
+    def reply(text, mid, **extra):
+        return {"content": text, "provider_message_id": mid, "from_me": False,
+                "timestamp_source": "provider", "timestamp": reply_time.isoformat(), **extra}
+    assert not mod.capture_owner_reply(db, {**session,"session_id":"other"},prop["phone"],reply("Sí","wrong"),now=reply_time)
+    assert mod.capture_owner_reply(db,session,prop["phone"],reply("¿Cuándo me depositan?","r1"),now=reply_time)
+    assert not mod._confirmed(db,prop,reply_time)
+    assert mod.capture_owner_reply(db,session,prop["phone"],reply("Sí, sigue disponible","r2"),now=reply_time)
+    assert mod._confirmed(db,prop,reply_time)
+    assert mod.request_owner(db,other,prop,info,now=reply_time) == "already_requested"
+    assert len(sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_commercial_queue_never_issues_before_owner_confirmation(monkeypatch):
+    from unittest.mock import AsyncMock
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    lead, args = make_lead()
+    key = mod.open_case(db,**args)
+    assert key
+    dispatches = []
+    monkeypatch.setattr(mod,"dispatch_document",lambda *a, **kw: (dispatches.append(a) or ("accepted","p1",None)))
+    issue = AsyncMock(return_value=("order_sent","VIS-TEST"))
+    monkeypatch.setattr(mod,"issue_order",issue)
+    notify = AsyncMock()
+    monkeypatch.setattr(mod,"_notify",notify)
+    await mod.process_due(db,limit=1)
+    issue.assert_not_awaited()
+    assert len(dispatches)==1
+    db[mod.CASES].update_one({"_id":key},{"$set":{"due_at":now}})
+    await mod.process_due(db,limit=1)
+    issue.assert_not_awaited()
+    assert len(dispatches)==1
+    prop = mod.resolve_property(db,lead)
+    row = db[mod.AVAILABILITY].find_one({"_id":prop["key"]})
+    db[mod.AVAILABILITY].update_one({"_id":prop["key"]},{"$set":{
+        "status":"available","verified":True,"confirmed_at":now,
+        "evidence_provider_id":"owner-confirmed"}})
+    db[mod.CASES].update_one({"_id":key},{"$set":{"due_at":now}})
+    await mod.process_due(db,limit=1)
+    issue.assert_awaited_once()
+    assert db[mod.CASES].find_one({"_id":key})["state"]=="completed"
+    await mod.process_due(db,limit=1)
+    issue.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_commercial_queue_no_owner_response_ends_in_manual_review(monkeypatch):
+    from unittest.mock import AsyncMock
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    lead,args=make_lead()
+    key=mod.open_case(db,**args)
+    assert key
+    monkeypatch.setattr(mod,"dispatch_document",lambda *a,**kw: ("accepted","p1",None))
+    issue=AsyncMock()
+    notify=AsyncMock()
+    monkeypatch.setattr(mod,"issue_order",issue)
+    monkeypatch.setattr(mod,"_notify",notify)
+    await mod.process_due(db,limit=1)
+    prop=mod.resolve_property(db,lead)
+    db[mod.AVAILABILITY].update_one({"_id":prop["key"]},{"$set":{"deadline_at":now-timedelta(seconds=1)}})
+    db[mod.CASES].update_one({"_id":key},{"$set":{"due_at":now}})
+    await mod.process_due(db,limit=1)
+    issue.assert_not_awaited()
+    notify.assert_awaited_once()
+    assert db[mod.CASES].find_one({"_id":key})["reason"]=="no_response"

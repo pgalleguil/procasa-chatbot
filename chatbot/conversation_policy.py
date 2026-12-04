@@ -20,7 +20,7 @@ _VISIT_INTENT_PATTERNS = (
     r"\b(?:quiero|quisiera|me\s+gustar[ií]a|me\s+encantar[ií]a|me\s+interesa|necesito)\s+ir\s+(?:a\s+)?(?:verla|verlo|conocerla|conocerlo)\b",
     r"\b(?:me\s+interesa|quiero|quisiera|me\s+gustar[ií]a)\s+pasar\s+a\s+(?:verla|verlo|conocerla|conocerlo)\b",
     r"\b(?:se\s+puede|es\s+posible)\s+(?:visitar|ver(?:la|lo)?)\b",
-    r"\b(?:cu[aá]ndo|qu[eé]\s+d[ií]a|a\s+qu[eé]\s+hora)\s+(?:la\s+puedo\s+ver|puedo\s+ir|se\s+puede\s+visitar|podemos\s+ir)\b",
+    r"\b(?:cu[aá]ndo|qu[eé]\s+d[ií]a|a\s+qu[eé]\s+hora)\s+(?:la\s+puedo\s+ver|puedo\s+ir|se\s+puede\s+(?:visitar|ir\s+a\s+ver)|podemos\s+ir)\b",
     r"\b(?:puedo|podr[ií]a|me\s+acomoda)\s+ir\s+(?:a\s+)?(?:verla|verlo|conocerla|conocerlo)\b",
     r"\b(?:puedo|podr[ií]a)\s+ir\s+(?:ma[nñ]ana|hoy|el\s+(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo))\b",
     r"\b(?:quiero|quisiera|me\s+gustar[ií]a)\s+ir\s+(?:hoy|ma[nñ]ana|pasado\s+ma[nñ]ana|"
@@ -254,6 +254,11 @@ def extract_visit_preference(message: str, *, visit_context: bool = False) -> st
         normalized,
     ))
     preference_text = normalized[replacement_markers[-1].start():] if replacement_markers else normalized
+    if (re.search(r"\b(?:de )?lunes a viernes\b", preference_text)
+            and re.search(r"\bcualquier horario\b", preference_text)
+            and not re.search(r"\b(?:no|excepto|menos|solo esta semana)\b", preference_text)
+            and (visit_context or is_explicit_visit_intent(normalized))):
+        return "lunes a viernes, cualquier horario"
     day = _VISIT_DAY_RE.search(preference_text)
     time = _VISIT_TIME_RE.search(preference_text)
     daypart = _VISIT_DAYPART_RE.search(preference_text)

@@ -4368,6 +4368,8 @@ async def webhook(
 
     # --- SEGURIDAD: FILTRO DE RECENCIA (ANTI-BURST) ---
     msg_ts = msg_obj.get("messageTimestamp")
+    provider_message_at = None
+    webhook_received_at = datetime.now(timezone.utc)
     if msg_ts:
         try:
             # Robust conversion for cases where Baileys/WASender sends Int64 as a dict {low, high}
@@ -4378,6 +4380,8 @@ async def webhook(
                 
             now_ts = int(time.time())
             diff = now_ts - ts_int
+            if 0 < ts_int <= now_ts + 300:
+                provider_message_at = datetime.fromtimestamp(ts_int, timezone.utc)
             
             # Logger de diagnóstico
             logger.info(f"[DEBUG TIMESTAMP] Msg TS: {ts_int} | Now: {now_ts} | Diff: {diff}s")
@@ -4559,6 +4563,8 @@ async def webhook(
                     phone=phone,
                     text=text,
                     conversation_id=None,
+                    provider_message_at=provider_message_at,
+                    webhook_received_at=webhook_received_at,
                 ),
             )
         except ValueError as exc:

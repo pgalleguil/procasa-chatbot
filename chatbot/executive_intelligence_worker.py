@@ -459,6 +459,13 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
             snapshot["need_signal"] = "ASK_VISIT"
             snapshot["commercial_situation"] = "VISITA_SOLICITADA"
     outcome = _finish(db, doc, summary=summary, status="ready")
+    if outcome == "ready" and context.get("active") and not document:
+        try:
+            from .visit_data_dispatch import maybe_send
+            maybe_send(db, lead_id=doc["_id"], cycle_id=cycle_id, owner_id=owner,
+                       session_id=session_id, pending_message_id=marker.get("pending_message_id"))
+        except Exception as exc:
+            logger.warning("VISIT_DATA dispatch_error=%s", type(exc).__name__)
     if (outcome == "ready" and doc.get("_active_search")
             and doc["_active_search"].get("followup_required")
             and not doc["_active_search"].get("opt_out")):

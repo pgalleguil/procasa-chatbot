@@ -80,3 +80,37 @@ def test_invalid_rut_phone_and_placeholder_name():
     assert not policy.valid_rut("00.000.000-0")
     assert not policy.valid_client_field("nombre","Sin nombre")
     assert policy.next_actions(CASE,available(),verified_values=dict(VALUES,phone="invalid"),preference=PREF,now=NOW)==["MANUAL_REVIEW_CLIENT_IDENTITY"]
+
+
+def test_owner_pending_alerts_use_business_clock_and_never_remind_owner():
+    start = datetime(2026,12,4,21,45,tzinfo=timezone.utc)  # Friday 18:45 Chile
+    r = dict(_id=KEY,status="sent",sent_at=start,deadline_at=policy.owner_deadline(start))
+    monday = datetime(2026,12,7,12,15,tzinfo=timezone.utc)
+    def plan(now, **flags):
+        return policy.next_actions(dict(CASE, **flags),r,verified_values=VALUES,preference=PREF,now=now)
+    assert plan(monday-timedelta(seconds=1)) == ["WAIT_OWNER"]
+    assert plan(monday) == ["WAIT_OWNER","ALERT_EXECUTIVE_OWNER_PENDING"]
+    assert plan(monday+timedelta(minutes=90),owner_wait_exec_alert_recorded=True) == ["WAIT_OWNER","ALERT_ADMIN_OWNER_PENDING"]
+    assert plan(monday+timedelta(minutes=90),owner_wait_exec_alert_recorded=True,owner_wait_admin_alert_recorded=True) == ["WAIT_OWNER"]
+    assert plan(r["deadline_at"]) == ["ALERT_ADMIN_ALTERNATIVES"]
+
+
+def test_shared_inquiry_scope_and_expired_reply_and_single_clarification():
+    import mongomock
+    from chatbot import visit_automation_store as store
+    db = mongomock.MongoClient().test
+    key = policy.availability_key("5544","Venta","owner")
+    args = dict(key=key,code="5544",operation="Venta",owner_identity="owner",session_id="session")
+    assert store.reserve_owner_check(db,**args,now=NOW,single_question=True)
+    assert not store.reserve_owner_check(db,**dict(args,session_id="another-session"),now=NOW+timedelta(minutes=1))
+    assert store.mark_owner_sent(db,key=key,revision=1,session_id="session",provider_id="request-1",now=NOW)
+    scope = dict(key=key,revision=1,owner_identity="owner",session_id="session",request_provider_id="request-1")
+    assert store.reserve_owner_clarification(db,**scope,now=NOW+timedelta(minutes=1))
+    assert not store.reserve_owner_clarification(db,**scope,now=NOW+timedelta(minutes=2))
+    assert not store.record_owner_response(db,**scope,evidence_provider_id="late",status="available",now=policy.owner_deadline(NOW))
+    assert store.record_owner_response(db,**scope,evidence_provider_id="on-time",status="available",now=NOW+timedelta(minutes=5))
+    assert not store.reserve_owner_check(db,**args,now=NOW+timedelta(days=29))
+    assert store.reserve_owner_check(db,**args,now=NOW+timedelta(days=31),single_question=True)
+    row = db[store.AVAILABILITY].find_one({"_id":key})
+    assert row["revision"] == 2 and row["recheck"] is True and row["clarification_reserved"] is False
+    assert not store.record_owner_response(db,**scope,evidence_provider_id="old",status="available",now=NOW+timedelta(days=31))

@@ -14,9 +14,9 @@ const classes = {DUEÑO_SEGURO:"Propietario seguro",DUEÑO_PROBABLE:"Propietario
   CORREDOR_SEGURO:"Corredor seguro",CORREDOR_PROBABLE:"Corredor probable",
   INCIERTO:"Incierto",AD_REMOVED:"Retirado",PENDIENTE:"Sin clasificación"};
 const order = ["discovery","details","profiles","classification","storage"];
-let lastStatus = "", active = false;
+let lastStatus = "", active = false, starting = false;
 const fmt = n => Number(n || 0).toLocaleString("es-CL");
-const show = (id, value) => { $(id).textContent = value; };
+const show = (id, value) => { const el = $(id); if (!el) throw new Error("Elemento de interfaz faltante: "+id); el.textContent = value; };
 function node(tag,text,cls) {
   const n=document.createElement(tag); if(text!==undefined)n.textContent=text;
   if(cls)n.className=cls; return n;
@@ -71,12 +71,18 @@ function fill(f){
 }
 async function start(body){
   show("error","");
-  if(active)return;
+  if(active||starting)return;
   if(!body.authorized){show("error","Confirma que el acceso autorizado está disponible.");return;}
   if(!body.dry_run&&!window.confirm("¿Guardar las fichas verificadas en MongoDB, bajo retención de revisión?"))return;
-  $("start").disabled=true;
-  try{render(await api("start",body));}
-  catch(e){show("error",e.message);$("start").disabled=active;}
+  starting=true; $("start").disabled=true;
+  try {
+    const preview=await api("preview",body);
+    const text=preview.label+"\n"+preview.urls.join("\n");
+    show("scopePreview",text);
+    if(!window.confirm("Confirma los filtros exactos que recibirá el motor:\n"+text))return;
+    render(await api("start",body));
+  } catch(e){show("error",e.message);}
+  finally{starting=false;$("start").disabled=active;}
 }
 $("searchForm").addEventListener("submit",e=>{e.preventDefault();start(bodyFromForm());});
 $("stop").addEventListener("click",async()=>{
@@ -94,7 +100,7 @@ function render(s){
   $("status").className="status "+(s.status||"idle");
   show("status",s.stop_requested&&active?"Detención solicitada":states[s.status]||s.status);
   show("phase",phases[s.stage]||"Sin ejecución");show("batch",s.batch_id||"—");
-  $("start").disabled=active;$("stop").disabled=!active||s.stop_requested;
+  $("start").disabled=active||starting;$("stop").disabled=!active||s.stop_requested;
   for(const el of $("searchForm").querySelectorAll("input,select"))el.disabled=active;
   const phase=order.indexOf(s.stage);
   Array.from($("stages").children).forEach((el,i)=>{el.className=i===phase?"active":i<phase?"past":"";});
@@ -145,19 +151,26 @@ async function history(){
       const f=s.filters||{},tr=node("tr");
       for(const t of [s.batch_id||"—",(f.communes||[]).join(", ")+" · "+(f.operation||"")+" "+(f.property_type||""),states[s.status]||s.status,fmt(s.pages),fmt(s.found),fmt(s.writes)])tr.append(node("td",t));
       const cell=node("td");
-      if(["incomplete","stopped","failed"].includes(s.status)){
-        const btn=node("button","Reanudar","secondary");btn.disabled=active;
-        btn.addEventListener("click",()=>{if(active)return;fill(f);
+      if(s.resume_allowed===true){
+        const btn=node("button","Reanudar","secondary");btn.disabled=active||starting;
+        btn.addEventListener("click",()=>{if(active||starting)return;fill(f);
           if(!window.confirm("¿El acceso autorizado está restablecido y deseas reanudar este lote con los mismos filtros?"))return;
-          $("authorized").checked=true;start({...bodyFromForm(),resume:true,batch_id:s.batch_id});
+          $("authorized").checked=true;start({...f,authorized:true,resume:true,batch_id:s.batch_id});
         });cell.append(btn);
-      }else cell.textContent="—";
+      }else cell.textContent=s.resume_reason||"—";
       tr.append(cell);$("historyRows").append(tr);
     }
   }catch(e){show("error",e.message);}
 }
 $("reloadHistory").addEventListener("click",history);
-async function poll(){try{render(await api("status"));}catch(e){show("error","Servidor local no disponible: "+e.message);}finally{setTimeout(poll,1250);}}
+async function poll(){
+  try {
+    let state;
+    try { state=await api("status"); show("connectionError",""); }
+    catch(e){show("connectionError","Error de comunicación con la API local: "+e.message);return;}
+    try {render(state);}catch(e){show("error","Error de interfaz: "+e.message);}
+  } finally {setTimeout(poll,1250);}
+}
 api("options").then(d=>{show("localPath",d.local_path);const current=$("property_type").value;
   $("use_ai").disabled=!d.deepseek_configured;
   if(!d.deepseek_configured)$("use_ai").title="Configure la API localmente para habilitar esta opción.";

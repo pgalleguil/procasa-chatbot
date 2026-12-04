@@ -75,19 +75,14 @@ def test_web_builds_exact_cli_and_scope_without_arbitrary_commands(tmp_path):
     assert workers == 1 and cmd[cmd.index("--workers") + 1] == "1"
 
 
-def test_web_ai_requires_explicit_bounded_budget(tmp_path):
-    body = request(use_ai=True, ai_max_calls=187, ai_max_budget_usd=3.74)
-    search, batch, resume, dry, use_ai, calls, budget, workers = parse_request(body)
-    cmd = build_command(search, batch, resume, dry, tmp_path / "stop", use_ai=use_ai,
-                        ai_max_calls=calls, ai_max_budget_usd=budget, workers=workers)
-    assert "--use-ai" in cmd and cmd[cmd.index("--ai-max-calls") + 1] == "187"
-    assert cmd[cmd.index("--ai-max-budget-usd") + 1] == "3.74"
-    for bad in (request(use_ai=True, ai_max_calls=0, ai_max_budget_usd=0),
-                request(use_ai=True, ai_max_calls=188, ai_max_budget_usd=3.74),
-                request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=3.75),
-                request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=True)):
+def test_operational_web_disables_ai_even_with_valid_budget():
+    for body in (request(use_ai=True, ai_max_calls=187, ai_max_budget_usd=3.74),
+                 request(use_ai=True, ai_max_calls=0, ai_max_budget_usd=0),
+                 request(use_ai=True, ai_max_calls=188, ai_max_budget_usd=3.74),
+                 request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=3.75),
+                 request(use_ai=True, ai_max_calls=1, ai_max_budget_usd=True)):
         with pytest.raises(ValueError):
-            parse_request(bad)
+            parse_request(body)
 
 
 @pytest.mark.parametrize("bad", [

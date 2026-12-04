@@ -404,6 +404,41 @@ async def preview_contract(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 async def _create_visit_record(data, *, adb, created_by, user_doc, audit, automation_id=None, before_insert=None):
+    """Serialize manual and automatic creation for the same property/client."""
+    from hashlib import sha256
+    from pymongo.errors import DuplicateKeyError
+    from chatbot.phone_utils import normalize_phone_strict, phone_identity_variants
+    phone = normalize_phone_strict(str(data.get("phone") or ""))
+    code = str(data.get("property_code") or "").strip()
+    if not phone or not re.fullmatch(r"[0-9]{1,15}", code):
+        if automation_id:
+            raise HTTPException(409, "Identidad de orden automática incompleta")
+        return await _create_visit_record_unlocked(data, adb=adb, created_by=created_by,
+            user_doc=user_doc, audit=audit)
+    key = sha256(f"{code}:{phone}".encode()).hexdigest()
+    lock = uuid.uuid4().hex
+    try:
+        await adb["crm_visit_creation_locks"].insert_one({"_id": key, "token": lock,
+            "at": datetime.now(timezone.utc), "automation": bool(automation_id)})
+    except DuplicateKeyError:
+        raise HTTPException(409, "Ya existe una creación de orden en curso para esta propiedad y cliente.")
+    try:
+        query = {"property_code": {"$in": [code, int(code)]},
+            "phone": {"$in": list(set(phone_identity_variants(phone) + [phone[3:]]))},
+            "pilot_test": {"$ne": True}, "status": {"$nin": ["deleted", "cancelled"]},
+            "created_at": {"$gte": datetime.now(timezone.utc) - timedelta(hours=DOCUMENT_LINK_VALIDITY_HOURS)}}
+        if not automation_id:
+            query["creation_source"] = "visit_automation"
+        existing = await adb["visitas"].find_one(query)
+        if existing:
+            raise HTTPException(409, "Ya existe una orden reciente para esta propiedad y cliente. Revise el módulo de visitas.")
+        return await _create_visit_record_unlocked(data, adb=adb, created_by=created_by,
+            user_doc=user_doc, audit=audit, automation_id=automation_id, before_insert=before_insert)
+    finally:
+        await adb["crm_visit_creation_locks"].delete_one({"_id": key, "token": lock})
+
+
+async def _create_visit_record_unlocked(data, *, adb, created_by, user_doc, audit, automation_id=None, before_insert=None):
     """Shared document generation with explicit server-side actor and audit."""
     # El emisor del orden de visita siempre es el usuario autenticado.
     executive = created_by or ""
@@ -571,6 +606,8 @@ async def create_contract(request: Request, background_tasks: BackgroundTasks):
             "url_firma": url_firma,
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error en /api/create: {e}")
         raise HTTPException(status_code=500, detail=str(e))

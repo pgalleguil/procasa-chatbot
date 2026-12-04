@@ -408,7 +408,7 @@ def _has_listing_detail_evidence(source: str) -> bool:
     return bool(LISTING_DETAIL_HREF_RE.search(source or ""))
 
 
-def validate_html(html: str) -> dict[str, Any]:
+def validate_html(html: str, *, search_page_evidence: bool = False) -> dict[str, Any]:
     source = html or ""
     normalized_source = re.sub(r"\s+", " ", source).strip().lower()
     primary_text, status_nodes = _plain_primary_listing_text(source)
@@ -428,7 +428,7 @@ def validate_html(html: str) -> dict[str, Any]:
     visible_normalized = re.sub(r"\s+", " ", visible_source).strip().lower()
     raw_block_signal = any(marker in normalized_source for marker in BLOCK_HTML_MARKERS)
     visible_block_signal = any(marker in visible_normalized for marker in BLOCK_HTML_MARKERS)
-    if visible_block_signal or (raw_block_signal and not _has_listing_detail_evidence(source)):
+    if visible_block_signal or (raw_block_signal and not search_page_evidence and not _has_listing_detail_evidence(source)):
         return {"status": "BLOCKED", "reason": "strong_block_signal"}
     visible_text = re.sub(r"(?s)<[^>]+>", " ", visible_source)
     visible_text = re.sub(r"\s+", " ", visible_text).strip().lower()
@@ -456,7 +456,7 @@ def validate_search_html(html: str) -> dict[str, Any]:
     challenge_marker = any(marker in raw for marker in BLOCK_HTML_MARKERS)
     challenge_ui = bool(soup.select_one(
         'form#challenge-form, #cf-challenge-running, #cf-please-wait, '
-        '#challenge-stage, #cf-chl-captcha, iframe[src*="challenges.cloudflare.com"]'
+        '#challenge-stage, #cf-chl-captcha'
     ))
     challenge_title = any(phrase in title for phrase in (
         "just a moment", "attention required", "verify you are human",
@@ -478,7 +478,7 @@ def validate_search_html(html: str) -> dict[str, Any]:
             or (challenge_marker and "captcha" in raw
                 and not canonical_search and not actual_results)):
         return {"status": "BLOCKED", "reason": "search_http_200_challenge"}
-    return validate_html(source)
+    return validate_html(source, search_page_evidence=canonical_search or actual_results)
 
 
 def validate_html_for_url(html: str, url: str) -> dict[str, Any]:

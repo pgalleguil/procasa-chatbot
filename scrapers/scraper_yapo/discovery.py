@@ -15,13 +15,13 @@ from bs4 import BeautifulSoup
 try:
     from .classifier_rules import load_rule_sets
     from .config import AppConfig
-    from .downloader import DownloadResult, download_html, html_path_for_url, validate_html
+    from .downloader import DownloadResult, download_html, html_path_for_url, validate_html, validate_search_html, validate_html_for_url
     from .proxy_manager import ProxyManager
     from .request_control import ProxyRequestController, ProxyRequestsStopped
 except ImportError:  # direct script execution
     from classifier_rules import load_rule_sets
     from config import AppConfig
-    from downloader import DownloadResult, download_html, html_path_for_url, validate_html
+    from downloader import DownloadResult, download_html, html_path_for_url, validate_html, validate_search_html, validate_html_for_url
     from proxy_manager import ProxyManager
     from request_control import ProxyRequestController, ProxyRequestsStopped
 
@@ -469,7 +469,7 @@ def _playwright_proxy_config(proxy_url: str) -> dict[str, str]:
 
 
 def _challenge_reason_from_response(
-    status_code: int, response_headers: dict[str, Any], body: bytes = b"",
+    status_code: int, response_headers: dict[str, Any], body: bytes = b"", *, url: str = "",
 ) -> str:
     if status_code in {401, 403, 407, 429, 451}:
         return f"HTTP_{status_code}"
@@ -484,7 +484,7 @@ def _challenge_reason_from_response(
         "text/html" in content_type or body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
     ):
         try:
-            validation = validate_html(body.decode("utf-8", errors="replace"))
+            validation = validate_html_for_url(body.decode("utf-8", errors="replace"), url)
         except Exception:
             return ""
         if validation.get("status") == "BLOCKED":
@@ -731,7 +731,7 @@ class _CentralizedYapoClientPagination:
             body = await response.body()
             body_size = len(body)
             if not immediate_reason:
-                body_reason = _challenge_reason_from_response(status_code, response_headers, body)
+                body_reason = _challenge_reason_from_response(status_code, response_headers, body, url=str(response.url or ""))
                 if body_reason:
                     denial_reason = body_reason
                     self._request_controller.stop(body_reason, source=lease.source, url=lease.url)
@@ -967,7 +967,7 @@ def discover_listing_urls(
                     html_path.parent.mkdir(parents=True, exist_ok=True)
                     if not html_path.exists():
                         html_path.write_text(browser_page["html"], encoding="utf-8")
-                    validation = validate_html(browser_page["html"])
+                    validation = validate_search_html(browser_page["html"])
                     download = DownloadResult(
                         url=browser_page["url"],
                         html=browser_page["html"],
@@ -996,11 +996,13 @@ def discover_listing_urls(
                     report["cache_responses"] += 1
                 elif download.fetch_source in {"requests_proxy", "playwright_proxy"}:
                     report["successful_downloads"] += 1
-                validation = validate_html(download.html)
+                validation = validate_search_html(download.html)
+                if download.validation_status == "BLOCKED":
+                    validation = {"status": "BLOCKED", "reason": download.validation_reason}
                 if validation["status"] in {"INVALID", "BLOCKED", "LISTING_REMOVED"}:
                     if validation["status"] == "BLOCKED":
                         request_controller.stop(
-                            f"HTTP_{download.status_code}" if download.status_code else "HTTP_200_CHALLENGE",
+                            "HTTP_200_CHALLENGE" if download.status_code in {None, 200} else f"HTTP_{download.status_code}",
                             source="discovery", url=current_url,
                         )
                     report["pages"].append({
@@ -1014,6 +1016,8 @@ def discover_listing_urls(
                         "validation_reason": validation["reason"],
                     })
                     emit_page_progress(str(report["pages"][-1]["status"]))
+                    if validation["status"] == "BLOCKED":
+                        report["errors"].append("YAPO_BLOCKED: " + ("HTTP_200_CHALLENGE" if download.status_code in {None, 200} else f"HTTP_{download.status_code}"))
                     report["pagination_complete"] = False
                     report["pagination_cause"] = f"html_{validation['status'].lower()}"
                     break

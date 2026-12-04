@@ -118,7 +118,7 @@ def find_valid_cached_html_path(
             continue
         seen.add(candidate)
         try:
-            validation = validate_html(candidate.read_text(encoding="utf-8", errors="replace"))
+            validation = validate_html_for_url(candidate.read_text(encoding="utf-8", errors="replace"), url)
         except OSError:
             continue
         if validation["status"] in {"OK", "LISTING_REMOVED"}:
@@ -326,7 +326,7 @@ def check_yapo_availability_live(
                 response_status = int(getattr(response, "status_code", 0) or 0)
                 response_headers = getattr(response, "headers", {}) or {}
                 response_body = str(getattr(response, "text", "") or "")
-                denial_reason = _response_denial_reason(response_status, response, response_body)
+                denial_reason = _response_denial_reason(response_status, response, response_body, url=url)
                 if lease and request_controller:
                     request_controller.complete(
                         lease,
@@ -441,6 +441,50 @@ def validate_html(html: str) -> dict[str, Any]:
     return {"status": "OK", "reason": "valid_html"}
 
 
+def is_search_page_url(url: str) -> bool:
+    path = urlparse(str(url or "")).path.lower()
+    return ("searchresult" in path or
+            ("bienes-raices-" in path and not re.search(r"/\d{6,}/?$", path)))
+
+
+def validate_search_html(html: str) -> dict[str, Any]:
+    """Detect interstitials on search pages using rendered DOM, not script URLs."""
+    source = html or ""
+    soup = BeautifulSoup(source, "html.parser")
+    title = " ".join(soup.title.stripped_strings).lower() if soup.title else ""
+    raw = source.lower()
+    challenge_marker = any(marker in raw for marker in BLOCK_HTML_MARKERS)
+    challenge_ui = bool(soup.select_one(
+        'form#challenge-form, #cf-challenge-running, #cf-please-wait, '
+        '#challenge-stage, #cf-chl-captcha, iframe[src*="challenges.cloudflare.com"]'
+    ))
+    challenge_title = any(phrase in title for phrase in (
+        "just a moment", "attention required", "verify you are human",
+        "checking your browser", "verifica que eres humano"
+    ))
+    canonical = soup.select_one('link[rel="canonical"][href]')
+    canonical_url = str(canonical.get("href") or "") if canonical else ""
+    canonical_search = (
+        bool(canonical_url) and
+        (urlparse(canonical_url).hostname in {"yapo.cl", "www.yapo.cl"}
+         or canonical_url.startswith("/")) and is_search_page_url(canonical_url)
+    )
+    # An href appearing in a script string is not a DOM listing link.
+    actual_results = any(
+        bool(LISTING_DETAIL_HREF_RE.search(str(a)))
+        for a in soup.select("a[href]")
+    )
+    if (challenge_ui or (challenge_title and challenge_marker)
+            or (challenge_marker and "captcha" in raw
+                and not canonical_search and not actual_results)):
+        return {"status": "BLOCKED", "reason": "search_http_200_challenge"}
+    return validate_html(source)
+
+
+def validate_html_for_url(html: str, url: str) -> dict[str, Any]:
+    return validate_search_html(html) if is_search_page_url(url) else validate_html(html)
+
+
 def _headers(config: AppConfig) -> dict[str, str]:
     headers = {
         "User-Agent": config.user_agent,
@@ -534,12 +578,12 @@ def _response_is_challenge(response: Any) -> bool:
     )
 
 
-def _response_denial_reason(status_code: int, response: Any, body: str = "") -> str:
+def _response_denial_reason(status_code: int, response: Any, body: str = "", *, url: str = "") -> str:
     if int(status_code or 0) in {401, 403, 407, 429, 451}:
         return f"HTTP_{int(status_code)}"
     if _response_is_challenge(response):
         return "CF_MITIGATED_CHALLENGE"
-    if int(status_code or 0) == 200 and body and validate_html(body).get("status") == "BLOCKED":
+    if int(status_code or 0) == 200 and body and validate_html_for_url(body, url or str(getattr(response, "url", "") or "")).get("status") == "BLOCKED":
         return "HTTP_200_CHALLENGE"
     return ""
 
@@ -572,7 +616,7 @@ def download_html(
     cached_path = None if force_refresh else find_valid_cached_html_path(url, config, batch_id=batch_id)
     if cached_path is not None:
         html = cached_path.read_text(encoding="utf-8", errors="replace")
-        validation = validate_html(html)
+        validation = validate_html_for_url(html, url)
         return DownloadResult(
             url=url,
             html=html,
@@ -660,7 +704,7 @@ def download_html(
                 )
             response.raise_for_status()
             html = response.text
-            validation = validate_html(html)
+            validation = validate_html_for_url(html, url)
             if _response_is_challenge(response):
                 validation = {"status": "BLOCKED", "reason": "cf_mitigated_challenge"}
             resolved_url = str(getattr(response, "url", "") or url)

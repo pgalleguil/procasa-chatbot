@@ -49,8 +49,7 @@ function bodyFromForm(){
     price_min:$("price_min").value,price_max:$("price_max").value,detail_filters,
     workers:Number($("workers").value||1),
     dry_run:$("dry").checked,authorized:$("authorized").checked,
-    use_ai:$("use_ai").checked,ai_max_calls:Number($("ai_max_calls").value||0),
-    ai_max_budget_usd:Number($("ai_max_budget_usd").value||0)};
+    use_ai:false,ai_max_calls:0,ai_max_budget_usd:0};
 }
 function fill(f){
   if(!f)return;
@@ -60,7 +59,7 @@ function fill(f){
   $("communes").value=(f.communes||[]).join(", ");
   $("dry").checked=f.dry_run!==false;
   $("authorized").checked=false;
-  $("use_ai").checked=f.use_ai===true;
+  $("use_ai").checked=false;
   $("ai_max_calls").value=f.ai_max_calls??0;
   $("ai_max_budget_usd").value=f.ai_max_budget_usd??0;
   const d=f.detail_filters||{};
@@ -101,7 +100,7 @@ function render(s){
   show("status",s.stop_requested&&active?"Detención solicitada":states[s.status]||s.status);
   show("phase",phases[s.stage]||"Sin ejecución");show("batch",s.batch_id||"—");
   $("start").disabled=active||starting;$("stop").disabled=!active||s.stop_requested;
-  for(const el of $("searchForm").querySelectorAll("input,select"))el.disabled=active;
+  for(const el of $("searchForm").querySelectorAll("input,select"))el.disabled=active||["use_ai","ai_max_calls","ai_max_budget_usd"].includes(el.id);
   const phase=order.indexOf(s.stage);
   Array.from($("stages").children).forEach((el,i)=>{el.className=i===phase?"active":i<phase?"past":"";});
   let done=null,total=null;

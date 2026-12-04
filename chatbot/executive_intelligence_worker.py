@@ -427,6 +427,24 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     snapshot = _funnel_snapshot(db, doc, summary)
     if snapshot is not None:
         summary["funnel"] = snapshot
+    # Durable primary intent is projected from the full canonical conversation,
+    # independently of the latest executive message classification.
+    from .visit_handoff_context import visit_context
+    canonical = db["leads"].find_one({"_id": doc["_id"],
+        "lifecycle.current_assignment_cycle_id": cycle_id,
+        "lifecycle.assigned_to_user_id": doc["lifecycle"]["assigned_to_user_id"]},
+        {"messages": 1, "conversation_id": 1, "lifecycle": 1, "codigo_propiedad": 1,
+         "codigo": 1, "phone": 1, "prospecto": 1, "property_resolution_error": 1}) or {}
+    context = visit_context(canonical, session_id=session_id, now=datetime.now(timezone.utc))
+    summary["primary_intent"] = summary.get("intent")
+    summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
+    if (context["active"] and not context["blocked"]
+            and summary.get("contact_permission") != "OPTED_OUT"
+            and summary.get("intent") not in ("GIVE_OFFER", "OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED")):
+        summary["primary_intent"] = "ASK_VISIT"
+        management["case_type"] = "VISITA_SOLICITADA"
+        management["next_step_hint"] = "COORDINAR_VISITA"
+        management["pending_customer_request"] = True
     outcome = _finish(db, doc, summary=summary, status="ready")
     if (outcome == "ready" and doc.get("_active_search")
             and doc["_active_search"].get("followup_required")

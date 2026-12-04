@@ -1247,6 +1247,22 @@
                             <i class="fa-solid fa-address-card"></i> Gestión del Propietario
                         </div>
 
+                        {% if prop.commercial_hold %}
+                        <div class="alert alert-warning py-2" role="status">
+                            Lote Yapo retenido para auditoría independiente. No usar para contacto ni gestión comercial.
+                        </div>
+                        {% endif %}
+
+                        <div class="alert {% if prop.contact_data_available %}alert-success{% elif prop.contact_button_available %}alert-warning{% else %}alert-secondary{% endif %} py-2" role="status">
+                            {% if prop.contact_data_available %}
+                            Datos de contacto utilizables disponibles: {{ prop.contact_display }}
+                            {% elif prop.contact_button_available %}
+                            El portal ofrece un botón de contacto, pero no hay teléfono, correo ni WhatsApp extraídos.
+                            {% else %}
+                            No hay datos de contacto utilizables registrados.
+                            {% endif %}
+                        </div>
+
                         <div class="row g-4">
                             <div class="col-12">
                                 <label class="info-label">Nombre</label>
@@ -1260,11 +1276,13 @@
                                     <input type="text" id="wa-telefono" class="form-control"
                                         value="{{ prop.vendedor_telefono }}" placeholder="56912345678" />
                                     <button type="button" id="btn-call" class="btn btn-primary" title="Llamar"
+                                        {% if prop.commercial_hold or not prop.vendedor_telefono %}disabled aria-disabled="true"{% endif %}
                                         style="background: #4b5563; border-color: #4b5563;"
                                         onclick="startCallManagement(event)">
                                         <i class="fa-solid fa-phone"></i>
                                     </button>
                                      <button type="button" id="btn-whatsapp" class="btn btn-wa-custom" title="WhatsApp"
+                                         {% if prop.commercial_hold or not prop.vendedor_telefono %}disabled aria-disabled="true"{% endif %}
                                          data-bs-toggle="modal" data-bs-target="#commModal"
                                          onclick="openCommPanel('owner', 'wa')">
                                          <i class="fa-brands fa-whatsapp"></i>
@@ -1281,6 +1299,7 @@
                                     <input type="email" id="contact-email" class="form-control"
                                         value="{{ prop.vendedor_email or '' }}" placeholder="email@propietario.cl" />
                                     <button type="button" id="btn-email" class="btn btn-primary" title="Enviar Email"
+                                        {% if prop.commercial_hold or not prop.vendedor_email %}disabled aria-disabled="true"{% endif %}
                                         data-bs-toggle="modal" data-bs-target="#commModal"
                                         onclick="openCommPanel('owner', 'email')">
                                         <i class="fa-solid fa-envelope"></i>
@@ -1688,6 +1707,7 @@
 
                 let lastSavedPhone = "{{ prop.vendedor_telefono or '' }}";
                 let lastSavedEmail = "{{ prop.vendedor_email or '' }}";
+                const commercialHold = {{ 'true' if prop.commercial_hold else 'false' }};
 
                 function syncCommButtons() {
                     const phone = (document.getElementById('wa-telefono')?.value || "").trim();
@@ -1704,25 +1724,25 @@
 
                     // Logic: Enabled only if NOT empty AND NOT changed (saved)
                     if (btnCall) {
-                        const canUsePhone = phone && !phoneChanged && !brokerLocked;
+                        const canUsePhone = !commercialHold && phone && !phoneChanged && !brokerLocked;
                         btnCall.disabled = !canUsePhone;
                         btnCall.style.opacity = canUsePhone ? "1" : "0.5";
                         btnCall.style.cursor = canUsePhone ? "pointer" : "not-allowed";
-                        btnCall.title = brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!phone ? "Ingrese un teléfono" : (phoneChanged ? "Guarde los cambios para activar" : "Llamar"));
+                        btnCall.title = commercialHold ? "Lote retenido para auditoría independiente." : (brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!phone ? "Ingrese un teléfono" : (phoneChanged ? "Guarde los cambios para activar" : "Llamar")));
                     }
                     if (btnWA) {
-                        const canUsePhone = phone && !phoneChanged && !brokerLocked;
+                        const canUsePhone = !commercialHold && phone && !phoneChanged && !brokerLocked;
                         btnWA.disabled = !canUsePhone;
                         btnWA.style.opacity = canUsePhone ? "1" : "0.5";
                         btnWA.style.cursor = canUsePhone ? "pointer" : "not-allowed";
-                        btnWA.title = brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!phone ? "Ingrese un teléfono" : (phoneChanged ? "Guarde los cambios para activar" : "WhatsApp"));
+                        btnWA.title = commercialHold ? "Lote retenido para auditoría independiente." : (brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!phone ? "Ingrese un teléfono" : (phoneChanged ? "Guarde los cambios para activar" : "WhatsApp")));
                     }
                     if (btnEmail) {
-                        const canUseEmail = email && !emailChanged && !brokerLocked;
+                        const canUseEmail = !commercialHold && email && !emailChanged && !brokerLocked;
                         btnEmail.disabled = !canUseEmail;
                         btnEmail.style.opacity = canUseEmail ? "1" : "0.5";
                         btnEmail.style.cursor = canUseEmail ? "pointer" : "not-allowed";
-                        btnEmail.title = brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!email ? "Ingrese un email" : (emailChanged ? "Guarde los cambios para activar" : "Enviar Email"));
+                        btnEmail.title = commercialHold ? "Lote retenido para auditoría independiente." : (brokerLocked ? "Este dato fue marcado como Corredor por Phone Learning." : (!email ? "Ingrese un email" : (emailChanged ? "Guarde los cambios para activar" : "Enviar Email")));
                     }
                 }
 

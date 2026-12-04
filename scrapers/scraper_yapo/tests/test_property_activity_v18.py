@@ -55,6 +55,7 @@ def test_duplicate_plus_genuinely_different_property_still_excludes():
     result = run([a,b])[0]
     assert result["classification_filter"] == MULTIPLE
     assert result["state"] == "CORREDOR_SEGURO"
+    assert "al menos 2 inmuebles distintos" in result["reason"]
     assert result["decisive_listing_ids"] == ["90000001","90000003"]
     assert result["property_activity_audit"]["duplicates"][0]["listing_id"] == "90000002"
 
@@ -111,7 +112,8 @@ def test_related_rail_or_conflicting_profile_does_not_trigger_f2():
 
 def test_identity_stays_first():
     a = rail(ad(broker_registry_match={"available": True,"matched":True,"active":True,
-                                         "entity_type":"BROKER","conflict":False}), {"listing_id":"90000002"})
+                                        "entity_type":"BROKER","conflict":False,
+                                        "match_type":"EXACT_PROFILE"}), {"listing_id":"90000002"})
     assert run([a])[0]["classification_filter"] == IDENTITY
 
 

@@ -108,6 +108,45 @@ OTHER_CONTACT_OWNER = re.compile(r"\b(?:trato|contacto|comunicarse)\s+direct[oa]
 MARKETING_CONTEXT = re.compile(r"\b(?:contactenos|contactanos|agendamos visitas|coordinamos visitas|te asesoramos|le asesoramos|asesoramos en|gestionamos el credito|ayudamos a gestionar|canje|cartera de propiedades|comision de venta|comision del comprador)\b")
 
 
+def _has_unnegated_broker_cue(normalized: str) -> bool:
+    """Ignore broker words that are explicitly negated in the same clause.
+
+    Owner ads commonly say "sin corredores ni comisión" or "no contactar
+    corredores". Those are not brokerage claims. A positive cue after a
+    contrast ("pero cobramos comisión") remains visible because contrast and
+    clause punctuation reset the negation scope.
+    """
+    patterns = (ROLE, FEE, PERCENT_FEE, TRANSACTION_COMMISSION)
+    negation = re.compile(r"\b(?:no|sin|nunca|abstenerse|exento|libre de|no contactar|no trabajo|no trabajamos)\b")
+    contrast = re.compile(r"\b(?:pero|aunque|sin embargo|no obstante)\b")
+    def is_negated_at(position: int) -> bool:
+        prefix = normalized[max(0, position - 100):position]
+        # Commas and sentence boundaries end a local negated phrase.
+        prefix = re.split(r"[,;.!?\r\n]", prefix)[-1]
+        negations = list(negation.finditer(prefix))
+        if not negations:
+            return False
+        last_negation = negations[-1]
+        tail = prefix[last_negation.end():]
+        if contrast.search(tail):
+            return False
+        return len(tail.split()) <= 5
+
+    for pattern in patterns:
+        for match in pattern.finditer(normalized):
+            if not is_negated_at(match.start()):
+                return True
+    # This signature pattern begins at the sentence verb (e.g. "vende ...").
+    # Check the actual brokerage term, or it mistakes "vende su dueña, sin
+    # corredores" for a commercial signature merely because it starts "vende".
+    signature_target = re.compile(r"\b(?:corredores|corredoras|corretaje|corredor(?:a)?\s+de\s+propiedades|consultora\s+inmobiliaria|consultores\s+inmobiliarios|consultor\s+inmobiliario|asesoria\s+inmobiliaria|agencia\s+inmobiliaria)\b")
+    for signature in EXPLICIT_BROKER_SIGNATURE.finditer(normalized):
+        target = signature_target.search(normalized, signature.start(), signature.end())
+        if target and not is_negated_at(target.start()):
+            return True
+    return False
+
+
 # A contact signature may follow the label on a separate HTML line.
 # Require a capitalized multi-token personal name; do not mistake phone,
 # channel or generic appointment instructions for a person's identity.
@@ -301,11 +340,11 @@ def classify_text(row):
         if OTHER_CONTACT_OWNER.search(normalized):
             owner_conflict = True
         if NEGATIVE.search(normalized) or THIRD_PARTY.search(normalized):
-            # A different clause may still contain a commercial signal. Keep
-            # it as a review veto instead of silently treating the text as clean.
-            if ROLE.search(normalized) or FEE.search(normalized) or PERCENT_FEE.search(raw) or TRANSACTION_COMMISSION.search(raw) or EXPLICIT_BROKER_SIGNATURE.search(normalized):
-                if not re.search(r"\b(?:sin (?:comision|honorarios|corretaje)|no soy (?:un |una )?corredor|corredor externo|corredora externa|no (?:cobro|cobramos))\b", normalized):
-                    add(weak, "TEXT_AMBIGUOUS_COMMERCIAL_CLAUSE", field, raw, family="commercial_context", strength="BAJA")
+            # A positive broker cue in another clause remains a review veto,
+            # while direct-sale disclaimers ("sin corredores ni comisión")
+            # do not become commercial evidence by containing those words.
+            if _has_unnegated_broker_cue(normalized):
+                add(weak, "TEXT_AMBIGUOUS_COMMERCIAL_CLAUSE", field, raw, family="commercial_context", strength="BAJA")
             continue
         if ROLE.search(normalized):
             add(broker, "TEXT_EXPLICIT_BROKER_ROLE", field, raw, family="broker_role", strength="ALTA")

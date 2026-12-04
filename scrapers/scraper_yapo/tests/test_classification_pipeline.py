@@ -18,7 +18,7 @@ from scrapers.scraper_yapo.classifier_rules import (
     classify_yapo_listing,
     known_broker_brand_in_strong_fields,
 )
-from scrapers.scraper_yapo.extractor import extract_listing_fields
+from scrapers.scraper_yapo.extractor import extract_listing_fields, extract_yapo_publisher_more_ads
 from scrapers.scraper_yapo.recheck_commercial_signatures_519 import _candidate_status
 
 
@@ -29,6 +29,43 @@ def _confirmed(value, field="publicador_visible"):
             field: {"status": "confirmed", "relationship": "publisher", "source": "listing"}
         },
     }
+
+
+def test_more_ads_extractor_excludes_similar_and_recommended_carousels():
+    html = '''
+    <main>
+      <section id="publisher-listings">
+        <h2>Más anuncios de María Pérez</h2>
+        <div class="seller-rail">
+          <article><a href="https://www.yapo.cl/bienes-raices-venta-de-propiedades-apartamentos/depto-centro/90000002">Departamento centro</a></article>
+        </div>
+      </section>
+      <section id="similar-listings">
+        <h2>Anuncios similares</h2>
+        <article><a href="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa-recomendada/90000003">Casa recomendada</a></article>
+      </section>
+    </main>
+    '''
+    extracted = extract_yapo_publisher_more_ads(
+        html, publisher_name="María Pérez", current_listing_id="90000001", seller_profile_id="90000000"
+    )
+    assert extracted["status"] == "extracted"
+    assert extracted["listing_ids"] == ["90000002"]
+    assert extracted["real_estate_listing_ids"] == ["90000002"]
+    assert "90000003" not in extracted["listing_ids"]
+
+
+def test_more_ads_extractor_fails_closed_on_different_publisher_heading():
+    html = '''
+    <section><h2>Más anuncios de Otra Persona</h2>
+      <a href="https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/90000002">Casa</a>
+    </section>
+    '''
+    extracted = extract_yapo_publisher_more_ads(
+        html, publisher_name="María Pérez", current_listing_id="90000001", seller_profile_id="90000000"
+    )
+    assert extracted["status"] == "identity_mismatch"
+    assert extracted["real_estate_listing_ids"] == []
 
 
 def test_full_description_signature_excludes_visan_without_ai():

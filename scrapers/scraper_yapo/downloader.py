@@ -401,9 +401,7 @@ def check_yapo_availability_live(
         }
     finally:
         if close_session:
-            close = getattr(session, "close", None)
-            if callable(close):
-                close()
+            _close_session(session)
 
 
 def _has_listing_detail_evidence(source: str) -> bool:
@@ -472,6 +470,18 @@ def _request_session(
     session = requests.Session()
     session.trust_env = False
     return session, True
+
+
+def _close_session(session: Any) -> None:
+    """Close only caller-owned sessions; pooled worker sessions live until controller shutdown."""
+    close = getattr(session, "close", None)
+    if not callable(close):
+        return
+    try:
+        close()
+    except Exception:
+        # Cleanup must not mask the HTTP result or the original exception.
+        pass
 
 
 def _response_body_size(response: Any) -> int:
@@ -686,9 +696,7 @@ def download_html(
             )
         finally:
             if close_session:
-                close = getattr(session, "close", None)
-                if callable(close):
-                    close()
+                _close_session(session)
 
     # urllib has no safe proxy configuration here. Fail closed rather than
     # silently bypassing the configured proxy.

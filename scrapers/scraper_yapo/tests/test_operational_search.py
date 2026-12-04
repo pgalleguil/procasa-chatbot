@@ -57,6 +57,28 @@ def _search(tmp_path, **kwargs):
                         live=True, output_dir=str(tmp_path), batch_id="test_full", **kwargs)
 
 
+class _FakeMongoLifecycle:
+    """Mongo lifecycle test double for the persistent outbox."""
+    def collection(self):
+        return SimpleNamespace(database=SimpleNamespace(command=lambda name: {"ok": 1}))
+
+    def register_pending_discovery(self, record):
+        return {"inserted": True, "matched_count": 0, "modified_count": 0}
+
+    def update_processing_checkpoint(self, record, *, phase):
+        return {"matched_count": 1, "modified_count": 1}
+
+    def mark_processing_pending(self, record, *, batch_id, error_code=""):
+        return {"matched_count": 1, "modified_count": 1}
+
+    def mark_persisted(self, record, *, batch_id):
+        return {"matched_count": 1, "modified_count": 1, "acknowledged": True}
+
+    def mark_batch_complete(self, listing_ids, *, batch_id):
+        return {"matched_count": len(listing_ids), "modified_count": len(listing_ids),
+                "acknowledged": True}
+
+
 def test_run_search_passes_discovery_progress_callback_once(monkeypatch, tmp_path):
     from scrapers.scraper_yapo import pilot, proxy_manager
     from scrapers.scraper_yapo.config import AppConfig
@@ -210,6 +232,7 @@ def test_live_availability_check_stops_on_cf_mitigated_http_200(monkeypatch):
     assert result["availability_http_diagnostics"]["response_headers"]["cf-mitigated"] == "challenge"
     assert controller.stopped is True
     assert controller.stop_reason == "CF_MITIGATED_CHALLENGE"
+    assert created[0].closed is False  # shared per-worker session remains reusable
     controller.close_http_sessions()
     assert created[0].closed is True
 
@@ -283,11 +306,10 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
     writes = []
     validated = []
     search_finished = []
-    class Store:
+    class Store(_FakeMongoLifecycle):
         def __init__(self, config):
             pass
         def upsert_listing(self, payload):
-            assert search_finished == [True]
             writes.append(payload)
             return {"upserted_id": "new", "matched_count": 0, "modified_count": 0}
         def _sanitize_payload(self, payload):
@@ -305,11 +327,13 @@ def test_operational_persists_final_records_including_brokers(monkeypatch, tmp_p
         assert search.max_pages is None and search.max_listings is None
         assert kwargs["include_existing"] and kwargs["fresh_detail_only"]
         for state in ("CORREDOR_SEGURO", "INCIERTO", "DUEÑO_PROBABLE"):
-            row = {"listing_id": state, "html_validation_status": "OK",
+            listing_id = {"CORREDOR_SEGURO": "10000001", "INCIERTO": "10000002", "DUEÑO_PROBABLE": "10000003"}[state]
+            row = {"listing_id": listing_id, "url": f"https://www.yapo.cl/casas/{listing_id}",
+                   "html_validation_status": "OK",
+                   "availability_status": "ACTIVO", "availability_checked_at": "2026-12-03T12:00:00Z",
                    "classification": {"state": state}, "filter_status": "PASA"}
             kwargs["record_callback"](row, "preliminary")
             kwargs["record_callback"](row, "final")
-        assert writes == []
         search_finished.append(True)
         return {"pagination_complete": True, "listing_selection_complete": True,
                 "search_filters_verified": True, "mongo_dedup_verified": True,
@@ -334,7 +358,7 @@ def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
     monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
         provider="flashproxy", has_proxies=lambda: True))
     writes = []
-    class Store:
+    class Store(_FakeMongoLifecycle):
         def __init__(self, config):
             pass
         def upsert_listing(self, payload):
@@ -363,7 +387,7 @@ def test_operational_incomplete_search_never_writes(monkeypatch, tmp_path):
     monkeypatch.setattr(operational, "run_search", incomplete_search)
     result = operational.run_operational_search(_search(tmp_path), config, dry_run=False)
     assert writes == []
-    assert result["mongo_writes"] == 0
+    assert result["mongo_writes"] == 1  # pending processing state was acknowledged
     assert result["operational_complete"] is False
     assert result["persistence_gate"]["reason"] == "incomplete_or_unverified_batch_no_writes"
 
@@ -374,7 +398,7 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
     monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
         provider="flashproxy", has_proxies=lambda: True))
     writes = []
-    class Store:
+    class Store(_FakeMongoLifecycle):
         def __init__(self, config):
             pass
         def upsert_listing(self, payload):
@@ -395,6 +419,7 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
             kwargs["record_callback"]({
                 "listing_id": listing_id, "url": f"https://www.yapo.cl/casas/{listing_id}",
                 "html_validation_status": "OK", "classification": {"state": "CORREDOR_SEGURO"},
+                "availability_status": "ACTIVO", "availability_checked_at": "2026-12-03T12:00:00Z",
                 "filter_status": filter_status,
             }, "final")
         return {"pagination_complete": True, "listing_selection_complete": True,
@@ -405,11 +430,11 @@ def test_operational_only_persists_filter_matches(monkeypatch, tmp_path):
                 "uf_conversion_fresh": True, "uf_refresh_status": "SII_OFFICIAL"}
     monkeypatch.setattr(operational, "run_search", complete_search)
     result = operational.run_operational_search(_search(tmp_path), config, dry_run=False)
-    assert [item["listing_id"] for item in writes] == ["12345678"]
+    assert [item["listing_id"] for item in writes] == ["12345678", "22345678"]
     assert result["persistence"]["outside_filter"] == 1
-    assert result["persistence"]["writes"] == 1
+    assert result["persistence"]["writes"] == 2
     assert result["operational_complete"]
-    assert result["write_reconciliation"]["confirmed"] == 1
+    assert result["write_reconciliation"]["confirmed"] == 2
 
 
 def test_write_readback_mismatch_prevents_operational_completion(monkeypatch, tmp_path):
@@ -419,7 +444,7 @@ def test_write_readback_mismatch_prevents_operational_completion(monkeypatch, tm
         provider="flashproxy", has_proxies=lambda: True))
     writes = []
 
-    class Store:
+    class Store(_FakeMongoLifecycle):
         def __init__(self, config):
             pass
         def _sanitize_payload(self, payload):
@@ -440,6 +465,7 @@ def test_write_readback_mismatch_prevents_operational_completion(monkeypatch, tm
         kwargs["record_callback"]({
             "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
             "html_validation_status": "OK", "classification": {"state": "INCIERTO"},
+            "availability_status": "ACTIVO", "availability_checked_at": "2026-12-03T12:00:00Z",
             "filter_status": "PASA", "title": "Casa", "description": "Casa luminosa",
             "comuna": "Maipú", "html_path": "cached.html",
         }, "final")
@@ -553,6 +579,43 @@ def test_mongo_upsert_preserves_human_decisions_and_managed_fields(monkeypatch):
     assert update["exclude_from_assignment"] is True
 
 
+def test_pending_discovery_updates_only_processing_metadata_for_existing_listing():
+    from scrapers.scraper_yapo.mongo_store import MongoStore
+    existing = {
+        "_id": "existing", "listing_id": "12345678", "origen": "yapo",
+        "classification": {"state": "DUEÑO_PROBABLE", "decision_source": "manual_scope_audit"},
+        "gestion": {"notas": ["seguimiento"]},
+        "asignacion": {"ejecutivo": "agente-1"},
+    }
+    class Collection:
+        update = None
+        def find_one(self, query, projection):
+            return dict(existing)
+        def update_one(self, query, update):
+            self.update = update
+            return SimpleNamespace(matched_count=1, modified_count=1)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            return collection
+    class Client:
+        def __getitem__(self, name):
+            return Database()
+    store = MongoStore(SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion"), client=Client())
+    result = store.register_pending_discovery({
+        "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
+        "batch_id": "batch-restart", "discovered_at": "2026-12-03T12:00:00Z",
+    })
+    assert result["acknowledged"] is True
+    assert set(collection.update) == {"$set"}
+    assert set(collection.update["$set"]) == {
+        "last_discovered_at", "last_discovery_batch_id", "processing_state", "updated_at",
+    }
+    assert "classification" not in collection.update["$set"]
+    assert "gestion" not in collection.update["$set"]
+    assert "asignacion" not in collection.update["$set"]
+
+
 def test_mongo_compaction_uses_set_only_and_preserves_audit_data(monkeypatch):
     from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
@@ -620,7 +683,9 @@ def test_mongo_compaction_uses_set_only_and_preserves_audit_data(monkeypatch):
     assert "gestion" not in update and "asignacion" not in update
 
 
-def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit():
+@pytest.mark.parametrize("version", ["yapo-operational-v18-distinct-property-activity",
+                                     "yapo-operational-v18.1-distinct-property-identity"])
+def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit(version):
     from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
     activity = {"distinct": [], "duplicates": [{"listing_id": "222", "reason": "same_explicit_unit", "sources": ["attributed_seller_rail"]}],
@@ -630,14 +695,14 @@ def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit():
         "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
         "source_portal": "yapo", "batch_id": "batch-v18", "comuna": "Maipú",
         "classification": {"state": "DUEÑO_PROBABLE", "classification_filter": "3_TITLE_DESCRIPTION_RULES",
-                            "classifier_version": "yapo-operational-v18-distinct-property-activity",
+                            "classifier_version": version,
                             "property_activity_audit": activity, "evidence": ["owner declaration"],
                             "assignment_ready": False, "exclude_from_assignment": True},
         "yapo_batch_classification": {"state": "CORREDOR_SEGURO", "classifier_version": "v17-old-snapshot"},
     }
     payload = MongoStore(config, client={})._sanitize_payload(source)
     assert payload["yapo_batch_classification"]["state"] == "DUEÑO_PROBABLE"
-    assert payload["yapo_batch_classification"]["classifier_version"] == "yapo-operational-v18-distinct-property-activity"
+    assert payload["yapo_batch_classification"]["classifier_version"] == version
     assert payload["yapo_batch_classification"]["property_activity_audit"] == activity
     assert payload["yapo_batch_classification"]["distinct_property_metadata_incomplete"] is False
 
@@ -825,7 +890,7 @@ def test_partial_verified_records_are_retained_without_marking_batch_complete(mo
     monkeypatch.setattr(proxy_manager.ProxyManager, "from_config", lambda config: SimpleNamespace(
         provider="flashproxy", has_proxies=lambda: True))
     writes = []
-    class Store:
+    class Store(_FakeMongoLifecycle):
         def __init__(self, config):
             pass
         def _sanitize_payload(self, payload):
@@ -922,3 +987,48 @@ def test_readback_rejects_old_classifier_and_inconsistent_effective_state():
     report = store.verify_operational_readback([wanted])
     assert report["status"] == "mismatch"
     assert set(report["mismatches"][0]["fields"]) >= {"classification.classifier_version", "classification.effective_state"}
+
+
+def test_yapo_denial_diagnostics_do_not_store_sensitive_headers(tmp_path):
+    import json
+    from datetime import timedelta
+    from scrapers.scraper_yapo.downloader import (
+        _response_is_challenge, _write_response_diagnostic,
+    )
+
+    response = SimpleNamespace(
+        status_code=403,
+        headers={
+            "CF-Ray": "test-ray",
+            "cf-mitigated": "challenge",
+            "Server": "cloudflare",
+            "Retry-After": "60",
+            "Set-Cookie": "private-cookie",
+            "Authorization": "private-token",
+        },
+        elapsed=timedelta(milliseconds=250),
+    )
+    assert _response_is_challenge(response)
+    diagnostic = _write_response_diagnostic(
+        tmp_path / "listing.html", 403, "Just a moment...", response=response
+    )
+    assert diagnostic.read_text(encoding="utf-8") == "Just a moment..."
+    raw = diagnostic.with_suffix(".json").read_text(encoding="utf-8")
+    data = json.loads(raw)
+    assert data["status_code"] == 403
+    assert data["elapsed_seconds"] == 0.25
+    assert data["response_headers"] == {
+        "cf-ray": "test-ray", "cf-mitigated": "challenge",
+        "server": "cloudflare", "retry-after": "60",
+    }
+    assert "private-cookie" not in raw and "private-token" not in raw
+    assert not _response_is_challenge(SimpleNamespace(headers={}, status_code=200))
+
+
+def test_yapo_session_closure_is_explicit():
+    from scrapers.scraper_yapo.downloader import _close_session
+
+    closed = []
+    _close_session(SimpleNamespace(close=lambda: closed.append(True)))
+    assert closed == [True]
+    _close_session(SimpleNamespace())

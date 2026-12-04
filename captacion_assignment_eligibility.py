@@ -15,6 +15,10 @@ from typing import Any
 from config import Config
 from broker_identity import detect_hard_broker_signal
 from canonical_classification import BROKER_CANONICAL_STATES
+from captacion_visibility import (
+    commercial_visibility_exclusion_reasons,
+    is_new_yapo_operational_cohort,
+)
 
 
 ASSIGNMENT_GATE_VERSION = "global-assignment-gate-v1-incierto-assignable"
@@ -164,6 +168,8 @@ def _legacy_assignment_eligibility(doc: dict[str, Any]) -> tuple[bool, list[str]
     if str(doc.get("source_portal") or doc.get("origen") or "").lower() == "yapo":
         if doc.get("operational_collection_hold") is True:
             reasons.append("yapo_operational_collection_hold")
+        if is_new_yapo_operational_cohort(doc) and commercial_visibility_exclusion_reasons(doc):
+            reasons.append("yapo_operational_batch_not_commercially_eligible")
         if str(doc.get("availability_status") or "").upper() == "DESACTIVADO":
             reasons.append("yapo_listing_deactivated")
         if _yapo_manual_owner_activity_conflict(doc):

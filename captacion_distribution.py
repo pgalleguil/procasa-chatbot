@@ -21,6 +21,7 @@ from pymongo import ReturnDocument
 from chatbot.constants import CHILE_TZ
 
 from captacion_assignment_eligibility import calculate_assignment_eligibility, can_assign_property
+from captacion_visibility import apply_captacion_visibility
 from captacion_contact_identity import (
     get_contact_identity_evidence,
     get_contact_identity_evidence_batch,
@@ -602,6 +603,7 @@ def active_workable_backlogs(
     }
     if managed_object_ids:
         candidate_match["_id"] = {"$nin": managed_object_ids}
+    candidate_match = apply_captacion_visibility(candidate_match)
     assignments_started = time.perf_counter()
     if profile is not None:
         profile["active_assignments_query_count"] = 1

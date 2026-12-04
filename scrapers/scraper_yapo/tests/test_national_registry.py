@@ -17,14 +17,15 @@ def national(name, ref="national", **kw):
             "entity_type": "BROKER", "confirmation_sources": ["PUBLIC_PORTAL_DIRECTORY"], **kw}
 
 
-def test_national_exact_one_word_brand_wins_without_ia():
+def test_national_exact_one_word_name_alone_requires_review():
     row = ad("MarcaPruebaNacional")
     row["broker_registry_match"] = resolve_rows([row], build_registry_index(
         [national("MarcaPruebaNacional")], []))[0]
     result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("no IA for registry"))[0]
-    assert result["classification_filter"] == IDENTITY
-    assert result["state"] == "CORREDOR_SEGURO"
-    assert "registry_collection:broker_identities" in result["evidence"]
+    assert result["classification_filter"] == TEXT
+    assert result["state"] == "INCIERTO"
+    assert result["requires_review"]
+    assert "REGISTRY_EXACT_NAME_ONLY_REVIEW" in result["classification_rule_ids"]
 
 
 def test_team_exact_phone_only_when_data_available():
@@ -38,6 +39,10 @@ def test_team_exact_phone_only_when_data_available():
     found = resolve_rows([row], index)[0]
     assert found["matched"] and found["match_type"] == "EXACT_PHONE"
     assert found["registry_collection"] == "broker_team_registry"
+    row["broker_registry_match"] = found
+    result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("no IA for exact phone"))[0]
+    assert result["classification_filter"] == IDENTITY
+    assert result["state"] == "CORREDOR_SEGURO"
 
 
 def test_no_match_from_generic_name_or_unconfirmed_publisher():

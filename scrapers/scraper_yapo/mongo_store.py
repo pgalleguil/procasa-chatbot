@@ -161,19 +161,201 @@ class MongoStore:
     config: AppConfig
     client: Any | None = None
 
-    def connect(self) -> Any:
+    def connect(self, *, write_timeout_ms: int = 15000, socket_timeout_ms: int = 20000) -> Any:
         if self.client is not None:
             return self.client
         if not self.config.mongo_uri:
             raise RuntimeError("MONGO_URI no configurado.")
         if MongoClient is None:
             raise RuntimeError("pymongo no está instalado.")
-        self.client = MongoClient(self.config.mongo_uri)
+        # Majority acknowledgement means the local outbox does not mark a
+        # publication saved after a primary-only write acknowledgement.
+        self.client = MongoClient(
+            self.config.mongo_uri,
+            retryWrites=True,
+            w="majority",
+            wtimeoutMS=max(1000, int(write_timeout_ms)),
+            serverSelectionTimeoutMS=8000,
+            connectTimeoutMS=8000,
+            socketTimeoutMS=max(1000, int(socket_timeout_ms)),
+        )
         return self.client
 
     def collection(self) -> Any:
         client = self.connect()
         return client[self.config.mongo_db][self.config.mongo_collection]
+
+    def register_pending_discovery(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Record discovery without replacing any validated listing fields."""
+        url = str(record.get("url") or record.get("canonical_url") or "").strip()
+        listing_id = str(record.get("listing_id") or self._listing_id_from_url(url) or "").strip()
+        batch_id = str(record.get("batch_id") or record.get("run_id") or "").strip()
+        if not listing_id or not url or not batch_id:
+            raise ValueError("La publicación descubierta requiere ID, URL y lote.")
+        query = self._yapo_identity_query({**record, "listing_id": listing_id, "url": url})
+        collection = self.collection()
+        now = datetime.now(timezone.utc).isoformat()
+        pending_fields = {
+            "last_discovered_at": str(record.get("discovered_at") or now),
+            "last_discovery_batch_id": batch_id,
+            "processing_state": "PENDING_PROCESSING",
+            "updated_at": now,
+        }
+        existing = collection.find_one(query, {"_id": 1})
+        if existing:
+            result = collection.update_one(query, {"$set": pending_fields})
+            return {"inserted": False, "matched_count": result.matched_count,
+                    "modified_count": result.modified_count, "acknowledged": True}
+
+        document = {
+            "source": "Yapo.cl",
+            "source_portal": "yapo",
+            "origen": "yapo",
+            "schema_version": "yapo_propiedades_v1",
+            "listing_id": listing_id,
+            "url": url,
+            "canonical_url": str(record.get("canonical_url") or url),
+            "batch_id": batch_id,
+            "run_id": batch_id,
+            "discovered_at": str(record.get("discovered_at") or now),
+            "last_discovered_at": str(record.get("discovered_at") or now),
+            "last_discovery_batch_id": batch_id,
+            "processing_state": "DISCOVERED_PENDING",
+            "scrape_stage": "discovered_pending",
+            "mongo_write_executed": False,
+            "mongo_persistence_state": "PENDING_SYNC",
+            "operational_collection_hold": True,
+            "manual_review_required": True,
+            "assignment_ready": False,
+            "exclude_from_assignment": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+        try:
+            result = collection.insert_one(document)
+            return {"inserted": True, "inserted_id": result.inserted_id,
+                    "matched_count": 0, "modified_count": 0, "acknowledged": True}
+        except Exception as exc:
+            # The unique (origen, listing_id) index also makes concurrent
+            # discovery idempotent. Reconcile the winner; do not retry insert.
+            try:
+                from pymongo.errors import DuplicateKeyError
+            except Exception:  # pragma: no cover - only when pymongo is absent
+                DuplicateKeyError = ()  # type: ignore[assignment]
+            if DuplicateKeyError and isinstance(exc, DuplicateKeyError):
+                existing = collection.find_one(query, {"_id": 1})
+                if existing:
+                    result = collection.update_one(query, {"$set": pending_fields})
+                    return {"inserted": False, "matched_count": result.matched_count,
+                            "modified_count": result.modified_count, "acknowledged": True}
+            raise
+
+    def update_processing_checkpoint(self, record: dict[str, Any], *, phase: str) -> dict[str, Any]:
+        """Save extracted fields incrementally while leaving classification/CRM data alone."""
+        if phase not in {"downloaded", "extracted"}:
+            raise ValueError("Fase de persistencia incremental no reconocida.")
+        url = str(record.get("url") or record.get("canonical_url") or "").strip()
+        listing_id = str(record.get("listing_id") or self._listing_id_from_url(url) or "").strip()
+        if not listing_id or not url:
+            raise ValueError("La ficha requiere ID y URL para persistencia incremental.")
+        query = self._yapo_identity_query({**record, "listing_id": listing_id, "url": url})
+        fields = {
+            "title", "description", "descripcion", "description_available",
+            "precio_uf", "precio_clp", "precio_raw", "price_value", "price_currency",
+            "price", "precio_moneda_original", "comuna", "comuna_slug", "region",
+            "tipo_propiedad", "property_type", "operacion", "operation",
+            "direccion_exacta", "m2_construidos", "m2_totales", "superficie_util",
+            "superficie_total", "dormitorios", "banos", "estacionamientos",
+            "availability_status", "availability_checked_at", "availability_source",
+            "availability_evidence", "html_validation_status", "html_validation_reason",
+            "fetch_source", "contact_name", "contact_phone", "contact_email",
+            "contact_whatsapp_url", "contact_button_available", "contact_data_available",
+            "contact_phone_data_available", "contact_email_data_available",
+            "contact_whatsapp_data_available", "quality_score", "quality_score_components",
+            "image_urls_count", "seller_name", "seller_profile_id", "seller_profile_url",
+            "publicador_visible", "company_name", "broker_brand",
+        }
+        values: dict[str, Any] = {}
+        for key in fields:
+            value = record.get(key)
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            values[key] = value
+        now = datetime.now(timezone.utc).isoformat()
+        values.update({
+            "processing_state": "EXTRACTED" if phase == "extracted" else "DOWNLOADED",
+            "last_processing_phase": phase,
+            "last_processing_at": now,
+            "last_processing_batch_id": str(record.get("batch_id") or record.get("run_id") or ""),
+            "updated_at": now,
+        })
+        result = self.collection().update_one(query, {"$set": values})
+        return {"matched_count": result.matched_count, "modified_count": result.modified_count,
+                "acknowledged": True}
+
+    def mark_persisted(self, record: dict[str, Any], *, batch_id: str) -> dict[str, Any]:
+        """Persist the acknowledgement only after the preceding write was acknowledged."""
+        url = str(record.get("url") or record.get("canonical_url") or "").strip()
+        listing_id = str(record.get("listing_id") or self._listing_id_from_url(url) or "").strip()
+        if not listing_id or not url:
+            raise ValueError("La ficha requiere ID y URL para confirmar la escritura.")
+        query = self._yapo_identity_query({**record, "listing_id": listing_id, "url": url})
+        now = datetime.now(timezone.utc).isoformat()
+        result = self.collection().update_one(query, {"$set": {
+            "mongo_write_executed": True,
+            "mongo_persistence_state": "ACKNOWLEDGED",
+            "mongo_persisted_at": now,
+            "mongo_last_acknowledged_batch_id": batch_id,
+            "updated_at": now,
+        }})
+        if not result.matched_count:
+            raise RuntimeError("MongoDB no devolvió el anuncio después de la escritura.")
+        return {"matched_count": result.matched_count, "modified_count": result.modified_count,
+                "acknowledged": True, "persisted_at": now}
+
+    def mark_processing_pending(self, record: dict[str, Any], *, batch_id: str,
+                                error_code: str = "") -> dict[str, Any]:
+        """Record a retryable processing state without replacing trusted fields."""
+        url = str(record.get("url") or record.get("canonical_url") or "").strip()
+        listing_id = str(record.get("listing_id") or self._listing_id_from_url(url) or "").strip()
+        if not listing_id or not url:
+            raise ValueError("La ficha requiere ID y URL para guardar el estado pendiente.")
+        query = self._yapo_identity_query({**record, "listing_id": listing_id, "url": url})
+        now = datetime.now(timezone.utc).isoformat()
+        values = {
+            "processing_state": "PENDING_RETRY",
+            "last_processing_batch_id": batch_id,
+            "last_processing_at": now,
+            "updated_at": now,
+        }
+        if error_code:
+            values["last_processing_error_code"] = str(error_code)[:80]
+        result = self.collection().update_one(query, {"$set": values})
+        if not result.matched_count:
+            raise RuntimeError("El anuncio pendiente no existe en MongoDB.")
+        return {"matched_count": result.matched_count, "modified_count": result.modified_count,
+                "acknowledged": True}
+
+    def mark_batch_complete(self, listing_ids: list[str], *, batch_id: str) -> dict[str, Any]:
+        """Clear the incomplete marker only after the entire verified batch is reconciled."""
+        clean = sorted({str(value).strip() for value in listing_ids if str(value).strip()})
+        if not clean:
+            return {"matched_count": 0, "modified_count": 0, "acknowledged": True}
+        alternatives: list[Any] = list(clean)
+        alternatives.extend(int(value) for value in clean if value.isdigit())
+        query = {
+            "origen": "yapo",
+            "listing_id": {"$in": list(dict.fromkeys(alternatives))},
+            "batch_id": batch_id,
+        }
+        now = datetime.now(timezone.utc).isoformat()
+        result = self.collection().update_many(query, {"$set": {
+            "operational_batch_incomplete": False,
+            "operational_batch_completed_at": now,
+            "updated_at": now,
+        }})
+        return {"matched_count": result.matched_count, "modified_count": result.modified_count,
+                "acknowledged": True, "completed_at": now}
 
     def publisher_profile_context(self, record: dict[str, Any], window_days: int = 90) -> dict[str, Any]:
         """Correlate a Yapo publisher without treating publication count as guilt."""
@@ -302,7 +484,7 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        is_new_activity_snapshot = (classification.get("classifier_version") == "yapo-operational-v18-distinct-property-activity"
+        is_new_activity_snapshot = (str(classification.get("classifier_version") or "").startswith("yapo-operational-v18")
                                     and isinstance(classification.get("property_activity_audit"), dict))
         if yapo_state and (is_new_activity_snapshot or not isinstance(payload.get("yapo_batch_classification"), dict)):
             evidence = classification.get("evidence") or []

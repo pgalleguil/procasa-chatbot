@@ -1,4 +1,4 @@
-"""Shared commercial-visibility rules for the two new Yapo Maipú batches.
+"""Shared commercial-visibility rules for newly ingested Yapo records.
 
 The rule is intentionally cohort-scoped. Historical captaciones and records
 from other portals continue to use their existing visibility criteria.
@@ -71,15 +71,35 @@ def _has_any_text(document: dict, paths: tuple[str, ...]) -> bool:
 
 
 def is_new_yapo_cohort(document: dict | None) -> bool:
-    """Match only records carrying both exact batch provenance markers."""
+    """Match legacy audited cohorts and explicitly marked operational Yapo lots.
+
+    New operational batches use a ``yapo_`` batch id plus ingestion provenance.
+    This keeps the guard applicable to future searches without sweeping in
+    older Yapo records that predate the operational pipeline.
+    """
     document = document or {}
     if str(document.get("origen") or "").strip() != "yapo":
         return False
     ingestion = document.get("yapo_ingestion")
-    if not isinstance(ingestion, dict):
+    source_batch = str((ingestion or {}).get("source_batch_id") or "").strip() if isinstance(ingestion, dict) else ""
+    batch_id = str(document.get("batch_id") or "").strip()
+    if YAPO_NEW_BATCHES.get(batch_id) == source_batch:
+        return True
+    return bool(
+        re.match(r"^yapo_[a-z0-9][a-z0-9_-]*$", batch_id, re.IGNORECASE)
+        and (
+            str(document.get("source") or "").strip().lower() == "owner_hunt"
+            or bool(source_batch)
+        )
+    )
+
+
+def is_new_yapo_operational_cohort(document: dict | None) -> bool:
+    """True only for generic ``yapo_*`` operational batches, not legacy pairs."""
+    document = document or {}
+    if not is_new_yapo_cohort(document):
         return False
-    source_batch = str(ingestion.get("source_batch_id") or "").strip()
-    return YAPO_NEW_BATCHES.get(str(document.get("batch_id") or "").strip()) == source_batch
+    return bool(re.match(r"^yapo_", str(document.get("batch_id") or "").strip(), re.IGNORECASE))
 
 
 def _cohort_selector() -> dict:
@@ -88,6 +108,25 @@ def _cohort_selector() -> dict:
         "$or": [
             {"batch_id": batch, "yapo_ingestion.source_batch_id": source}
             for batch, source in YAPO_NEW_BATCHES.items()
+        ] + [
+            {
+                "batch_id": {"$regex": r"^yapo_[a-z0-9][a-z0-9_-]*$", "$options": "i"},
+                "$or": [
+                    {"source": "owner_hunt"},
+                    {"yapo_ingestion.source_batch_id": {"$type": "string", "$regex": r"\S"}},
+                ],
+            }
+        ],
+    }
+
+
+def _operational_yapo_selector() -> dict:
+    return {
+        "origen": "yapo",
+        "batch_id": {"$regex": r"^yapo_[a-z0-9][a-z0-9_-]*$", "$options": "i"},
+        "$or": [
+            {"source": "owner_hunt"},
+            {"yapo_ingestion.source_batch_id": {"$type": "string", "$regex": r"\S"}},
         ],
     }
 
@@ -187,6 +226,21 @@ def yapo_commercial_quality_query() -> dict:
     return {"$and": clauses}
 
 
+def _operational_yapo_commercial_gate_query() -> dict:
+    """Explicit approval and pipeline requirements for new operational lots."""
+    return {
+        "$and": [
+            {"operational_collection_hold": {"$ne": True}},
+            {"operational_batch_incomplete": {"$ne": True}},
+            {"commercial_listing_eligible": True},
+            {"pipeline_complete": True},
+            {"pipeline_state": "CLASSIFIED"},
+            {"availability_status": "ACTIVO"},
+            {"filter_status": "PASA"},
+        ]
+    }
+
+
 def apply_captacion_visibility(base_query: dict | None = None) -> dict:
     """Add the cohort-only eligibility predicate without mutating caller input.
 
@@ -195,15 +249,23 @@ def apply_captacion_visibility(base_query: dict | None = None) -> dict:
     fields. The predicate is applied server-side before count/sort/pagination.
     """
     base = deepcopy(base_query or {})
-    cohort = _cohort_selector()
     quality = yapo_commercial_quality_query()
+    operational = _operational_yapo_selector()
+    legacy = {
+        "origen": "yapo",
+        "$or": [
+            {"batch_id": batch, "yapo_ingestion.source_batch_id": source}
+            for batch, source in YAPO_NEW_BATCHES.items()
+        ],
+    }
     return {
         "$and": [
             base,
             {
                 "$or": [
-                    {"$nor": [cohort]},
-                    {"$and": [cohort, quality]},
+                    {"$nor": [{"$or": [legacy, operational]}]},
+                    {"$and": [legacy, quality]},
+                    {"$and": [operational, quality, _operational_yapo_commercial_gate_query()]},
                 ]
             },
         ]
@@ -216,7 +278,20 @@ def build_yapo_visibility_diagnostics_query(classification_states) -> dict:
         "$and": [
             _cohort_selector(),
             {"classification.state": {"$in": list(classification_states)}},
-            {"$nor": [yapo_commercial_quality_query()]},
+            {"$nor": [{"$or": [
+                {"$and": [
+                    {"origen": "yapo", "$or": [
+                        {"batch_id": batch, "yapo_ingestion.source_batch_id": source}
+                        for batch, source in YAPO_NEW_BATCHES.items()
+                    ]},
+                    yapo_commercial_quality_query(),
+                ]},
+                {"$and": [
+                    _operational_yapo_selector(),
+                    yapo_commercial_quality_query(),
+                    _operational_yapo_commercial_gate_query(),
+                ]},
+            ]}]},
         ]
     }
 
@@ -263,6 +338,22 @@ def commercial_visibility_exclusion_reasons(document: dict | None) -> list[str]:
         reasons.append("precio_o_moneda_no_interpretable")
     if not _has_matching_canonical_identity(document):
         reasons.append("identidad_html_no_coincide_con_anuncio")
+    if is_new_yapo_operational_cohort(document):
+        if document.get("operational_collection_hold") is True:
+            reasons.append("lote_yapo_retenido_para_auditoria")
+        if document.get("operational_batch_incomplete") is True:
+            reasons.append("lote_yapo_incompleto")
+        if document.get("commercial_listing_eligible") is not True:
+            reasons.append("sin_aprobacion_comercial_explicita")
+        if document.get("pipeline_complete") is not True:
+            reasons.append("pipeline_yapo_incompleto")
+        state = str(document.get("pipeline_state") or "").strip().upper()
+        if state != "CLASSIFIED":
+            reasons.append("etapa_yapo_pendiente")
+        if availability != "ACTIVO":
+            reasons.append("disponibilidad_yapo_no_confirmada")
+        if str(document.get("filter_status") or "").strip().upper() != "PASA":
+            reasons.append("fuera_de_filtros_comerciales")
     return list(dict.fromkeys(reasons))
 
 

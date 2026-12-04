@@ -634,6 +634,98 @@ def _commune_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
 
 
+_YAPO_FEATURE_LABELS = {
+    "dormitorios": "dormitorios",
+    "dormitorio": "dormitorios",
+    "habitaciones": "dormitorios",
+    "habitacion": "dormitorios",
+    "banos": "banos",
+    "bano": "banos",
+    "bathrooms": "banos",
+    "bathroom": "banos",
+    "estacionamiento": "estacionamientos",
+    "estacionamientos": "estacionamientos",
+    "parking": "estacionamientos",
+    "area-construida": "superficie construida",
+    "area-util": "superficie util",
+    "area-total": "superficie total",
+    "superficie-construida": "superficie construida",
+    "superficie-util": "superficie util",
+    "superficie-total": "superficie total",
+    "area-del-terreno": "superficie total",
+}
+
+
+def _characteristic_number(value: Any) -> int | float | None:
+    """Parse a count only when the complete value is a numeric feature value."""
+    raw = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode().strip()
+    match = re.fullmatch(r"(\d{1,2})(?:[,.](\d))?", raw)
+    if not match:
+        return None
+    whole, fraction = match.groups()
+    return int(whole) if not fraction else float(f"{whole}.{fraction}")
+
+
+def _text_characteristic_candidates(text: str, field: str) -> list[int | float]:
+    """Read explicit room/bath counts from title or full description only."""
+    normalized = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    normalized = re.sub(r"\s+", " ", normalized)
+    found: list[int | float] = []
+    pair = re.compile(r"\b(\d{1,2})\s*d\s*[+/,]\s*(\d{1,2})\s*b\b", re.I)
+    for match in pair.finditer(normalized):
+        found.append(int(match.group(1 if field == "dormitorios" else 2)))
+    if field == "dormitorios":
+        patterns = (
+            r"\b(\d{1,2})\s*(?:dormitorios?|habitaciones?)\b",
+            r"\b(?:dormitorios?|habitaciones?)\s*[:\-]?\s*(\d{1,2})\b",
+        )
+    elif field == "banos":
+        patterns = (
+            r"\b(\d{1,2}(?:[.,]\d)?)\s*(?:banos?|b\s*anos?)\b",
+            r"\b(?:banos?|b\s*anos?)\s*[:\-]?\s*(\d{1,2}(?:[.,]\d)?)\b",
+        )
+    else:
+        patterns = (
+            r"\b(\d{1,2})\s*estacionamientos?\b",
+            r"\bestacionamientos?\s*[:\-]?\s*(\d{1,2})\b",
+        )
+    for pattern in patterns:
+        for match in re.finditer(pattern, normalized, re.I):
+            value = _characteristic_number(match.group(1))
+            if value is not None:
+                found.append(value)
+    return list(dict.fromkeys(found))
+
+
+def _listing_characteristics(attributes: dict[str, Any], title: str, description: str) -> dict[str, Any]:
+    """Normalize Yapo's feature values and retain explicit value provenance."""
+    normalized: dict[str, list[dict[str, Any]]] = {}
+    for label, raw in (attributes or {}).items():
+        key = _YAPO_FEATURE_LABELS.get(_commune_key(str(label)))
+        if key not in {"dormitorios", "banos", "estacionamientos"}:
+            continue
+        number = _characteristic_number(raw)
+        if number is not None:
+            normalized.setdefault(key, []).append({"value": number, "source": "yapo_detail_feature"})
+
+    combined_text = f"{title or ''}\n{description or ''}"
+    result: dict[str, Any] = {}
+    evidence: dict[str, Any] = {}
+    for field in ("dormitorios", "banos", "estacionamientos"):
+        structured = list(dict.fromkeys(item["value"] for item in normalized.get(field, [])))
+        text_values = _text_characteristic_candidates(combined_text, field)
+        field_evidence = [*normalized.get(field, [])]
+        field_evidence.extend({"value": value, "source": "title_or_description_explicit"} for value in text_values)
+        conflict = len(structured) > 1 or (not structured and len(text_values) > 1) or bool(
+            structured and text_values and any(value not in structured for value in text_values)
+        )
+        value = structured[0] if len(structured) == 1 else text_values[0] if not structured and len(text_values) == 1 else None
+        result[field] = value
+        evidence[field] = {"value": value, "candidates": field_evidence, "conflict": conflict}
+    result["property_characteristics_evidence"] = evidence
+    return result
+
+
 def _commune_identity(value: str) -> str:
     key = _commune_key(value)
     for suffix in ("-region-metropolitana-de-santiago", "-region-metropolitana"):
@@ -826,6 +918,7 @@ def extract_listing_fields(
             meta_title = re.search(r"<meta\b[^>]*(?:property|name)=[\"'](?:og:title|title)[\"'][^>]*content=[\"']([^\"']*)[\"']", html, flags=re.I | re.S)
             title = unescape(meta_title.group(1)).strip() if meta_title else ""
         title = title or ""
+        fallback_characteristics = _listing_characteristics({}, title, fallback_description)
         return {
             "source_url": source_url,
             "title": title,
@@ -861,6 +954,7 @@ def extract_listing_fields(
             "contact_whatsapp_button_available": False,
             "contact_whatsapp_data_available": False,
             "contact_data_available": False,
+            "contact_status": "NO_CONTACT_DATA",
             "contact_logo_alt": "",
             "seller_type": "",
             "listing_advertiser": "",
@@ -877,6 +971,7 @@ def extract_listing_fields(
             "canonical_url": source_url,
             "publisher_field_provenance": {},
             "publisher_more_ads": extract_yapo_publisher_more_ads(html),
+            **fallback_characteristics,
         }
 
     soup = BeautifulSoup(html, parser)  # type: ignore[misc]
@@ -1065,6 +1160,34 @@ def extract_listing_fields(
             if key and re.search(r"\d", value):
                 attributes.setdefault(key, value)
 
+        # Current Yapo feature tiles (bedrooms, bathrooms, parking and built
+        # area) use adjacent label/value spans. The former colon/table parser
+        # skipped these rows, which left every structured room count empty.
+        main = soup.select_one("main")
+        heading = main.select_one("h1") if main is not None else None
+        feature_scope = None
+        if heading is not None:
+            for ancestor in heading.parents:
+                if ancestor is main:
+                    break
+                groups = ancestor.select("div.flex.flex-wrap.gap-x-4.gap-y-2")
+                if any(group.select_one("div.flex.flex-col") for group in groups):
+                    feature_scope = ancestor
+                    break
+        if feature_scope is None:
+            feature_scope = main
+        if feature_scope is not None:
+            for group in feature_scope.select("div.flex.flex-wrap.gap-x-4.gap-y-2"):
+                for row in group.find_all("div", recursive=False):
+                    parts = row.find_all(["span", "p"], recursive=False)
+                    if len(parts) < 2:
+                        continue
+                    label = _commune_key(parts[0].get_text(" ", strip=True))
+                    key = _YAPO_FEATURE_LABELS.get(label)
+                    value = re.sub(r"\s+", " ", parts[1].get_text(" ", strip=True)).strip()
+                    if key and value and re.search(r"\d", value):
+                        attributes.setdefault(key, value)
+
         street_address = _jsonld_listing_street_address(product_jsonld)
         if street_address and not any("direccion" in key or "dirección" in key for key in attributes):
             attributes["dirección"] = street_address
@@ -1080,6 +1203,7 @@ def extract_listing_fields(
     }
 
     body_text = soup.get_text(" ", strip=True) if include_listing_details else ""
+    characteristics = _listing_characteristics(attributes, title, description)
     canonical = soup.find("link", attrs={"rel": "canonical"})
     canonical_url = canonical.get("href", "").strip() if canonical else source_url
 
@@ -1117,7 +1241,9 @@ def extract_listing_fields(
         "description_sources": description_sources,
         "publicador_visible": publicador_visible,
         "contact_name": contact_name,
-        "contact_available": bool(contact_button_available or contact_phone or contact_email or contact_whatsapp_url),
+        # `contact_available` means usable contact data. A portal action button
+        # is tracked separately and never presented as a phone/email.
+        "contact_available": bool(contact_phone or contact_email or contact_whatsapp_url),
         "contact_identity_available": bool(contact_name),
         "contact_button_available": contact_button_available,
         "contact_phone": contact_phone,
@@ -1135,6 +1261,10 @@ def extract_listing_fields(
         "contact_whatsapp_button_available": contact_whatsapp_button_available,
         "contact_whatsapp_data_available": bool(contact_whatsapp_url),
         "contact_data_available": bool(contact_phone or contact_email or contact_whatsapp_url),
+        "contact_status": (
+            "CONTACT_DATA_AVAILABLE" if (contact_phone or contact_email or contact_whatsapp_url)
+            else "CONTACT_BUTTON_ONLY" if contact_button_available else "NO_CONTACT_DATA"
+        ),
         "contact_logo_alt": contact_logo_alt,
         "seller_type": seller_type,
         "listing_advertiser_type": listing_advertiser_type,
@@ -1150,6 +1280,7 @@ def extract_listing_fields(
         "publisher_more_ads": publisher_more_ads,
         "images": images,
         "attributes": attributes,
+        **characteristics,
         **commune,
         "body_text": re.sub(r"\s+", " ", body_text).strip(),
         "canonical_url": canonical_url,

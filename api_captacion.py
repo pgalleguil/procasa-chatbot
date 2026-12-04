@@ -8,6 +8,7 @@ import re
 import unicodedata
 import threading
 import time as _perf_time
+from urllib.parse import urlparse
 from captacion_kpis import (
     VISIBLE_CLASSIFICATION_STATES,
     AVAILABLE_STATES,
@@ -16,7 +17,12 @@ from captacion_kpis import (
     DISCARDED_STATES,
     CAPTACION_TERMINAL_STATES,
 )
-from captacion_visibility import apply_captacion_visibility, is_new_yapo_cohort
+from captacion_visibility import (
+    apply_captacion_visibility,
+    commercial_visibility_exclusion_reasons,
+    is_new_yapo_cohort,
+    is_new_yapo_operational_cohort,
+)
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 from chatbot.storage import get_db, log_event
@@ -112,15 +118,63 @@ def normalize_captacion_document(doc):
         "details.m2_total", "details.m2_totales", "details.m2_construidos",
         "details.superficie_total",
     )
+    m2_construidos = first("m2_construidos", "details.m2_construidos", "superficie_construida", "details.superficie_construida")
+    superficie_total = first("superficie_total", "m2_totales", "details.superficie_total", "details.m2_totales")
+    superficie_util = first("superficie_util", "details.superficie_util", "m2_utiles", "details.m2_utiles")
+    contact_phone = first(
+        "details.whatsapp_phone", "details.contact_phone", "details.telefono", "details.phone",
+        "contact_phone", "phone", "telefono", "whatsapp_phone",
+    )
+    contact_email = first(
+        "details.email", "details.contact_email", "details.vendedor_email",
+        "contact_email", "email", "vendedor_email",
+    )
+    contact_whatsapp = first("details.contact_whatsapp_url", "details.whatsapp_url", "contact_whatsapp_url", "whatsapp_url")
+    def usable_phone(value):
+        return sum(char.isdigit() for char in str(value or "")) >= 8
+
+    def usable_email(value):
+        return bool(re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", str(value or "").strip()))
+
+    def usable_whatsapp(value):
+        try:
+            parsed = urlparse(str(value or ""))
+            host = (parsed.hostname or "").lower()
+            return host in {"wa.me", "api.whatsapp.com", "web.whatsapp.com"} and sum(
+                char.isdigit() for char in str(value or "")
+            ) >= 8
+        except (TypeError, ValueError):
+            return False
+
+    if not usable_phone(contact_phone):
+        contact_phone = None
+    if not usable_email(contact_email):
+        contact_email = None
+    if not usable_whatsapp(contact_whatsapp):
+        contact_whatsapp = None
+    contact_button_available = bool(doc.get("contact_button_available") or details.get("contact_button_available"))
+    contact_data_available = bool(contact_phone or contact_email or contact_whatsapp)
+    contact_status = (
+        "CONTACT_DATA_AVAILABLE" if contact_data_available
+        else "CONTACT_BUTTON_ONLY" if contact_button_available
+        else "NO_CONTACT_DATA"
+    )
 
     # Downstream detail/scoring code consumes canonical keys from details.
     # Merge root-level scraper fields without overwriting richer nested values.
     details.setdefault("operacion", operacion)
     details.setdefault("precio_uf", precio_uf)
     details.setdefault("precio_clp", precio_clp)
-    details.setdefault("dormitorios", dormitorios)
-    details.setdefault("banos", banos)
-    details.setdefault("m2_total", m2_total)
+    for key, value in (
+        ("dormitorios", dormitorios), ("banos", banos), ("m2_total", m2_total),
+        ("m2_construidos", m2_construidos), ("superficie_total", superficie_total),
+        ("superficie_util", superficie_util), ("contact_phone", contact_phone),
+        ("contact_email", contact_email), ("contact_whatsapp_url", contact_whatsapp),
+        ("contact_button_available", contact_button_available),
+        ("contact_data_available", contact_data_available), ("contact_status", contact_status),
+    ):
+        if details.get(key) in (None, "", "N/A", "S/I"):
+            details[key] = value
     
     # Los datos editados desde "Gestión del Propietario" viven en details.
     # Deben tener prioridad sobre los valores originales del scraper en la raíz
@@ -129,7 +183,7 @@ def normalize_captacion_document(doc):
     seller_name = first("details.publicador", "publicador", "details.vendedor_nombre", "seller_name") or ""
     contacto = first(
         "details.whatsapp_phone", "details.contact_phone", "details.telefono",
-        "whatsapp_phone", "contact_phone", "telefono",
+        "whatsapp_phone", "contact_phone", "telefono", "phone",
     ) or ""
     
     fotos = first("images", "enlaces_fotos", "details.enlaces_fotos", "image_urls") or []
@@ -153,6 +207,8 @@ def normalize_captacion_document(doc):
     
     origen = doc.get("origen") or doc.get("source_portal") or ""
     portal_label = "Toctoc" if origen == "toctoc" else "Yapo" if origen == "yapo" else origen
+    operational_yapo = is_new_yapo_operational_cohort(doc)
+    commercial_hold_reasons = commercial_visibility_exclusion_reasons(doc) if operational_yapo else []
     
     gestion = doc.get("gestion", {}) or {}
     
@@ -173,9 +229,31 @@ def normalize_captacion_document(doc):
         "dormitorios": dormitorios,
         "banos": banos,
         "m2_total": m2_total,
+        "m2_construidos": m2_construidos,
+        "superficie_total": superficie_total,
+        "superficie_util": superficie_util,
         "vendedor_nombre": seller_name,
         "vendedor_telefono": contacto,
-        "vendedor_email": first("details.email", "details.vendedor_email", "email", "vendedor_email"),
+        "vendedor_email": contact_email,
+        "contact_phone": contact_phone,
+        "contact_email": contact_email,
+        "contact_whatsapp_url": contact_whatsapp,
+        "contact_button_available": contact_button_available,
+        "contact_data_available": contact_data_available,
+        "contact_status": contact_status,
+        "contact_display": (
+            " · ".join(
+                label + str(value)
+                for label, value in (
+                    ("Teléfono: ", contact_phone),
+                    ("Email: ", contact_email),
+                    ("WhatsApp disponible", contact_whatsapp),
+                ) if value
+            )
+            if contact_data_available
+            else "Botón del portal; dato no extraído" if contact_button_available
+            else "Sin dato de contacto utilizable"
+        ),
         "enlaces_fotos": fotos if isinstance(fotos, list) else [],
         "classification_state": classification_state,
         "yapo_classifier_state": str(yapo_batch_classification.get("state") or "").upper(),
@@ -191,6 +269,10 @@ def normalize_captacion_document(doc):
         "details": details,
         "classification": classification,
         "is_new_yapo_cohort": is_new_yapo_cohort(doc),
+        "is_new_yapo_operational_cohort": operational_yapo,
+        "commercial_hold": bool(operational_yapo and commercial_hold_reasons),
+        "commercial_hold_reasons": commercial_hold_reasons,
+        "commercial_eligibility_status": str(doc.get("commercial_eligibility_status") or ""),
         "availability_status": str(doc.get("availability_status") or "").strip().upper(),
         "html_validation_status": str(doc.get("html_validation_status") or "").strip().upper(),
     }
@@ -1095,6 +1177,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "details.m2_totales": 1,
         "details.m2_construidos": 1,
         "details.superficie_total": 1,
+        "details.superficie_construida": 1,
+        "details.superficie_util": 1,
+        "details.m2_utiles": 1,
         "details.publicador": 1,
         "details.vendedor_nombre": 1,
         "details.whatsapp_phone": 1,
@@ -1103,6 +1188,26 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "details.phone": 1,
         "details.email": 1,
         "details.vendedor_email": 1,
+        "details.contact_email": 1,
+        "details.contact_whatsapp_url": 1,
+        "details.contact_button_available": 1,
+        "details.contact_data_available": 1,
+        "details.contact_status": 1,
+        "dormitorios": 1,
+        "banos": 1,
+        "m2_total": 1,
+        "m2_totales": 1,
+        "m2_construidos": 1,
+        "superficie_total": 1,
+        "superficie_util": 1,
+        "superficie_construida": 1,
+        "contact_phone": 1,
+        "phone": 1,
+        "contact_email": 1,
+        "contact_whatsapp_url": 1,
+        "contact_button_available": 1,
+        "contact_data_available": 1,
+        "contact_status": 1,
         "gestion.estado": 1,
         "gestion.ejecutivo_asignado": 1,
         "gestion.ejecutivo_id": 1,
@@ -3213,6 +3318,7 @@ def distribute_sourced_leads(
             candidate_listing_ids=candidate_listing_ids,
             candidate_portal=candidate_portal,
         )
+        eligible_query = apply_captacion_visibility(eligible_query)
         distribution_stage = "candidate_properties_query"
         phase_start = _perf_time.perf_counter()
         raw_props = list(coll.find(eligible_query, DISTRIBUTION_CANDIDATE_PROJECTION).batch_size(100))

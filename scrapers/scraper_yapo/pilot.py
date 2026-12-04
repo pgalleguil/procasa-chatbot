@@ -1967,6 +1967,8 @@ def run_search(
                     "deepseek_call_executed": False,
                     "mongo_write_executed": False,
                 }
+                # A successful parse supersedes any stale error carried by the input row.
+                result.pop("detail_error", None)
                 result.update(calculate_quality_score(result))
                 records_out.append(result)
                 emit_staging_checkpoint(result, "preliminary")

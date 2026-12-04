@@ -502,7 +502,7 @@ def test_block_or_captcha_stops_without_followup(monkeypatch):
 def test_pilot_deduplicates_by_id_and_normalized_url_before_details(monkeypatch, tmp_path):
     start_url = "https://www.yapo.cl/searchresult/bienes-raices-venta-de-propiedades?regionslug=region-metropolitana-maipu&q=withcat.bienes-raices-venta-de-propiedades-casas%7Cf_currency.CLF%7Cf_price.3000-6000"
     rows = [
-        {"url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/12345678?utm_source=x", "listing_id": "12345678", "page_number": 1, "discovery_comuna": "Maipú"},
+        {"url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/12345678?utm_source=x", "listing_id": "12345678", "page_number": 1, "discovery_comuna": "Maipú", "detail_error": "RuntimeError: YAPO_BLOCKED HTTP 403"},
         {"url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/otra-casa/12345678", "listing_id": "12345678", "page_number": 2, "discovery_comuna": "Maipú"},
         {"url": "https://www.yapo.cl/bienes-raices-venta-de-propiedades-casas/casa/12345678?gclid=x", "listing_id": "99999999", "page_number": 2, "discovery_comuna": "Maipú"},
     ]
@@ -540,6 +540,9 @@ def test_pilot_deduplicates_by_id_and_normalized_url_before_details(monkeypatch,
     assert result["mongo_writes"] == 0
     assert used_configs[0] is cfg and detail_configs[0][0] is cfg
     assert used_managers[0] is detail_configs[0][1]
+    records = json.loads(Path(result["records_json"]).read_text(encoding="utf-8"))
+    assert len(records) == 1
+    assert "detail_error" not in records[0]
 
 
 def test_mongo_unavailable_is_not_treated_as_no_duplicates(monkeypatch, tmp_path):

@@ -484,7 +484,7 @@ class MongoStore:
         # and surface any disagreement as a blocking review flag.
         classification = dict(payload.get("classification") or {})
         yapo_state = str(classification.get("state") or classification.get("final_state") or "").upper()
-        is_new_activity_snapshot = (classification.get("classifier_version") == "yapo-operational-v18-distinct-property-activity"
+        is_new_activity_snapshot = (str(classification.get("classifier_version") or "").startswith("yapo-operational-v18")
                                     and isinstance(classification.get("property_activity_audit"), dict))
         if yapo_state and (is_new_activity_snapshot or not isinstance(payload.get("yapo_batch_classification"), dict)):
             evidence = classification.get("evidence") or []

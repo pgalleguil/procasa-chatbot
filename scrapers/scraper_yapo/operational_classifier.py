@@ -16,13 +16,13 @@ from .classifier_rules import (
 )
 from .classification_pipeline import get_cached_deepseek_result, store_deepseek_result
 
-VERSION = "yapo-operational-v18-distinct-property-activity"
+VERSION = "yapo-operational-v18.1-distinct-property-identity"
 IDENTITY = "1_PUBLISHER_IDENTITY"
 MULTIPLE = "2_MULTIPLE_PUBLISHER_ADS"
 TEXT = "3_TITLE_DESCRIPTION_RULES"
-TERMS = {"propiedad", "propiedades", "inmobiliaria", "inmobiliarias",
+TERMS = {"propiedades", "inmobiliaria", "inmobiliarias",
          "inmobiliario", "inmobiliarios", "corredor", "corredora", "corredores",
-         "corretaje", "broker", "brokers", "casa", "casas", "realty"}
+         "corretaje", "broker", "brokers", "realty"}
 # Distinctive real-estate markers remain informative when glued to a
 # commercial brand (e.g. MarcaPropiedades). Do not use broad substrings
 # such as "casa" or "propiedad" inside arbitrary personal names.
@@ -30,6 +30,7 @@ COMPOUND_TERMS = {"propiedades", "inmobiliaria", "inmobiliarias",
                   "inmobiliario", "inmobiliarios", "corretaje", "realestate"}
 OWNER_CODES = {"OWNER_FIRST_PERSON_EXPLICIT", "OWNER_FIRST_PERSON_POSSESSION"}
 BROKER_CODES = {"EXPLICIT_COMMERCIAL_IDENTITY", "COMMISSION_OR_BROKERAGE_FEES", "COMMERCIAL_DESCRIPTION"}
+DECISIVE_REGISTRY_MATCH_TYPES = {"EXACT_PROFILE", "EXACT_PROFILE_ID", "EXACT_PHONE"}
 
 
 def identity_gate(extracted):
@@ -37,12 +38,13 @@ def identity_gate(extracted):
     if (isinstance(registry, dict) and registry.get("available") is True
             and registry.get("matched") is True and not registry.get("conflict")
             and registry.get("entity_type") == "BROKER" and registry.get("active") is True):
-        match_type = str(registry.get("match_type") or "EXACT_REGISTRY_KEY")
-        collection = str(registry.get("registry_collection") or "broker_identities")
-        ref = str(registry.get("registry_identity_id") or "")
-        return {"reason": "Identidad coincidente con corredor registrado en MongoDB.",
-                "evidence": ["broker_registry:" + match_type, "registry_collection:" + collection] + (["registry_identity_id:" + ref] if ref else []),
-                "source": "broker_identity_registry"}
+        match_type = str(registry.get("match_type") or "").upper()
+        if match_type in DECISIVE_REGISTRY_MATCH_TYPES:
+            collection = str(registry.get("registry_collection") or "broker_identities")
+            ref = str(registry.get("registry_identity_id") or "")
+            return {"reason": "Perfil o dato de contacto exacto coincide con corredor registrado en MongoDB.",
+                    "evidence": ["broker_registry:" + match_type, "registry_collection:" + collection] + (["registry_identity_id:" + ref] if ref else []),
+                    "source": "broker_identity_registry"}
     confirmed = _confirmed_identity_values(extracted)
     if not confirmed:
         return None
@@ -65,6 +67,18 @@ def identity_gate(extracted):
 def _route_broker(result, source, reason, evidence, stage):
     result.setdefault("underlying_evidence_state", result.get("state"))
     rule = "OPERATIONAL_PUBLISHER_IDENTITY" if stage == IDENTITY else "OPERATIONAL_BROKER_MULTIPLE_ADS"
+    if stage == MULTIPLE:
+        # This workflow explicitly treats two verified distinct properties
+        # attributed to the same exact publisher as CORREDOR_SEGURO. Keep the
+        # operational rule transparent without implying legal title proof.
+        activity = result.get("property_activity_audit") or {}
+        distinct_count = len(activity.get("distinct") or [])
+        reason = (
+            f"Se observaron al menos {distinct_count + 1} inmuebles distintos "
+            "atribuibles al mismo anunciante mediante perfil exacto; según la regla "
+            "operativa, se clasifica CORREDOR_SEGURO. Esta etiqueta no acredita "
+            "titularidad legal ni identidad registral."
+        )
     if rule not in result.get("classification_rule_ids", []):
         result.setdefault("classification_rule_ids", []).append(rule)
     if stage == IDENTITY:
@@ -153,6 +167,39 @@ def classify_operational_batch(records, *, adjudicator=None):
         # properties, unresolved candidates are a veto on owner promotion.
         row = {**row, "property_activity_audit": activity}
         result = classify_text(row)
+        registry = row.get("broker_registry_match") or {}
+        if (registry.get("available") is True and registry.get("matched") is True
+                and registry.get("conflict") is not True
+                and str(registry.get("entity_type") or "").upper() == "BROKER"
+                and registry.get("active") is True
+                and str(registry.get("match_type") or "").upper() not in DECISIVE_REGISTRY_MATCH_TYPES
+                and not str(result.get("state") or "").startswith("CORREDOR")):
+            # A name match (or a legacy match without its method recorded) is
+            # a review candidate, not proof that this Yapo profile is the same
+            # person. Only an exact profile or attributed phone can make the
+            # registry gate decisive; brand/role text is handled separately.
+            match_type = str(registry.get("match_type") or "").upper()
+            rule_id = ("REGISTRY_EXACT_NAME_ONLY_REVIEW"
+                       if match_type in {"EXACT_NAME", "EXACT_PUBLISHER_NAME"}
+                       else "REGISTRY_MATCH_PROVENANCE_REVIEW")
+            fragment = ("El nombre coincide con un registro de corredor, pero no hay perfil Yapo ni teléfono exacto que identifique a la misma persona."
+                        if rule_id == "REGISTRY_EXACT_NAME_ONLY_REVIEW"
+                        else "El registro legado no conserva el método de coincidencia; requiere validar perfil o teléfono antes de usarlo como identidad.")
+            candidate = {
+                "rule_id": rule_id,
+                "field": "broker_registry_match",
+                "family": "identity_name_collision_candidate",
+                "fragment": fragment,
+                "strength": "BAJA",
+            }
+            result.setdefault("text_weak_evidence", []).append(candidate)
+            result.setdefault("classification_rule_ids", []).append(candidate["rule_id"])
+            result["requires_review"] = True
+            result["assignment_ready"] = False
+            result["exclude_from_assignment"] = True
+            result["commercial_route"] = "REVISION"
+            if result.get("state") == "INCIERTO":
+                result["reason"] = result["classification_reason"] = candidate["fragment"]
         result.update(classification_filter=TEXT, classifier_version=VERSION,
                       property_activity_audit=activity,
                       distinct_property_metadata_incomplete=activity["unresolved"])

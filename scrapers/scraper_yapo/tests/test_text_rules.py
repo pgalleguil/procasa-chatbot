@@ -115,7 +115,7 @@ def test_proper_boundary_not_substring_and_no_team_name_text_lookup():
 def test_first_gate_wins_even_with_conflicting_text():
     row = ad("Vendo mi casa.")
     row["broker_registry_match"] = {"available": True, "matched": True, "conflict": False,
-                                   "active": True, "entity_type": "BROKER"}
+                                   "active": True, "entity_type": "BROKER", "match_type": "EXACT_PROFILE"}
     result = classify_operational_batch([row], adjudicator=lambda _: pytest.fail("IA"))[0]
     assert result["classification_filter"] == "1_PUBLISHER_IDENTITY"
     assert result["state"] == "CORREDOR_SEGURO"
@@ -187,7 +187,8 @@ def test_v14_commercial_or_third_party_language_prevents_owner_promotion(descrip
 
 def test_v14_portal_owner_does_not_override_registry_match():
     row = owner_row(broker_registry_match={"available": True, "matched": True,
-                                           "entity_type": "BROKER", "active": True, "conflict": False})
+                                           "entity_type": "BROKER", "active": True, "conflict": False,
+                                           "match_type": "EXACT_PROFILE"})
     result = outcome(row)
     assert result["state"] == "CORREDOR_SEGURO"
     assert result["classification_filter"] == "1_PUBLISHER_IDENTITY"

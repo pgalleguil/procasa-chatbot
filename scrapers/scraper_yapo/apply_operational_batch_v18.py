@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-VERSION = "yapo-operational-v18-distinct-property-activity"
+from scrapers.scraper_yapo.operational_classifier import VERSION
+
 DATABASE = "URLS"
 COLLECTION = "propiedades_captacion"
 PORTAL = "yapo"

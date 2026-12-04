@@ -22,11 +22,36 @@ def test_vivaqui_identity_wins_and_no_api():
 
 def test_name_terms_only_in_confirmed_identity():
     row=ad(publicador_visible="Casa Urbana")
-    assert classify_operational_batch([row])[0]["classification_filter"]==IDENTITY
+    result=classify_operational_batch([row])[0]
+    assert result["classification_filter"]==TEXT
+    assert result["state"]!="CORREDOR_SEGURO"
     row=ad(publicador_visible="María Pérez", title="Casa con jardín")
     assert classify_operational_batch([row])[0]["classification_filter"]==TEXT
     row=ad(publicador_visible="Casa Urbana",publisher_field_provenance={})
     assert classify_operational_batch([row])[0]["classification_filter"]==TEXT
+
+
+def test_registered_brand_mention_without_publisher_signature_is_not_broker():
+    row=ad(publicador_visible="María Pérez", broker_registry_match={
+        "available":True,"matched":False,"conflict":False,
+            "text_brand_candidates":[{"alias":"acme propiedades","registry_identity_id":"registry-1"}],
+    }, description="Departamento en venta, a pasos de Acme Propiedades y del metro.")
+    result=classify_operational_batch([row])[0]
+    assert result["state"]=="INCIERTO"
+    assert not result["state"].startswith("CORREDOR")
+    assert any(item.get("attribution") in {"mention_only", "third_party_or_negated"}
+               for item in result["text_brand_mentions"])
+
+
+def test_explicit_direct_owner_is_not_blocked_by_negated_broker_words():
+    row=ad(publicador_visible="María Pérez", listing_advertiser_type="Propietario",
+           listing_advertiser_type_source="yapo_listing_attribute_tipo_anunciante",
+           broker_registry_match={"available":True,"matched":False,"conflict":False},
+           description="Vendo mi departamento en Santiago. Vende su dueña, sin corredores ni comisión.")
+    result=classify_operational_batch([row],adjudicator=lambda _:pytest.fail("IA forbidden"))[0]
+    assert result["state"]=="DUEÑO_PROBABLE"
+    assert not result["contradictions"]
+    assert not any(item["rule_id"]=="TEXT_AMBIGUOUS_COMMERCIAL_CLAUSE" for item in result["text_weak_evidence"])
 
 def test_attributed_id_without_property_facts_requires_review():
     row=ad(publicador_visible="María Pérez",publisher_more_ads={"status":"extracted","publisher_name":"María Pérez",
@@ -83,6 +108,31 @@ def test_only_active_nonconflicting_registry_identity_is_decisive():
     result=classify_operational_batch([row])[0]
     assert result["classification_filter"]==TEXT
     assert result["state"]=="INCIERTO"
+
+
+def test_registry_exact_name_collision_is_review_not_broker_identity():
+    row=ad(publicador_visible="María Pérez", broker_registry_match={
+        "available":True,"matched":True,"conflict":False,"entity_type":"BROKER","active":True,
+        "match_type":"EXACT_NAME","registry_collection":"broker_identities",
+        "registry_identity_id":"registry-1"})
+    result=classify_operational_batch([row])[0]
+    assert result["state"]=="INCIERTO"
+    assert result["classification_filter"]==TEXT
+    assert result["requires_review"]
+    assert "REGISTRY_EXACT_NAME_ONLY_REVIEW" in result["classification_rule_ids"]
+    assert not result["state"].startswith("CORREDOR")
+    assert result["exclude_from_assignment"] is True
+
+
+def test_legacy_registry_match_without_method_is_review_not_decisive():
+    row=ad(publicador_visible="María Pérez", broker_registry_match={
+        "available":True,"matched":True,"conflict":False,"entity_type":"BROKER","active":True,
+        "registry_collection":"broker_identities","registry_identity_id":"legacy-registry-1"})
+    result=classify_operational_batch([row])[0]
+    assert result["state"]=="INCIERTO"
+    assert result["classification_filter"]==TEXT
+    assert result["requires_review"]
+    assert "REGISTRY_MATCH_PROVENANCE_REVIEW" in result["classification_rule_ids"]
 
 
 def test_peak_uncached_flash_cost_uses_reported_token_usage():

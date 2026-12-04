@@ -683,7 +683,9 @@ def test_mongo_compaction_uses_set_only_and_preserves_audit_data(monkeypatch):
     assert "gestion" not in update and "asignacion" not in update
 
 
-def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit():
+@pytest.mark.parametrize("version", ["yapo-operational-v18-distinct-property-activity",
+                                     "yapo-operational-v18.1-distinct-property-identity"])
+def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit(version):
     from scrapers.scraper_yapo.mongo_store import MongoStore
     config = SimpleNamespace(mongo_db="URLS", mongo_collection="propiedades_captacion")
     activity = {"distinct": [], "duplicates": [{"listing_id": "222", "reason": "same_explicit_unit", "sources": ["attributed_seller_rail"]}],
@@ -693,14 +695,14 @@ def test_v18_refreshes_batch_snapshot_and_keeps_f2_audit():
         "listing_id": "12345678", "url": "https://www.yapo.cl/casas/12345678",
         "source_portal": "yapo", "batch_id": "batch-v18", "comuna": "Maipú",
         "classification": {"state": "DUEÑO_PROBABLE", "classification_filter": "3_TITLE_DESCRIPTION_RULES",
-                            "classifier_version": "yapo-operational-v18-distinct-property-activity",
+                            "classifier_version": version,
                             "property_activity_audit": activity, "evidence": ["owner declaration"],
                             "assignment_ready": False, "exclude_from_assignment": True},
         "yapo_batch_classification": {"state": "CORREDOR_SEGURO", "classifier_version": "v17-old-snapshot"},
     }
     payload = MongoStore(config, client={})._sanitize_payload(source)
     assert payload["yapo_batch_classification"]["state"] == "DUEÑO_PROBABLE"
-    assert payload["yapo_batch_classification"]["classifier_version"] == "yapo-operational-v18-distinct-property-activity"
+    assert payload["yapo_batch_classification"]["classifier_version"] == version
     assert payload["yapo_batch_classification"]["property_activity_audit"] == activity
     assert payload["yapo_batch_classification"]["distinct_property_metadata_incomplete"] is False
 

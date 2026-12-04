@@ -403,6 +403,183 @@ async def preview_contract(request: Request):
         logger.error(f"Error generating preview: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+async def _create_visit_record(data, *, adb, created_by, user_doc, audit, automation_id=None, before_insert=None):
+    """Serialize manual and automatic creation for the same property/client."""
+    from hashlib import sha256
+    from pymongo.errors import DuplicateKeyError
+    from chatbot.phone_utils import normalize_phone_strict, phone_identity_variants
+    phone = normalize_phone_strict(str(data.get("phone") or ""))
+    code = str(data.get("property_code") or "").strip()
+    if not phone or not re.fullmatch(r"[0-9]{1,15}", code):
+        if automation_id:
+            raise HTTPException(409, "Identidad de orden automática incompleta")
+        return await _create_visit_record_unlocked(data, adb=adb, created_by=created_by,
+            user_doc=user_doc, audit=audit)
+    key = sha256(f"{code}:{phone}".encode()).hexdigest()
+    lock = uuid.uuid4().hex
+    try:
+        await adb["crm_visit_creation_locks"].insert_one({"_id": key, "token": lock,
+            "at": datetime.now(timezone.utc), "automation": bool(automation_id)})
+    except DuplicateKeyError:
+        raise HTTPException(409, "Ya existe una creación de orden en curso para esta propiedad y cliente.")
+    try:
+        query = {"property_code": {"$in": [code, int(code)]},
+            "phone": {"$in": list(set(phone_identity_variants(phone) + [phone[3:]]))},
+            "pilot_test": {"$ne": True}, "status": {"$nin": ["deleted", "cancelled"]},
+            "created_at": {"$gte": datetime.now(timezone.utc) - timedelta(hours=DOCUMENT_LINK_VALIDITY_HOURS)}}
+        if not automation_id:
+            query["creation_source"] = "visit_automation"
+        existing = await adb["visitas"].find_one(query)
+        if existing:
+            raise HTTPException(409, "Ya existe una orden reciente para esta propiedad y cliente. Revise el módulo de visitas.")
+        return await _create_visit_record_unlocked(data, adb=adb, created_by=created_by,
+            user_doc=user_doc, audit=audit, automation_id=automation_id, before_insert=before_insert)
+    finally:
+        await adb["crm_visit_creation_locks"].delete_one({"_id": key, "token": lock})
+
+
+async def _create_visit_record_unlocked(data, *, adb, created_by, user_doc, audit, automation_id=None, before_insert=None):
+    """Shared document generation with explicit server-side actor and audit."""
+    # El emisor del orden de visita siempre es el usuario autenticado.
+    executive = created_by or ""
+    
+    if user_doc:
+        data["ejecutivo_nombre"] = user_doc.get("nombre", created_by)
+        data["ejecutivo_email"] = user_doc.get("email", created_by)
+        data["ejecutivo_telefono"] = user_doc.get("phone") or user_doc.get("telefono", "")
+    else:
+        data["ejecutivo_nombre"] = created_by or ""
+        data["ejecutivo_email"] = ""
+        data["ejecutivo_telefono"] = ""
+
+    property_code = data.get("property_code", "").strip()
+    
+    year = datetime.now().year
+    short_id = (str(automation_id)[:12] if automation_id else str(uuid.uuid4())[:4]).upper()
+    visita_code = f"VIS-{year}-{short_id}"
+    # 1. Preparar rutas (PDF se generar\u00e1 as\u00edncronamente)
+    data['visita_code'] = visita_code
+    perm_dir = BASE_DIR / "visitas_pdf"
+    perm_dir.mkdir(parents=True, exist_ok=True)
+    perm_original_path = perm_dir / f"{visita_code}_original.pdf"
+        
+    server_timestamp = SecurityContracts.generate_server_timestamp()
+        
+    visita_doc = {
+        "visita_code": visita_code,
+        "message_domain": "document_signature",
+        "message_type": "visit_order",
+        "recipient_role": "client",
+        "state_source": "visitas",
+        "responsible_service": "document_signature_delivery",
+        "idempotency_key": f"document_signature:{visita_code}:{data.get('phone', '')}",
+        "origen": data.get("origen", "CRM"),
+        "property_code": property_code,
+        "phone": data.get("phone", ""),
+        "client_data": {
+            "nombre": data.get("cliente_nombre", ""),
+            "rut": data.get("cliente_rut", ""),
+            "email": data.get("email", ""),
+            "direccion": data.get("cliente_direccion", ""),
+            "comuna": data.get("cliente_comuna", "")
+        },
+        "property_data": {
+            "property_code": property_code,
+            "comuna": data.get("property_comuna", ""),
+            "region": data.get("property_region", ""),
+            "tipo": data.get("property_tipo", ""),
+            "precio": data.get("precio", ""),
+            "operacion": data.get("operacion", "")
+        },
+        "status": "created",
+        "executive_data": {
+            "nombre": data.get("ejecutivo_nombre", ""),
+            "email": data.get("ejecutivo_email", ""),
+            "telefono": data.get("ejecutivo_telefono", "")
+        },
+        "security": {
+            "original_hash": None, # Calculado en background
+            "original_pdf_path": str(perm_original_path),
+            "token": None,
+            "token_expiry": None,
+            "token_used": False,
+            "otp": None,
+            "otp_expiry": None,
+            "otp_attempts": 0,
+            "signed_hash": None,
+            "server_hmac": None
+        },
+        "access_logs": [],
+        "timeline": [
+            {
+                "action": "visita_created",
+                "server_timestamp": server_timestamp,
+                **audit
+            }
+        ],
+        "version": 1,
+        "created_at": datetime.now(CHILE_TZ),
+        "created_at_local": datetime.now(CHILE_TZ).strftime('%Y-%m-%d %H:%M:%S'),
+        "created_by": created_by,
+        "executive": executive
+    }
+    
+    # 2. Generar PDF original y subir a Drive SÍNCRONAMENTE antes de insertar en DB
+    try:
+        from chatbot.storage import get_db
+        local_db = get_db()
+        pdf_b = await run_in_threadpool(PDFGenerator.generate_original_contract, data)
+        orig_hash = SecurityContracts.hash_document(pdf_b)
+        visita_doc["security"]["original_hash"] = orig_hash
+
+        # Subir a Drive: carpeta plana directamente bajo la raíz [prop_code]_[cliente]
+        client_name = data.get("cliente_nombre", "")
+        prop_code = property_code or data.get("propiedad_codigo", "")
+        folder_name = f"{sanitize_folder_name(prop_code, 'Prop')}_{sanitize_folder_name(client_name, 'Cliente')}"
+        folder_id = await run_in_threadpool(gdrive_sync.create_subfolder, gdrive_sync.parent_folder_id, folder_name)
+
+        if folder_id and folder_id != "mock_folder_id":
+            visita_doc["security"]["gdrive_folder_id"] = folder_id
+            file_id = await run_in_threadpool(
+                gdrive_sync.upload_file,
+                folder_id, f"{visita_code}_original.pdf", pdf_b, "application/pdf"
+            )
+            if file_id and file_id != "mock_file_id":
+                visita_doc["security"]["original_pdf_drive_id"] = file_id
+                logger.info(f"[VISITAS] PDF subido a Drive code={visita_code} folder={folder_name} file_id={file_id}")
+            else:
+                logger.error(f"[VISITAS] upload_file devolvio ID invalido para {visita_code}")
+        else:
+            logger.error(f"[VISITAS] No se pudo crear carpeta Drive para {visita_code}")
+
+        # Copia local de respaldo
+        try:
+            t_dir = BASE_DIR / "tmp" / "visitas" / visita_code
+            t_dir.mkdir(parents=True, exist_ok=True)
+            with open(t_dir / "orden de visita_original.pdf", "wb") as f:
+                f.write(pdf_b)
+            with open(perm_original_path, "wb") as f:
+                f.write(pdf_b)
+        except Exception as e_local:
+            logger.warning(f"[VISITAS] Error guardando copia local {visita_code}: {e_local}")
+    except Exception as e_pdf:
+        import traceback
+        logger.error(f"[VISITAS] Error generando original: {e_pdf}\n{traceback.format_exc()}")
+
+    if automation_id:
+        # Do not create a commercial document from a failed/incomplete
+        # archive. A human action may retain the legacy error handling.
+        security = visita_doc["security"]
+        if not security.get("original_hash") or not security.get("original_pdf_drive_id"):
+            raise RuntimeError("automatic_visit_archive_failed")
+        visita_doc.update({"automation_case_id": automation_id, "creation_source": "visit_automation"})
+        if before_insert is None or not await before_insert():
+            raise RuntimeError("automatic_visit_superseded")
+    await adb["visitas"].insert_one(visita_doc)
+    return visita_doc
+        
+
+
 @router.post("/api/create")
 async def create_contract(request: Request, background_tasks: BackgroundTasks):
     """Crea o actualiza un orden de visita (desde CRM)"""
@@ -416,136 +593,10 @@ async def create_contract(request: Request, background_tasks: BackgroundTasks):
         adb = get_async_db()
         # Extraer usuario/rol desde JWT
         created_by, user_role = await _get_request_user(adb, request)
-        # El emisor del orden de visita siempre es el usuario autenticado.
-        executive = created_by or ""
-        
         user_doc = await adb["usuarios"].find_one({"username": created_by}) if created_by else None
-        if user_doc:
-            data["ejecutivo_nombre"] = user_doc.get("nombre", created_by)
-            data["ejecutivo_email"] = user_doc.get("email", created_by)
-            data["ejecutivo_telefono"] = user_doc.get("phone") or user_doc.get("telefono", "")
-        else:
-            data["ejecutivo_nombre"] = created_by or ""
-            data["ejecutivo_email"] = ""
-            data["ejecutivo_telefono"] = ""
-
-        property_code = data.get("property_code", "").strip()
-        
-        year = datetime.now().year
-        short_id = str(uuid.uuid4())[:4].upper()
-        visita_code = f"VIS-{year}-{short_id}"
-        # 1. Preparar rutas (PDF se generar\u00e1 as\u00edncronamente)
-        data['visita_code'] = visita_code
-        perm_dir = BASE_DIR / "visitas_pdf"
-        perm_dir.mkdir(parents=True, exist_ok=True)
-        perm_original_path = perm_dir / f"{visita_code}_original.pdf"
-            
-        server_timestamp = SecurityContracts.generate_server_timestamp()
-            
-        visita_doc = {
-            "visita_code": visita_code,
-            "message_domain": "document_signature",
-            "message_type": "visit_order",
-            "recipient_role": "client",
-            "state_source": "visitas",
-            "responsible_service": "document_signature_delivery",
-            "idempotency_key": f"document_signature:{visita_code}:{data.get('phone', '')}",
-            "origen": data.get("origen", "CRM"),
-            "property_code": property_code,
-            "phone": data.get("phone", ""),
-            "client_data": {
-                "nombre": data.get("cliente_nombre", ""),
-                "rut": data.get("cliente_rut", ""),
-                "email": data.get("email", ""),
-                "direccion": data.get("cliente_direccion", ""),
-                "comuna": data.get("cliente_comuna", "")
-            },
-            "property_data": {
-                "property_code": property_code,
-                "comuna": data.get("property_comuna", ""),
-                "region": data.get("property_region", ""),
-                "tipo": data.get("property_tipo", ""),
-                "precio": data.get("precio", ""),
-                "operacion": data.get("operacion", "")
-            },
-            "status": "created",
-            "executive_data": {
-                "nombre": data.get("ejecutivo_nombre", ""),
-                "email": data.get("ejecutivo_email", ""),
-                "telefono": data.get("ejecutivo_telefono", "")
-            },
-            "security": {
-                "original_hash": None, # Calculado en background
-                "original_pdf_path": str(perm_original_path),
-                "token": None,
-                "token_expiry": None,
-                "token_used": False,
-                "otp": None,
-                "otp_expiry": None,
-                "otp_attempts": 0,
-                "signed_hash": None,
-                "server_hmac": None
-            },
-            "access_logs": [],
-            "timeline": [
-                {
-                    "action": "visita_created",
-                    "server_timestamp": server_timestamp,
-                    "ip": get_client_ip(request),
-                    "user_agent": request.headers.get("user-agent", "")
-                }
-            ],
-            "version": 1,
-            "created_at": datetime.now(CHILE_TZ),
-            "created_at_local": datetime.now(CHILE_TZ).strftime('%Y-%m-%d %H:%M:%S'),
-            "created_by": created_by,
-            "executive": executive
-        }
-        
-        # 2. Generar PDF original y subir a Drive SÍNCRONAMENTE antes de insertar en DB
-        try:
-            from chatbot.storage import get_db
-            local_db = get_db()
-            pdf_b = await run_in_threadpool(PDFGenerator.generate_original_contract, data)
-            orig_hash = SecurityContracts.hash_document(pdf_b)
-            visita_doc["security"]["original_hash"] = orig_hash
-
-            # Subir a Drive: carpeta plana directamente bajo la raíz [prop_code]_[cliente]
-            client_name = data.get("cliente_nombre", "")
-            prop_code = property_code or data.get("propiedad_codigo", "")
-            folder_name = f"{sanitize_folder_name(prop_code, 'Prop')}_{sanitize_folder_name(client_name, 'Cliente')}"
-            folder_id = await run_in_threadpool(gdrive_sync.create_subfolder, gdrive_sync.parent_folder_id, folder_name)
-
-            if folder_id and folder_id != "mock_folder_id":
-                visita_doc["security"]["gdrive_folder_id"] = folder_id
-                file_id = await run_in_threadpool(
-                    gdrive_sync.upload_file,
-                    folder_id, f"{visita_code}_original.pdf", pdf_b, "application/pdf"
-                )
-                if file_id and file_id != "mock_file_id":
-                    visita_doc["security"]["original_pdf_drive_id"] = file_id
-                    logger.info(f"[VISITAS] PDF subido a Drive code={visita_code} folder={folder_name} file_id={file_id}")
-                else:
-                    logger.error(f"[VISITAS] upload_file devolvio ID invalido para {visita_code}")
-            else:
-                logger.error(f"[VISITAS] No se pudo crear carpeta Drive para {visita_code}")
-
-            # Copia local de respaldo
-            try:
-                t_dir = BASE_DIR / "tmp" / "visitas" / visita_code
-                t_dir.mkdir(parents=True, exist_ok=True)
-                with open(t_dir / "orden de visita_original.pdf", "wb") as f:
-                    f.write(pdf_b)
-                with open(perm_original_path, "wb") as f:
-                    f.write(pdf_b)
-            except Exception as e_local:
-                logger.warning(f"[VISITAS] Error guardando copia local {visita_code}: {e_local}")
-        except Exception as e_pdf:
-            import traceback
-            logger.error(f"[VISITAS] Error generando original: {e_pdf}\n{traceback.format_exc()}")
-
-        await adb["visitas"].insert_one(visita_doc)
-            
+        visita_doc = await _create_visit_record(data, adb=adb, created_by=created_by,
+            user_doc=user_doc, audit={"ip": get_client_ip(request), "user_agent": request.headers.get("user-agent", "")})
+        visita_code = visita_doc["visita_code"]
         base_url = str(request.base_url).rstrip('/')
         url_firma = f"{base_url}/visitas/view/{visita_code}"
         
@@ -555,6 +606,8 @@ async def create_contract(request: Request, background_tasks: BackgroundTasks):
             "url_firma": url_firma,
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error en /api/create: {e}")
         raise HTTPException(status_code=500, detail=str(e))

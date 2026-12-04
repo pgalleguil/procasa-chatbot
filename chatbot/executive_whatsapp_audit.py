@@ -787,6 +787,29 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
             logger.warning("EXEC_E2E_PROBE session=%s stage=observation_error",
                            session["session_id"])
     matched = _authorized_lead(db, phone=phone, user_id=session["user_id"])
+    if matched is None and write:
+        from .commercial_visit_orchestration import enabled as visit_enabled, owner_request_for_peer, capture_owner_reply
+        if visit_enabled():
+            now = datetime.now(timezone.utc)
+            # Only inspect the text of an exact authenticated peer with a
+            # live outstanding commercial inquiry; never scan private chats.
+            pending_owner = owner_request_for_peer(db, session, phone, now)
+            if pending_owner:
+                active = db["usuarios"].find_one({"_id": session["user_oid"], "is_active": True,
+                    "rol": "agente", "wasender.session_id": {"$in": [session["session_id"], int(session["session_id"])]}}, {"_id": 1})
+                if active:
+                    owner_payload = ({**payload, "event": "messages.upsert"} if payload.get("event") == "message.sent" else payload)
+                    parsed_owner = _parse_message(owner_payload, phone, lid)
+                    if parsed_owner:
+                        body = meta[1].get("message") or {}
+                        extended = body.get("extendedTextMessage") if isinstance(body, dict) else None
+                        context_info = extended.get("contextInfo") if isinstance(extended, dict) else None
+                        if isinstance(context_info, dict):
+                            quote_id = context_info.get("stanzaId")
+                            if isinstance(quote_id, str) and len(quote_id) <= 256:
+                                parsed_owner["quoted_provider_message_id"] = quote_id
+                        if capture_owner_reply(db, session, phone, parsed_owner, now=now):
+                            return "commercial_visit_owner_evidence"
     if matched is None:
         # A separate, explicitly enabled QA case may capture only the one
         # allowlisted test phone, after the webhook signature/session checks.

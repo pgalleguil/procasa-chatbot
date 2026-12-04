@@ -649,6 +649,12 @@ def send_hot_auto(db, *, lead_id, post=None, now=None) -> dict:
     db[OUTBOX].update_one({"_id": key}, {"$set": {
         "canonical_recorded": True, "sla_exemption_recorded": recorded,
     }})
+    try:
+        from .commercial_visit_orchestration import open_case
+        open_case(db, lead_id=lead_id, cycle_id=cycle_id, owner_id=owner,
+                  session_id=sid, source="office", now=accepted_at)
+    except Exception as exc:
+        logger.warning("COMMERCIAL_VISIT hot_handoff_error=%s", type(exc).__name__)
     return {"status": "accepted_exempt" if recorded else "accepted_no_exemption",
             "provider_message_id": pid}
 

@@ -928,3 +928,18 @@ def test_office_guard_recognizes_actual_visit_language_and_full_schedule():
     assert is_explicit_visit_intent("Hola buenas tardes, cuándo se puede ir a ver el departamento?")
     assert not is_explicit_visit_intent("¿Cuánto son los gastos comunes?")
     assert extract_visit_preference("Me acomoda de lunes a viernes a cualquier horario", visit_context=True) == "lunes a viernes, cualquier horario"
+
+
+def test_hot_handoff_does_not_activate_historical_visit_from_new_general_question():
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1,
+        timestamp=(NOW - timedelta(days=20)).isoformat())
+    add("customer", "Mi correo es cliente@example.com", 2,
+        timestamp=(NOW - timedelta(days=20, minutes=-1)).isoformat())
+    add("customer", "¿Cuánto son los gastos comunes?", 3)
+    greeting = hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW)
+    assert "RUT" not in greeting and "orden de visita" not in greeting
+    assert "gastos comunes" in greeting
+    add("customer", "Quiero visitar el departamento", 4)
+    greeting = hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW)
+    assert "RUT" in greeting and "correo electrónico" not in greeting

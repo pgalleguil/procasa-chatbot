@@ -117,3 +117,39 @@ def test_normal_search_cloudflare_script_is_not_challenge(results):
             '<script>const captcha = false;</script></head><body><main>'
             + results + '</main></body></html>')
     assert validate_search_html(html)["status"] == "OK"
+
+
+def test_discovery_stops_after_first_http_200_challenge(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scrapers.scraper_yapo import discovery
+    from scrapers.scraper_yapo.downloader import DownloadResult
+    from scrapers.scraper_yapo.request_control import ProxyRequestController
+
+    url = web.preview_request(body())["urls"][0]
+    html = """<!doctype html><html><head><title>Yapo</title>
+    <script src="/cdn-cgi/challenge-platform/orchestrate/chl_page/v1"></script>
+    <script>const captcha = '<a href="/bienes-raices-venta-de-propiedades-casas/foo/12345678">x</a>';</script>
+    </head><body><div>Please complete the check before continuing.</div></body></html>"""
+    calls = []
+
+    def fake_download(current, *args, **kwargs):
+        calls.append(current)
+        # Simulate the old downloader returning OK despite the interstitial.
+        return DownloadResult(current, html, 200, "requests_proxy", tmp_path / "response.html",
+                              "OK", "valid_html")
+
+    monkeypatch.setattr(discovery, "download_html", fake_download)
+    config = SimpleNamespace(ensure_layout=lambda: None)
+    controller = ProxyRequestController(min_interval_seconds=5, max_in_flight=1)
+    report = {}
+    records = discovery.discover_listing_urls(
+        [url, url.replace("talca", "curico")], batch_id="challenge_test",
+        config=config, proxy_manager=object(), request_controller=controller, report=report,
+    )
+    assert records == []
+    assert len(calls) == 1
+    assert controller.stopped
+    assert controller.stop_reason == "HTTP_200_CHALLENGE"
+    assert report["pagination_complete"] is False
+    assert report["pages"][0]["status"] == "blocked"
+    assert "YAPO_BLOCKED: HTTP_200_CHALLENGE" in report["errors"]

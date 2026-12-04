@@ -461,6 +461,13 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     outcome = _finish(db, doc, summary=summary, status="ready")
     if outcome == "ready" and context.get("active") and not document:
         try:
+            from .commercial_visit_orchestration import open_case
+            open_case(db, lead_id=doc["_id"], cycle_id=cycle_id, owner_id=owner,
+                      session_id=session_id, source="executive",
+                      pending_message_id=marker.get("pending_message_id"))
+        except Exception as exc:
+            logger.warning("COMMERCIAL_VISIT executive_trigger_error=%s", type(exc).__name__)
+        try:
             from .visit_data_dispatch import maybe_send
             maybe_send(db, lead_id=doc["_id"], cycle_id=cycle_id, owner_id=owner,
                        session_id=session_id, pending_message_id=marker.get("pending_message_id"))
@@ -622,6 +629,13 @@ async def executive_intelligence_worker_loop() -> None:
     visit_alerts_indexed = False
     while True:
         try:
+            if os.getenv("PROCASA_COMMERCIAL_VISITS_ENABLED", "0") == "1":
+                try:
+                    from .storage import get_db
+                    from .commercial_visit_orchestration import process_due as process_commercial_visits
+                    await process_commercial_visits(get_db())
+                except Exception as exc:
+                    logger.warning("COMMERCIAL_VISIT queue_error=%s", type(exc).__name__)
             if os.getenv("PROCASA_VISIT_PILOT_ENABLED", "0") == "1":
                 try:
                     from .storage import get_db

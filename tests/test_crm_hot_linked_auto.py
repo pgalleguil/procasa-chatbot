@@ -762,3 +762,184 @@ def test_hot_auto_wrong_sender_token_is_blocked_without_provider_send(context, m
     with pytest.raises(hot.OutboundBlocked, match="sender_identity_mismatch"):
         hot.eligible_hot_auto(db, lead=leads.doc, cycle=cycles.doc, now=NOW)
     assert not db[hot.OUTBOX].docs
+
+
+def _visit_history_fixture():
+    lead = {"phone": "+56912345678", "conversation_id": "conv-visit", "codigo_propiedad": "17252",
+            "lifecycle": {"current_assignment_cycle_id": CYCLE, "assigned_to_user_id": OWNER},
+            "prospecto": {"nombre": "Cliente Ejemplo", "tipo": "DEPTO", "operacion": "ARRIENDO", "comuna": "Ñuñoa"},
+            "messages": []}
+    def add(actor, body, index, *, executive=False, **overrides):
+        row = {"actor_type": actor, "role": "user" if actor == "customer" else "assistant",
+               "content": body, "conversation_id": "conv-visit",
+               "timestamp": (ASSIGNED - timedelta(minutes=30) + timedelta(seconds=index)).isoformat(),
+               "message_id": str(index)}
+        if executive:
+            row.update({"channel": "executive_whatsapp", "source": "executive_whatsapp",
+                        "provider_message_id": "pid-" + str(index), "assigned_executive_id": OWNER,
+                        "wasender_session_id": "123", "assignment_cycle_id": CYCLE})
+        row.update(overrides)
+        lead["messages"].append(row)
+    return lead, add
+
+
+def test_visit_handoff_reads_old_verified_context_and_asks_only_missing_fields():
+    from chatbot.visit_handoff_context import visit_context, data_question
+    lead, add = _visit_history_fixture()
+    add("customer", "Hola buenas tardes, cuándo se puede ir a ver el departamento?", 0)
+    add("customer", "Mi correo es cliente@example.com", 1)
+    add("customer", "Me acomoda de lunes a viernes a cualquier horario", 2)
+    for i in range(3, 53):
+        add("customer", "Gracias", i)
+    add("customer", "¿Cuánto son los gastos comunes?", 53)
+    ctx = visit_context(lead, now=NOW)
+    assert ctx["active"] and ctx["source"] == "office"
+    assert ctx["schedule_known"]
+    assert ctx["missing"] == ["rut"]
+    assert "RUT" in data_question(ctx)
+    assert "correo" not in data_question(ctx)
+    msg = hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW)
+    assert "RUT" in msg and "correo electrónico" not in msg
+    assert "cliente@example.com" not in msg
+
+
+def test_visit_intent_in_executive_conversation_survives_questions():
+    from chatbot.visit_handoff_context import visit_context, data_question
+    lead, add = _visit_history_fixture()
+    add("customer", "¿Cuál es el precio?", 1)
+    add("customer", "Me gustaría coordinar una visita", 2, executive=True)
+    add("customer", "¿Cuánto son los gastos comunes?", 3, executive=True)
+    add("human_agent", "¿Me podría indicar su RUT y correo electrónico?", 4, executive=True)
+    add("customer", "cliente@example.com", 5, executive=True)
+    ctx = visit_context(lead, session_id="123", now=NOW)
+    assert ctx["active"] and ctx["source"] == "executive"
+    assert ctx["missing"] == ["rut"]
+    assert ctx["outstanding"] == ["rut"]
+    assert not data_question(ctx)
+    assert not visit_context(lead, session_id="999", now=NOW)["active"]
+
+
+@pytest.mark.parametrize("cancel", ["No quiero visitar la propiedad", "Ya no me interesa", "No me contacten más"])
+def test_visit_cancel_or_optout_overrides_earlier_request(cancel):
+    from chatbot.visit_handoff_context import visit_context, data_question
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1)
+    add("customer", cancel, 2)
+    ctx = visit_context(lead, now=NOW)
+    assert not ctx["active"]
+    assert not data_question(ctx)
+
+
+def test_visit_context_never_uses_other_conversation_or_agent_identity():
+    from chatbot.visit_handoff_context import visit_context
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1)
+    add("customer", "Mi correo es other@example.com", 2, conversation_id="other")
+    add("human_agent", "Mi correo es agent@example.com", 3, executive=True)
+    add("customer", "Mi correo es other@example.com", 4, executive=True, assigned_executive_id="other")
+    ctx = visit_context(lead, session_id="123", now=NOW)
+    assert ctx["missing"] == ["rut", "email"]
+
+
+def test_visit_context_existing_signed_order_blocks_repeat_data_request():
+    from unittest.mock import Mock
+    from chatbot.visit_handoff_context import visit_context, matching_visit
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1)
+    ctx = visit_context(lead, now=NOW)
+    docs = Mock()
+    docs.find_one.return_value = {"visita_code": "VIS-TEST", "status": "signed",
+        "security": {"signed_hash": "hash", "server_hmac": "hmac", "token_used": True}}
+    result = matching_visit({"visitas": docs}, lead, ctx)
+    assert result == {"code": "VIS-TEST", "milestone": "ORDEN_FIRMADA"}
+    assert docs.find_one.call_args.args[0]["pilot_test"] == {"$ne": True}
+    assert "RUT" not in hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW,
+                                          visit_document=result)
+
+
+def test_second_channel_fresh_visit_is_the_only_dispatch_trigger():
+    from chatbot.visit_data_dispatch import candidate
+    lead, add = _visit_history_fixture()
+    add("customer", "Mi correo es cliente@example.com", 1)
+    add("customer", "Me gustaría coordinar una visita", 2, executive=True,
+        timestamp=(NOW - timedelta(minutes=1)).isoformat())
+    kwargs = {"session_id": "123", "pending_message_id": "2", "now": NOW}
+    context, message = candidate(lead, **kwargs)
+    assert context["source"] == "executive"
+    assert "RUT" in message and "correo" not in message
+    assert "soy " not in message
+    assert candidate(lead, **{**kwargs, "pending_message_id": "1"}) is None
+    assert candidate(lead, **{**kwargs, "session_id": "999"}) is None
+    assert candidate(lead, **{**kwargs, "now": NOW + timedelta(minutes=11)}) is None
+    add("human_agent", "Perfecto, yo lo coordino", 3, executive=True,
+        timestamp=(NOW - timedelta(seconds=30)).isoformat())
+    assert candidate(lead, **kwargs) is None
+
+
+def test_second_channel_does_not_ask_again_after_hot_data_message():
+    from chatbot.visit_data_dispatch import candidate
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1)
+    add("automation", "Para preparar tu orden de visita, ¿me podrías indicar tu RUT y correo electrónico?",
+        2, executive=True, source="crm_hot_auto_api", timestamp=(NOW - timedelta(minutes=2)).isoformat())
+    add("customer", "Quiero visitar el departamento", 3, executive=True,
+        timestamp=(NOW - timedelta(minutes=1)).isoformat())
+    assert candidate(lead, session_id="123", pending_message_id="3", now=NOW) is None
+
+
+@pytest.mark.parametrize("result", ["accepted", "delivery_unknown", "rejected"])
+def test_visit_dispatch_reserves_one_attempt_and_never_credits_human(monkeypatch, result):
+    from unittest.mock import Mock
+    import mongomock
+    from chatbot import visit_data_dispatch as mod
+    now = datetime.now(timezone.utc)
+    lead, add = _visit_history_fixture()
+    lead["_id"] = ID
+    add("customer", "Me gustaría coordinar una visita", 2, executive=True,
+        timestamp=(now - timedelta(seconds=10)).isoformat())
+    db = mongomock.MongoClient().test
+    db.leads.insert_one(lead)
+    monkeypatch.setenv("PROCASA_VISIT_DATA_REQUESTS_ENABLED", "1")
+    monkeypatch.setattr(mod, "broker_evidence", lambda lead: False)
+    monkeypatch.setattr(mod, "eligible_manual_session", lambda *args, **kwargs: {
+        "session": {"session_id": "123", "user_id": OWNER, "token": "test"}, "recipient": lead["phone"]})
+    monkeypatch.setattr(mod, "_session_status", lambda session: "connected")
+    monkeypatch.setattr(mod, "throttle_outgoing_message_sync", lambda: None)
+    dispatch = Mock(return_value=(result, "provider-1" if result == "accepted" else None, None))
+    monkeypatch.setattr(mod, "dispatch_document", dispatch)
+    args = dict(lead_id=ID, cycle_id=CYCLE, owner_id=OWNER, session_id="123",
+                pending_message_id="2", now=now)
+    assert mod.maybe_send(db, **args) == result
+    assert mod.maybe_send(db, **{**args, "now": datetime.now(timezone.utc)}) in ("duplicate", "session_busy", "not_candidate")
+    dispatch.assert_called_once()
+    row = db[mod.OUTBOX].find_one({})
+    assert row["mode"] == mod.MODE and row["state"] == result
+    messages = db.leads.find_one({"_id": ID})["messages"]
+    sent = [m for m in messages if m.get("source") == mod.MODE]
+    assert len(sent) == (1 if result == "accepted" else 0)
+    if sent:
+        assert sent[0]["actor_type"] == "automation" and sent[0]["automatic"] is True
+    if result == "delivery_unknown":
+        assert db[mod.SESSION_GUARD].find_one({"_id": "123"})["state"] == "paused"
+
+
+def test_office_guard_recognizes_actual_visit_language_and_full_schedule():
+    from chatbot.conversation_policy import is_explicit_visit_intent, extract_visit_preference
+    assert is_explicit_visit_intent("Hola buenas tardes, cuándo se puede ir a ver el departamento?")
+    assert not is_explicit_visit_intent("¿Cuánto son los gastos comunes?")
+    assert extract_visit_preference("Me acomoda de lunes a viernes a cualquier horario", visit_context=True) == "lunes a viernes, cualquier horario"
+
+
+def test_hot_handoff_does_not_activate_historical_visit_from_new_general_question():
+    lead, add = _visit_history_fixture()
+    add("customer", "Quiero visitar el departamento", 1,
+        timestamp=(NOW - timedelta(days=20)).isoformat())
+    add("customer", "Mi correo es cliente@example.com", 2,
+        timestamp=(NOW - timedelta(days=20, minutes=-1)).isoformat())
+    add("customer", "¿Cuánto son los gastos comunes?", 3)
+    greeting = hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW)
+    assert "RUT" not in greeting and "orden de visita" not in greeting
+    assert "gastos comunes" in greeting
+    add("customer", "Quiero visitar el departamento", 4)
+    greeting = hot._message_for(lead, "Mariela Arriagada", assigned_at=ASSIGNED, now=NOW)
+    assert "RUT" in greeting and "correo electrónico" not in greeting

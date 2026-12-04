@@ -16,7 +16,7 @@ ACTIONS = "crm_visit_automation_actions"
 
 
 def reserve_owner_check(db, *, key, code, operation, owner_identity,
-                        session_id, now=None):
+                        session_id, now=None, single_question=False):
     """Only one active check per property/operation/owner, across all leads."""
     from .visit_automation_policy import availability_key
     now = now or datetime.now(timezone.utc)
@@ -32,11 +32,14 @@ def reserve_owner_check(db, *, key, code, operation, owner_identity,
     query = {"_id": key, "revision": old_revision}
     fields = {"code": str(code), "operation": operation, "owner_identity": owner_identity,
               "session_id": str(session_id), "status": "reserved", "revision": revision,
-              "reserved_at": now, "deadline_at": owner_deadline(now)}
+              "reserved_at": now, "deadline_at": owner_deadline(now),
+              "single_question": single_question is True,
+              "recheck": bool(record.get("confirmed_at") and record.get("verified") is True),
+              "clarification_reserved": False}
     try:
         result = coll.update_one(query, {"$set": fields, "$unset": {
             "confirmed_at": "", "verified": "", "evidence_provider_id": "",
-            "request_provider_id": "", "sent_at": ""}}, upsert=not bool(record))
+            "request_provider_id": "", "sent_at": "", "clarification_provider_id": ""}}, upsert=not bool(record))
         return bool(result.modified_count or result.upserted_id is not None)
     except DuplicateKeyError:
         return False
@@ -75,7 +78,7 @@ def record_owner_response(db, *, key, revision, owner_identity, session_id,
     result = db[AVAILABILITY].update_one(
         {"_id": key, "revision": revision, "owner_identity": owner_identity,
          "session_id": str(session_id), "request_provider_id": str(request_provider_id),
-         "status": "sent", "sent_at": {"$lte": now}},
+         "status": "sent", "sent_at": {"$lte": now}, "deadline_at": {"$gt": now}},
         {"$set": {"status": status, "verified": True,
                   "evidence_provider_id": str(evidence_provider_id), "confirmed_at": now}})
     return bool(result.modified_count)
@@ -105,4 +108,19 @@ def finish_action(db, *, key, status, reference=None, now=None):
     result = db[ACTIONS].update_one({"_id": key, "status": "reserved"},
         {"$set": {"status": status, "reference": reference,
                   "result_at": now or datetime.now(timezone.utc)}})
+    return bool(result.modified_count)
+
+
+def reserve_owner_clarification(db, *, key, revision, owner_identity, session_id,
+                                request_provider_id, now=None):
+    """At most one clarification per inquiry, even with concurrent callbacks."""
+    now = now or datetime.now(timezone.utc)
+    if not all((owner_identity, session_id, request_provider_id)):
+        return False
+    result = db[AVAILABILITY].update_one(
+        {"_id": key, "revision": revision, "owner_identity": owner_identity,
+         "session_id": str(session_id), "request_provider_id": str(request_provider_id),
+         "status": "sent", "sent_at": {"$lte": now}, "deadline_at": {"$gt": now},
+         "clarification_reserved": {"$ne": True}},
+        {"$set": {"clarification_reserved": True, "clarification_reserved_at": now}})
     return bool(result.modified_count)

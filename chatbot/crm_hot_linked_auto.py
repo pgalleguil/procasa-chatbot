@@ -349,7 +349,7 @@ def _property_reference(lead: dict) -> str:
 
 
 def _message_for(lead: dict, executive_name: str, *, assigned_at: datetime | None = None,
-                 now: datetime | None = None) -> str:
+                 now: datetime | None = None, visit_document=None) -> str:
     prospect = lead.get("prospecto") or {}
     first = _safe_first_name(prospect.get("nombre") if isinstance(prospect, dict) else "")
     executive = _safe_first_name(executive_name)
@@ -377,6 +377,17 @@ def _message_for(lead: dict, executive_name: str, *, assigned_at: datetime | Non
         return generic
     subject = _property_reference(lead)
     opening = f"Te escribo por {subject}. " if subject else "Te escribo por tu consulta inmobiliaria. "
+    from .visit_handoff_context import visit_context, data_question
+    from .visit_automation_policy import utc
+    context = visit_context(lead, now=now)
+    evidence_at = utc(context.get("evidence_at"))
+    fresh_visit = bool(context["active"] and context["source"] == "office"
+                       and evidence_at and assigned_at - _CONTEXT_WINDOW <= evidence_at <= assigned_at)
+    question = data_question(context) if fresh_visit else ""
+    if fresh_visit and visit_document:
+        return heading + opening + "Entiendo que quieres coordinar una visita. Continuemos con la coordinación de tu orden de visita por aquí."
+    if fresh_visit and not context["blocked"] and not context["review"] and question:
+        return heading + opening + "Entiendo que quieres coordinar una visita. " + question + " Antes de emitirla, necesitamos confirmar que la propiedad sigue disponible."
     if "visita" in topics:
         visit = (
             "Entiendo que ya nos propusiste un horario para la visita"
@@ -480,9 +491,13 @@ def eligible_hot_auto(db, *, lead: dict, cycle: dict, now: datetime) -> dict:
     except OutboundBlocked as exc:
         logger.warning("EXEC_WA_SENDER_GUARD session=%s status=%s", sid, exc.code)
         raise
+    from .visit_handoff_context import visit_context, matching_visit
+    context = visit_context(lead, now=now)
+    document = matching_visit(db, lead, context)
     return {
         "owner": owner, "cycle_id": cycle_id, "session": session,
-        "recipient": phone, "message": _message_for(lead, user.get("nombre"), assigned_at=assigned, now=now),
+        "recipient": phone, "message": _message_for(lead, user.get("nombre"), assigned_at=assigned, now=now,
+                                                    visit_document=document),
     }
 
 

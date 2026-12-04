@@ -22,7 +22,7 @@ def normalized(text):
     return re.sub(r"\s+", " ", re.sub(r"[¡!¿?,.;:]+", " ", plain(text))).strip()
 
 
-def owner_reply(text, *, correlated=False, unique_open_request=False, operation=None):
+def owner_reply(text, *, correlated=False, unique_open_request=False, operation=None, single_question=False):
     """Only exact, explicit owner evidence; no generic LLM approval."""
     if not correlated or not unique_open_request:
         return "review"
@@ -50,8 +50,15 @@ def owner_reply(text, *, correlated=False, unique_open_request=False, operation=
         if t.startswith("si ") and not re.match(r"^\s*sí\b|^\s*si\s*[,!.]", str(text), re.I):
             return "review"
         return "available"
-    # A bare affirmative cannot establish both availability and visit permission
-    # after a compound owner question.
+    # A short yes/no is valid ONLY when the stored, correlated outbound was
+    # the new single availability question, not an older compound message.
+    if single_question:
+        if t in {"si", "si gracias", "si claro", "claro que si", "si por supuesto"}:
+            return "available"
+        if t in {"no", "no gracias"}:
+            return "unavailable"
+        if re.fullmatch(r"(?:si )?(?:pueden mostrar(?:la|lo)|pueden visitar(?:la|lo)|pueden hacer visitas)(?: gracias)?", t):
+            return "available"
     return "review"
 
 
@@ -156,3 +163,27 @@ def client_reply(text, *, evidence_id, search_id, now, authenticated=False,
     elif days or times:
         result["review"] = True
     return result
+
+
+def owner_reply_action(text, *, correlated=False, unique_open_request=False,
+                       operation=None, single_question=False, clarification_sent=False):
+    """Plan one response to a current correlated owner inquiry. Never sends."""
+    if not correlated or not unique_open_request:
+        return {"status": "review", "action": "MANUAL_REVIEW"}
+    t = normalized(text)
+    if re.search(r"\b(?:no me (?:escriba[n]?|contacte[n]?|llame[n]?) mas|no quiero mas mensajes|stop|denme de baja)\b", t):
+        return {"status": "review", "action": "SUPPRESS_OWNER_CONTACT"}
+    # A changed price is an exception, including an otherwise affirmative reply.
+    if re.search(r"\b(?:cambio el precio|cambie el precio|subio el precio|bajo el precio|nuevo precio)\b", t):
+        return {"status": "price_changed", "action": "MANUAL_REVIEW"}
+    status = owner_reply(text, correlated=True, unique_open_request=True,
+                         operation=operation, single_question=single_question)
+    if status != "review":
+        return {"status": status, "action": "RECORD_VERIFIED_RESPONSE"}
+    if re.search(r"\b(?:llamame|llameme|me puede llamar|me puedes llamar|llame cuando)\b", t):
+        return {"status": "review", "action": "ALERT_EXECUTIVE"}
+    # Clarify only a request to identify the property; never start unrelated
+    # conversations or ask twice. A callback about rent/payment stays untouched.
+    if re.search(r"\b(?:de que propiedad|de cual propiedad|cual propiedad|de que departamento|de que casa|de cual me (?:habla|hablas)|a cual se refiere|que propiedad es)\b", t):
+        return {"status": "review", "action": "MANUAL_REVIEW" if clarification_sent else "CLARIFY_PROPERTY_ONCE"}
+    return {"status": "review", "action": "WAIT_OWNER"}

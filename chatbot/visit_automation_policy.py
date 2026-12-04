@@ -41,11 +41,15 @@ def availability_key(code, operation, owner_identity):
 
 def owner_deadline(sent_at):
     """One working day (10 Mon-Fri hours, 09:00–19:00 Chile time)."""
+    return owner_business_deadline(sent_at, minutes=OWNER_WAIT_BUSINESS_HOURS * 60)
+
+
+def owner_business_deadline(sent_at, *, minutes):
     start = utc(sent_at)
     if start is None:
         raise ValueError("invalid_sent_at")
     cursor = start.astimezone(CHILE)
-    remaining = timedelta(hours=OWNER_WAIT_BUSINESS_HOURS)
+    remaining = timedelta(minutes=minutes)
     while remaining > timedelta(0):
         opening = cursor.replace(hour=9, minute=0, second=0, microsecond=0)
         closing = opening.replace(hour=19)
@@ -172,6 +176,7 @@ def next_actions(case, availability, *, verified_values, preference, now):
         actions.append("REQUEST_OWNER_AVAILABILITY")
     if availability_status == "awaiting_owner":
         actions.append("WAIT_OWNER")
+        actions.extend(owner_wait_alerts(case, availability, now=now))
     values = client_fields(verified_values or {})
     outstanding = set(case.get("outstanding_fields") or [])
     missing = [f for f in REQUIRED_CLIENT_FIELDS if f not in values]
@@ -198,3 +203,23 @@ def admin_reason(availability_status):
         "reserved_property": "Propiedad reservada",
         "no_response": "Propietario sin respuesta",
     }.get(availability_status)
+
+
+def owner_wait_alerts(case, record, *, now):
+    """No owner reminder; only internal escalation while a verified inquiry waits.
+
+    Alert flags are per visit case and must be reserved atomically by the
+    dispatcher; the shared availability record remains unchanged.
+    """
+    sent = utc((record or {}).get("sent_at"))
+    current = utc(now)
+    if not sent or not current or record.get("status") != "sent":
+        return []
+    if current < sent or current >= owner_deadline(sent):
+        return []
+    actions = []
+    if current >= owner_business_deadline(sent, minutes=30) and not case.get("owner_wait_exec_alert_recorded"):
+        actions.append("ALERT_EXECUTIVE_OWNER_PENDING")
+    if current >= owner_business_deadline(sent, minutes=120) and not case.get("owner_wait_admin_alert_recorded"):
+        actions.append("ALERT_ADMIN_OWNER_PENDING")
+    return actions

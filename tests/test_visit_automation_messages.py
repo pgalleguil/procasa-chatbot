@@ -52,6 +52,17 @@ def test_signature_message_actual_three_steps_and_canonical_link():
 
 def test_owner_message_does_not_disclose_customer():
     msg = m.owner_availability_message(property_code="5544", operation="Arriendo")
-    assert "arriendo" in msg and "días y horarios" in msg
+    assert "arriendo" in msg and "días y horarios" not in msg
+    assert msg.count("¿Sigue disponible") == 1
     assert "https://www.procasa.cl/5544" in msg
     assert "RUT" not in msg and "correo" not in msg
+
+
+def test_owner_recheck_and_clarification_use_public_link():
+    first = m.owner_availability_message(property_code="5544", operation="Venta")
+    again = m.owner_availability_message(property_code="5544", operation="Venta", recheck=True)
+    assert "nueva solicitud" not in first and "nueva solicitud" in again
+    assert "https://www.procasa.cl/5544" in first and "https://www.procasa.cl/5544" in again
+    assert "¿Sigue disponible para venta?" in again
+    clarification = m.owner_clarification_message(property_code="5544", operation="Venta")
+    assert "https://www.procasa.cl/5544" in clarification and clarification.count("?") == 1

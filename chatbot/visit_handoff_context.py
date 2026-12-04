@@ -61,6 +61,10 @@ def visit_context(lead, *, session_id=None, now=None):
     for ts, ref, actor, scope, body in turns:
         t = plain(body)
         if actor != "customer":
+            if actor == "human_agent":
+                result["last_human_at"] = ts.isoformat()
+            if actor == "automation" and re.search(r"\b(?:preparar|generar) tu orden de visita\b", t):
+                result["last_auto_question_at"] = ts.isoformat()
             previous = body
             if re.search(r"\b(?:indicame|indiqueme|indicar|enviame|enviarme|envie|enviar|necesito|necesitamos|proporcionar|compartir|facilitar|entregar|cual es)\b", t) and not re.search(r"\b(?:si quieres|si desea|si quieres puedes|si prefieres|puedes adelantar)\b", t):
                 for field, label in (("nombre", r"\bnombre(?: completo)?\b"), ("rut", r"\brut\b"), ("email", r"\b(?:correo|email|mail)\b")):
@@ -69,6 +73,8 @@ def visit_context(lead, *, session_id=None, now=None):
                 if re.search(r"\b(?:horario|horarios|que dias|que dia)\b", t):
                     schedule_pending = True
             continue
+        result["last_customer_ref"] = ref
+        result["last_customer_at"] = ts.isoformat()
         signal = intent(body, previous)
         previous = ""
         parsed = client_reply(body, evidence_id=ref, search_id=conversation, now=ts,
@@ -100,6 +106,7 @@ def visit_context(lead, *, session_id=None, now=None):
     result["values"] = values
     result["missing"] = [k for k in ("nombre", "rut", "email", "phone") if k not in values]
     result["outstanding"] = sorted(requested.intersection(result["missing"]))
+    result["schedule_pending"] = schedule_pending and not result["schedule_known"]
     return result
 
 

@@ -879,6 +879,7 @@ def discover_listing_urls(
     page_filter_validator: Callable[[str, str], dict[str, Any]] | None = None,
     force_refresh: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    discovery_callback: Callable[[dict[str, Any]], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> list[dict]:
     config = config or AppConfig()
@@ -1061,7 +1062,16 @@ def discover_listing_urls(
                         continue
                     # Do not discard on card location. The detail page is the source
                     # used by the pilot to confirm the commune or leave it pending.
-                    discovered.append({**discovery_record, "url": url, "source_search_url": start_url, "source_page_url": current_url, "page_number": page_number, "discovered_at": _utcnow(), "batch_id": batch_id})
+                    discovered_record = {
+                        **discovery_record, "url": url, "source_search_url": start_url,
+                        "source_page_url": current_url, "page_number": page_number,
+                        "discovered_at": _utcnow(), "batch_id": batch_id,
+                    }
+                    # Durable checkpoint callback runs before the next network
+                    # request, so an interruption cannot lose discovered URLs.
+                    if discovery_callback is not None:
+                        discovery_callback(discovered_record)
+                    discovered.append(discovered_record)
                     page_new += 1
                 report["pages"].append({"page_number": page_number, "url": current_url, "status": "complete" if page_records else "empty", "listing_count": len(page_records), "duplicate_count": duplicate_count, "new_count": page_new, "anchors_total": anchors_total, "filter_validation": filter_validation, "html_path": str(download.html_path), "selection_truncated": bool(report["selection_truncated"])})
                 emit_page_progress(str(report["pages"][-1]["status"]))

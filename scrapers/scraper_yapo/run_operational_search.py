@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import threading
 from typing import Any, Callable
 from datetime import datetime, timezone
 
@@ -12,6 +13,7 @@ from .mongo_store import MongoStore
 from .pilot import run_search
 from .search_config import SearchConfig
 from .download_concurrency import DEFAULT_DOWNLOAD_WORKERS, normalize_download_workers
+from .persistence_outbox import PersistentMongoOutbox, recover_outbox_directory
 
 
 def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: bool = False,
@@ -85,10 +87,14 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
     store = MongoStore(config)
     counts = {"inserted": 0, "matched": 0, "modified": 0, "writes": 0,
               "pending": 0, "removed": 0, "outside_filter": 0, "write_errors": 0,
-              "final_records": 0, "staged_candidates": 0, "dry_run_candidates": 0}
+              "final_records": 0, "staged_candidates": 0, "dry_run_candidates": 0,
+              "sync_pending": 0, "classified_saved": 0}
     errors: list[dict[str, str]] = []
-    staged_payloads: list[dict[str, Any]] = []
-    written_listing_ids: list[str] = []
+    discovered_ids: set[str] = set()
+    final_persistable_ids: set[str] = set()
+    counts_lock = threading.RLock()
+    journal_lock = threading.Lock()
+    summary: dict[str, Any] = {}
 
     detail_done = 0
     classification_counts: dict[str, int] = {}
@@ -96,40 +102,157 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         if progress_callback:
             progress_callback(event)
 
+    def increment_count(key: str, amount: int = 1) -> int:
+        with counts_lock:
+            counts[key] = int(counts.get(key) or 0) + amount
+            return counts[key]
+
+    outbox_dir = out / "mongo_outbox"
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+    outbox_path = outbox_dir / f"{batch}.jsonl"
+    prior_outbox_recovery = ({"files_seen": 0, "operations_acknowledged": 0,
+                              "publications_pending": 0, "technical_errors": 0}
+                             if dry_run else recover_outbox_directory(outbox_dir, config, exclude=outbox_path))
+
+    def outbox_progress(snapshot: dict[str, Any]) -> None:
+        with counts_lock:
+            counts["writes"] = int(snapshot.get("mongo_saved") or 0)
+            counts["classified_saved"] = int(snapshot.get("mongo_classified_saved") or 0)
+            counts["inserted"] = int(snapshot.get("mongo_inserted") or 0)
+            counts["matched"] = int(snapshot.get("mongo_matched") or 0)
+            counts["modified"] = int(snapshot.get("mongo_modified") or 0)
+            counts["sync_pending"] = int(snapshot.get("sync_pending") or 0)
+            counts["write_errors"] = int(snapshot.get("technical_errors") or 0)
+        progress({
+            "phase": "persistence", "stage": "storage",
+            "mongo_connected": snapshot.get("mongo_connected"),
+            "mongo_saved": snapshot.get("mongo_saved", 0),
+            "mongo_classified_saved": snapshot.get("mongo_classified_saved", 0),
+            "mongo_inserted": snapshot.get("mongo_inserted", 0),
+            "mongo_matched": snapshot.get("mongo_matched", 0),
+            "mongo_modified": snapshot.get("mongo_modified", 0),
+            "sync_pending": snapshot.get("sync_pending", 0),
+            "sync_pending_operations": snapshot.get("sync_pending_operations", 0),
+            "technical_errors": snapshot.get("technical_errors", 0),
+            "last_persistence_error_code": snapshot.get("last_persistence_error_code", ""),
+        })
+
+    outbox = PersistentMongoOutbox(
+        outbox_path, config, enabled=not dry_run,
+        on_change=outbox_progress, start_worker=not dry_run,
+        store_factory=MongoStore,
+    )
+
+    def discovered_listing(record: dict[str, Any]) -> None:
+        listing_id = str(record.get("listing_id") or MongoStore._listing_id_from_url(
+            str(record.get("url") or "")
+        ) or "")
+        if not listing_id:
+            raise ValueError("yapo_discovered_listing_without_id")
+        with counts_lock:
+            discovered_ids.add(listing_id)
+        if not dry_run:
+            outbox.enqueue("discovered", {**record, "listing_id": listing_id, "batch_id": batch})
+        else:
+            # Dry runs remain offline with respect to Mongo but still fsync
+            # discovery evidence before the crawler requests another page.
+            path = out / f"yapo_operational_{batch}_discovered.jsonl"
+            line = (json.dumps({"phase": "discovered", "record": record},
+                               ensure_ascii=False, default=str) + "\n").encode("utf-8")
+            with path.open("ab") as handle:
+                handle.write(line)
+                handle.flush()
+                import os
+                os.fsync(handle.fileno())
+
     def checkpoint(record: dict[str, Any], phase: str) -> None:
         nonlocal detail_done
         # Persist local recovery evidence before touching Mongo. Do not write
         # preliminary classification: the batch correlation is not finished.
-        with journal.open("a", encoding="utf-8") as handle:
-            event = {"phase": phase, "record": record}
-            if record.get("listing_id_corrected_from_url"):
-                event["supersedes_listing_id"] = str(record.get("listing_id_original") or "")
-            handle.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+        line = json.dumps({"phase": phase, "record": record,
+                           **({"supersedes_listing_id": str(record.get("listing_id_original") or "")}
+                              if record.get("listing_id_corrected_from_url") else {})},
+                          ensure_ascii=False, default=str) + "\n"
+        with journal_lock:
+            with journal.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+                import os
+                os.fsync(handle.fileno())
         if phase != "final":
-            detail_done += 1
-            progress({"phase": "processing", "stage": "details", "done": detail_done,
+            with counts_lock:
+                detail_done += 1
+                completed_details = detail_done
+            if not dry_run and record.get("html_validation_status") == "OK":
+                outbox.enqueue("progress", {**record, "batch_id": batch}, phase="extracted")
+            progress({"phase": "processing", "stage": "details", "done": completed_details,
+                      "downloaded": completed_details,
                       "total": summary.get("records_selected_for_processing", 0)})
             return
-        counts["final_records"] += 1
         state = (record.get("classification") or {}).get("state") or "PENDIENTE"
-        classification_counts[state] = classification_counts.get(state, 0) + 1
-        progress({"stage": "classification", "classification_done": counts["final_records"], "classes": dict(classification_counts)})
+        with counts_lock:
+            counts["final_records"] += 1
+            classification_counts[state] = classification_counts.get(state, 0) + 1
+            completed_classifications = counts["final_records"]
+            class_snapshot = dict(classification_counts)
+        progress({"stage": "classification", "classification_done": completed_classifications,
+                  "classified": completed_classifications, "classes": class_snapshot})
         classification = record.get("classification") or {}
+        listing_id = str(record.get("listing_id") or MongoStore._listing_id_from_url(
+            str(record.get("url") or "")
+        ) or "")
+        validation_status = str(record.get("html_validation_status") or "")
+        availability_status = str(record.get("availability_status") or "")
+        availability_verified = bool(
+            (availability_status == "ACTIVO" and record.get("availability_checked_at"))
+            or (availability_status == "DESACTIVADO" and validation_status == "LISTING_REMOVED")
+        )
+        if not dry_run and listing_id:
+            if (validation_status in {"OK", "LISTING_REMOVED"} and state != "PENDIENTE"
+                    and not record.get("needs_rescrape") and availability_verified):
+                payload = dict(record)
+                payload.update({
+                    "listing_id": listing_id,
+                    "batch_id": batch,
+                    "processing_state": "AD_REMOVED" if state == "AD_REMOVED" else "CLASSIFIED",
+                    "operational_batch_incomplete": True,
+                    "classified_at": str(record.get("classified_at") or datetime.now(timezone.utc).isoformat()),
+                    "operational_collection_hold": True,
+                    "manual_review_required": True,
+                    "assignment_ready": False,
+                    "exclude_from_assignment": True,
+                })
+                payload.pop("mongo_write_executed", None)
+                payload.pop("mongo_persisted_at", None)
+                payload.pop("mongo_persistence_state", None)
+                outbox.enqueue("upsert", payload)
+                with counts_lock:
+                    final_persistable_ids.add(listing_id)
+            else:
+                outbox.enqueue("pending", {
+                    "listing_id": listing_id, "url": str(record.get("url") or ""),
+                    "batch_id": batch,
+                    "last_processing_error_code": (
+                        "DETAIL_NOT_VERIFIED" if validation_status != "OK"
+                        else "AVAILABILITY_NOT_VERIFIED" if not availability_verified
+                        else "CLASSIFICATION_MISSING"
+                    ),
+                })
         if classification.get("state") == "AD_REMOVED" or record.get("scrape_stage") == "ad_removed":
             if record.get("html_validation_status") == "LISTING_REMOVED" and not record.get("needs_rescrape"):
-                counts["removed"] += 1
+                increment_count("removed")
             else:
-                counts["pending"] += 1
+                increment_count("pending")
             return
         if record.get("html_validation_status") != "OK" or record.get("needs_rescrape"):
-            counts["pending"] += 1
+            increment_count("pending")
             return
         filter_status = str(record.get("filter_status") or "")
         if filter_status == "FUERA_DE_FILTRO":
-            counts["outside_filter"] += 1
+            increment_count("outside_filter")
             return
         if filter_status != "PASA":
-            counts["pending"] += 1
+            increment_count("pending")
             return
         payload = dict(record)
         # Storage is separate from distribution: new records remain held
@@ -143,10 +266,9 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
         from copy import deepcopy
         store._sanitize_payload(deepcopy(payload))  # validate proposed Mongo document without altering raw staging
         store._yapo_identity_query(payload)
-        staged_payloads.append(payload)
-        counts["staged_candidates"] += 1
+        increment_count("staged_candidates")
         if dry_run:
-            counts["dry_run_candidates"] += 1
+            increment_count("dry_run_candidates")
 
     # V13 intentionally disables API and cache adjudication, including legacy
     # UI flags. Operational search must not incur IA charges.
@@ -170,6 +292,7 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             search, config, include_existing=True, prioritize_new_with_control=False,
             balance_page_depth=False, verify_current_availability=True,
             fresh_detail_only=True, record_callback=checkpoint,
+            discovery_callback=discovered_listing,
             should_stop=(lambda: stop_file is not None and stop_file.exists()),
             operational_priority=True, adjudicator=adjudicator,
             download_workers=workers,
@@ -253,72 +376,58 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             "incomplete_batch_verified_records_only" if partial_write_allowed
             else "incomplete_or_unverified_batch_no_writes"
         )
-    progress({"stage": "storage", "storage_total": len(staged_payloads) if not dry_run else 0, "writes": 0, "inserted": 0, "matched": 0})
-    if (ready_for_persistence or partial_write_allowed) and not dry_run:
-        for payload in staged_payloads:
-            try:
-                if not ready_for_persistence and not (
-                    payload.get("availability_status") == "ACTIVO"
-                    and payload.get("availability_checked_at")
-                    and payload.get("classification", {}).get("state") in {
-                        "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
-                    }
-                    and str(payload.get("listing_id") or "").isdigit()
-                    and payload.get("title")
-                    and payload.get("description")
-                    and payload.get("comuna")
-                    and payload.get("html_path")
-                    and payload.get("quality_score") is not None
-                    and float(payload["quality_score"]) >= 75
-                ):
-                    counts["partial_rejected"] = counts.get("partial_rejected", 0) + 1
-                    continue
-                payload["mongo_write_executed"] = True
-                payload["operational_batch_incomplete"] = not ready_for_persistence
-                result = store.upsert_listing(payload)
-                with journal.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps({"phase": "persisted", "listing_id": payload.get("listing_id"),
-                                             "partial_batch": not ready_for_persistence}, ensure_ascii=False) + "\n")
-                counts["writes"] += 1
-                counts["inserted"] += int(result.get("upserted_id") is not None)
-                counts["matched"] += int(result.get("matched_count") or 0)
-                counts["modified"] += int(result.get("modified_count") or 0)
-                written_listing_ids.append(str(payload.get("listing_id") or ""))
-                progress({
-                    "phase": "persistence", "stage": "storage",
-                    "mongo_saved": counts["writes"], "writes": counts["writes"],
-                    "mongo_inserted": counts["inserted"], "inserted": counts["inserted"],
-                    "mongo_matched": counts["matched"], "matched": counts["matched"],
-                    "mongo_modified": counts["modified"], "modified": counts["modified"],
-                    "processed": counts["final_records"], "total": expected,
-                    "errors": len(summary.get("errors_or_blocks") or []) + counts["write_errors"],
-                })
-            except Exception as exc:
-                counts["write_errors"] += 1
-                errors.append({"listing_id": str(payload.get("listing_id") or ""), "error_type": type(exc).__name__})
-                break
+    outbox_snapshot = outbox.snapshot()
+    if not dry_run:
+        outbox.wait_until_idle(timeout=60.0)
+        outbox_snapshot = outbox.snapshot()
+    counts["writes"] = int(outbox_snapshot.get("mongo_saved") or 0)
+    counts["classified_saved"] = int(outbox_snapshot.get("mongo_classified_saved") or 0)
+    counts["inserted"] = int(outbox_snapshot.get("mongo_inserted") or 0)
+    counts["matched"] = int(outbox_snapshot.get("mongo_matched") or 0)
+    counts["modified"] = int(outbox_snapshot.get("mongo_modified") or 0)
+    counts["sync_pending"] = int(outbox_snapshot.get("sync_pending") or 0)
+    counts["write_errors"] = int(outbox_snapshot.get("technical_errors") or 0)
+    summary["outbox_recovery"] = prior_outbox_recovery
+    summary["mongo_outbox"] = {key: value for key, value in outbox_snapshot.items()
+                               if key != "last_persistence_error_code"}
+    summary["mongo_outbox"]["path"] = str(outbox_path)
+
+    batch_completion: dict[str, Any] = {"status": "not_applicable_dry_run" if dry_run else "incomplete"}
+    if (not dry_run and ready_for_persistence
+            and len(final_persistable_ids) == expected
+            and not outbox_snapshot.get("sync_pending_operations")):
+        try:
+            completion_result = store.mark_batch_complete(sorted(final_persistable_ids), batch_id=batch)
+            batch_completion = {"status": "confirmed" if completion_result.get("matched_count") == expected else "mismatch",
+                                "matched": int(completion_result.get("matched_count") or 0),
+                                "expected": expected}
+        except Exception as exc:
+            batch_completion = {"status": "write_error", "error_type": type(exc).__name__,
+                                "expected": expected}
+    summary["batch_completion_marker"] = batch_completion
 
     reconciliation = {
         "status": "not_applicable_dry_run" if dry_run else "not_applicable_no_writes",
-        "requested": 0, "confirmed": 0, "missing": 0, "duplicate_write_ids": 0,
+        "requested": 0, "confirmed": 0, "missing": 0,
+        "acknowledged_classified": 0, "readback_confirmed": 0,
     }
-    if not dry_run and written_listing_ids:
-        unique_written_ids = sorted(set(written_listing_ids))
-        reconciliation.update({
-            "requested": len(unique_written_ids),
-            "duplicate_write_ids": len(written_listing_ids) - len(unique_written_ids),
-        })
+    if not dry_run:
+        expected_ids = set(final_persistable_ids)
+        acknowledged_ids = outbox.acknowledged_listing_ids(kind="upsert")
+        reconciliation["requested"] = len(expected_ids)
+        reconciliation["acknowledged_classified"] = len(expected_ids & acknowledged_ids)
         try:
-            persisted_ids = {str(value) for value in store.existing_listing_ids(unique_written_ids)}
-            reconciliation["confirmed"] = len(set(unique_written_ids) & persisted_ids)
-            reconciliation["missing"] = len(set(unique_written_ids) - persisted_ids)
-            expected_rows = [row for row in staged_payloads if str(row.get("listing_id") or "") in persisted_ids]
-            classification_check = store.verify_operational_readback(expected_rows)
-            reconciliation["classification"] = classification_check
-            reconciliation["status"] = (
-                "confirmed" if reconciliation["missing"] == 0 and classification_check["status"] == "confirmed"
-                else "mismatch"
-            )
+            readback_ids = set(store.existing_listing_ids(sorted(expected_ids))) if expected_ids else set()
+            confirmed_ids = expected_ids & acknowledged_ids & readback_ids
+            reconciliation["readback_confirmed"] = len(expected_ids & readback_ids)
+            reconciliation["confirmed"] = len(confirmed_ids)
+            reconciliation["missing"] = len(expected_ids - confirmed_ids)
+            if reconciliation["missing"] == 0 and not outbox_snapshot.get("sync_pending_operations"):
+                reconciliation["status"] = "confirmed"
+            elif outbox_snapshot.get("mongo_connected") is False:
+                reconciliation["status"] = "pending_sync"
+            else:
+                reconciliation["status"] = "mismatch"
         except Exception as exc:
             reconciliation["status"] = "readback_error"
             reconciliation["error_type"] = type(exc).__name__
@@ -344,12 +453,13 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
             pass
     summary["checkpoint_path"] = str(journal)
     reconciliation_complete = bool(
-        dry_run or not counts["writes"] or reconciliation.get("status") == "confirmed"
+        dry_run or (reconciliation.get("status") == "confirmed"
+                    and (not ready_for_persistence or batch_completion.get("status") == "confirmed"))
     )
     summary["operational_complete"] = bool(
         ready_for_persistence and not counts["write_errors"]
         and reconciliation_complete
-        and (dry_run or counts["writes"] + counts["removed"] + counts["outside_filter"] == expected)
+        and (dry_run or len(final_persistable_ids) == expected)
     )
     path = out / f"yapo_operational_{batch}_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -368,6 +478,7 @@ def run_operational_search(search: SearchConfig, config: AppConfig, *, dry_run: 
               "pending": counts["pending"] + counts["unaccounted"],
               "outside": counts["outside_filter"], "removed": counts["removed"],
               "classes": classification_counts, "dry_run": dry_run})
+    outbox.close(drain_timeout=0)
     return summary
 
 

@@ -1021,6 +1021,7 @@ def run_search(
     additional_existing_ids: set[str] | None = None,
     additional_existing_urls: set[str] | None = None,
     record_callback: Callable[[dict[str, Any], str], None] | None = None,
+    discovery_callback: Callable[[dict[str, Any]], None] | None = None,
     include_existing: bool = False,
     prioritize_new_with_control: bool = False,
     historical_control_limit: int = 0,
@@ -1235,6 +1236,9 @@ def run_search(
         discovered = [dict(row) for row in recovered_records if isinstance(row, dict)]
         if len(discovered) != len(recovered_records) or not discovered:
             raise ValueError("checkpoint_discovery_records_invalid")
+        if discovery_callback is not None:
+            for row in discovered:
+                discovery_callback(row)
         discovery_report.update({
             "pages": list(recovered_pages),
             "pagination_complete": True,
@@ -1268,6 +1272,7 @@ def run_search(
                 request_controller=active_request_controller,
                 page_filter_validator=_page_validator(search),
                 progress_callback=progress_callback,
+                discovery_callback=discovery_callback,
                 should_stop=should_stop,
             )
         except Exception as exc:

@@ -116,7 +116,8 @@ function render(s){
   let rate=active&&s.stage==="details"&&s.stage_elapsed>=10&&done>=3?done/s.stage_elapsed:0;
   show("speed",rate?(rate*60).toFixed(1):"—");
   show("eta",rate&&total>done?duration((total-done)/rate):"—");
-  for(const key of ["pages","found","done","writes","inserted","matched","proxy_requests","deepseek_calls"])show(key,fmt(s[key]));
+  for(const key of ["pages","found","done","downloaded","classified","writes","sync_pending","removed","technical_errors","inserted","matched","proxy_requests","deepseek_calls"])show(key,fmt(s[key]));
+  show("mongo_status",s.mongo_connected===true?"Conectado":s.mongo_connected===false?"Sin conexión":"Sin verificar");
   show("deepseek_usage","USD "+Number(s.deepseek_actual_cost_usd||0).toFixed(4)+" · "+fmt((s.deepseek_prompt_tokens||0)+(s.deepseek_completion_tokens||0)+(s.deepseek_cached_prompt_tokens||0)+(s.deepseek_cached_completion_tokens||0))+" tokens");
   show("pending",s.pending===undefined?"—":fmt(s.pending));
   if(s.total!==undefined)show("done",fmt(s.done)+" / "+fmt(s.total));

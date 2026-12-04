@@ -910,7 +910,7 @@ def test_visit_dispatch_reserves_one_attempt_and_never_credits_human(monkeypatch
     args = dict(lead_id=ID, cycle_id=CYCLE, owner_id=OWNER, session_id="123",
                 pending_message_id="2", now=now)
     assert mod.maybe_send(db, **args) == result
-    assert mod.maybe_send(db, **args) in ("duplicate", "session_busy", "not_candidate")
+    assert mod.maybe_send(db, **{**args, "now": datetime.now(timezone.utc)}) in ("duplicate", "session_busy", "not_candidate")
     dispatch.assert_called_once()
     row = db[mod.OUTBOX].find_one({})
     assert row["mode"] == mod.MODE and row["state"] == result

@@ -377,6 +377,11 @@ def _message_for(lead: dict, executive_name: str, *, assigned_at: datetime | Non
         return generic
     subject = _property_reference(lead)
     opening = f"Te escribo por {subject}. " if subject else "Te escribo por tu consulta inmobiliaria. "
+    from .visit_handoff_context import visit_context, data_question
+    context = visit_context(lead, now=now)
+    question = data_question(context)
+    if context["active"] and not context["blocked"] and not context["review"] and question:
+        return heading + opening + "Entiendo que quieres coordinar una visita. " + question + " Estoy verificando la disponibilidad de la propiedad."
     if "visita" in topics:
         visit = (
             "Entiendo que ya nos propusiste un horario para la visita"

@@ -921,3 +921,10 @@ def test_visit_dispatch_reserves_one_attempt_and_never_credits_human(monkeypatch
         assert sent[0]["actor_type"] == "automation" and sent[0]["automatic"] is True
     if result == "delivery_unknown":
         assert db[mod.SESSION_GUARD].find_one({"_id": "123"})["state"] == "paused"
+
+
+def test_office_guard_recognizes_actual_visit_language_and_full_schedule():
+    from chatbot.conversation_policy import is_explicit_visit_intent, extract_visit_preference
+    assert is_explicit_visit_intent("Hola buenas tardes, cuándo se puede ir a ver el departamento?")
+    assert not is_explicit_visit_intent("¿Cuánto son los gastos comunes?")
+    assert extract_visit_preference("Me acomoda de lunes a viernes a cualquier horario", visit_context=True) == "lunes a viernes, cualquier horario"

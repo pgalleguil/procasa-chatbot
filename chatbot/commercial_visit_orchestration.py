@@ -171,19 +171,26 @@ def request_owner(db, case, prop, info, *, now, post=None):
     token = uuid4().hex
     # Never recycle a lock for an unknown delivery. Release only after a
     # definitive answer or a recorded review by the responsible executive.
-    try:
-        db[OWNER_GUARD].insert_one({"_id": guard, "token": token, "key": key, "state": "open", "at": now})
-    except DuplicateKeyError:
-        return "owner_busy"
+    previous = db[OWNER_GUARD].find_one({"_id": guard})
+    if previous:
+        changed = db[OWNER_GUARD].update_one({"_id": guard, "state": "idle", "opted_out": {"$ne": True}},
+            {"$set": {"token": token, "key": key, "state": "open", "at": now}})
+        if changed.modified_count != 1:
+            return "owner_busy"
+    else:
+        try:
+            db[OWNER_GUARD].insert_one({"_id": guard, "token": token, "key": key, "state": "open", "at": now})
+        except DuplicateKeyError:
+            return "owner_busy"
     if not reserve_owner_check(db, key=key, code=prop["code"], operation=prop["operation"],
             owner_identity=prop["identity"], session_id=case["session_id"], now=now, single_question=True):
-        db[OWNER_GUARD].delete_one({"_id": guard, "token": token})
+        db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
         return "already_requested"
     record = db[AVAILABILITY].find_one({"_id": key})
     revision = record["revision"]
     db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
         {"$set": {"owner_guard": guard, "guard_token": token, "case_id": case["_id"],
-                   "terms_key": prop["terms_key"]}})
+                   "terms_key": prop["terms_key"], "requires_exact_reply": bool(previous)}})
     message = owner_availability_message(property_code=prop["code"], operation=prop["operation"],
         name=prop["name"], recheck=record.get("recheck") is True)
     throttle_outgoing_message_sync()
@@ -191,7 +198,7 @@ def request_owner(db, case, prop, info, *, now, post=None):
     if not latest or latest[3]["key"] != key or latest[3]["terms_key"] != prop["terms_key"]:
         db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
             {"$set": {"status": "failed", "reason": "superseded"}})
-        db[OWNER_GUARD].delete_one({"_id": guard, "token": token})
+        db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
         return "superseded"
     state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
     if state == "accepted":
@@ -203,7 +210,7 @@ def request_owner(db, case, prop, info, *, now, post=None):
     else:
         db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
             {"$set": {"status": "failed", "reason": reason}})
-        db[OWNER_GUARD].delete_one({"_id": guard, "token": token})
+        db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
     return state
 
 
@@ -231,11 +238,18 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
     """Persist only classified evidence, not the owner's private conversation."""
     now = now or datetime.now(timezone.utc)
     row = owner_request_for_peer(db, session, phone, now)
-    if not row or parsed.get("from_me") or parsed.get("timestamp_source") != "provider":
+    if not row or parsed.get("timestamp_source") != "provider":
         return False
     stamp = utc(parsed.get("timestamp"))
     if not stamp or not utc(row["sent_at"]) <= stamp <= now or not parsed.get("provider_message_id"):
         return False
+    if parsed.get("from_me"):
+        # An executive may have asked a different question in this chat.
+        # Require an explicit reply reference before accepting a short answer.
+        if str(parsed["provider_message_id"]) != str(row["request_provider_id"]):
+            db[AVAILABILITY].update_one({"_id": row["_id"], "revision": row["revision"], "status": "sent"},
+                {"$set": {"requires_exact_reply": True}})
+        return True
     # A repeat inquiry may be answered in reference to an older message;
     # require explicit property link or provider reply identity on rechecks.
     text = parsed["content"]
@@ -247,14 +261,14 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
         unique_open_request=True, operation=row["operation"],
         single_question=row.get("single_question") is True,
         clarification_sent=row.get("clarification_reserved") is True)
-    if row.get("recheck") and not exact and action["action"] == "RECORD_VERIFIED_RESPONSE":
+    if (row.get("recheck") or row.get("requires_exact_reply")) and not exact and (action["action"] == "RECORD_VERIFIED_RESPONSE" or action["status"] == "price_changed"):
         action = {"status": "review", "action": "MANUAL_REVIEW"}
     scope = dict(key=row["_id"], revision=row["revision"], owner_identity=row["owner_identity"],
         session_id=row["session_id"], request_provider_id=row["request_provider_id"])
     if action["action"] == "RECORD_VERIFIED_RESPONSE" or action["status"] == "price_changed":
         if record_owner_response(db, **scope, evidence_provider_id=parsed["provider_message_id"],
                 status=action["status"], now=now):
-            db[OWNER_GUARD].delete_one({"_id": row["owner_guard"], "token": row["guard_token"]})
+            db[OWNER_GUARD].update_one({"_id": row["owner_guard"], "token": row["guard_token"], "state": "open"}, {"$set": {"state": "idle"}})
     elif action["action"] == "SUPPRESS_OWNER_CONTACT":
         db[OWNER_GUARD].update_one({"_id": row["owner_guard"], "token": row["guard_token"]},
             {"$set": {"opted_out": True, "state": "suppressed"}})

@@ -51,9 +51,22 @@ def resolve_document_sender(db, document, username):
         raise HTTPException(403, "Solo el creador o un supervisor autorizado puede enviar este documento.")
     if document.get("status") in ("sent", "opened", "otp_requested", "otp_verified", "signed", "accepted") and actor.get("rol") not in ("admin", "supervisor"):
         raise HTTPException(403, "Solo supervisor/admin puede reenviar un documento ya enviado.")
+    return resolve_document_owner_session(db, document)
+
+
+def resolve_document_owner_session(db, document):
+    """Server-side routing for an existing document, never a public request actor."""
+    creator = document.get("created_by")
+    if not creator or document.get("status") == "deleted":
+        raise HTTPException(409, "Documento sin creador válido.")
     owner = db["usuarios"].find_one({"username": creator, "is_active": True, "rol": "agente"})
     if not owner:
         raise HTTPException(409, "El creador no tiene una cuenta de ejecutivo activa para este envío.")
+    invitation = document.get("whatsapp_invitation") or {}
+    if (invitation.get("transport") == "executive_wasender_api"
+            and invitation.get("sender_user_id")
+            and str(invitation["sender_user_id"]) != str(owner["_id"])):
+        raise HTTPException(409, "El creador no coincide con el emisor registrado.")
     sid = str((owner.get("wasender") or {}).get("session_id") or "")
     if not sid:
         raise OfficeDocumentFallback("session_not_linked")
@@ -295,3 +308,116 @@ async def send_document_invitation(adb, *, collection, document, username, phone
     if state == "delivery_unknown":
         raise HTTPException(502, "Envío no confirmado. Verifique el chat antes de reenviar; no se realizará otro envío automático.")
     raise HTTPException(502, "WhatsApp rechazó el envío o la contingencia no está disponible. Revise la incidencia.")
+
+
+def send_document_lifecycle(db, collection, document_id, phone, message, kind, *, generation=None):
+    """Route commercial OTP/confirmation to the document creator, with durable claims.
+
+    No OTP plaintext is written to message audit. Unknown sends are not retried
+    automatically, and office is considered only for definite sender failures.
+    A new explicit OTP request has its own generation.
+    """
+    from chatbot.whatsapp_client import throttle_outgoing_message_sync
+
+    if collection not in ("visitas", "contracts") or kind not in ("otp", "confirmation"):
+        raise ValueError("invalid_document_lifecycle")
+    docs = db[collection]
+    doc = docs.find_one({"_id": document_id})
+    if not doc or doc.get("pilot_test") or document_recipient(doc.get("phone")) != document_recipient(phone):
+        raise HTTPException(409, "Destinatario o documento no válido.")
+    recipient = document_recipient(phone)
+    slot = "whatsapp_lifecycle." + kind
+    guard = {"_id": document_id, "created_by": doc.get("created_by"), "phone": doc["phone"]}
+    claim = dict(guard)
+    if kind == "otp":
+        if generation is None:
+            raise ValueError("missing_otp_generation")
+        claim.update({
+            "status": "otp_requested",
+            "security.last_otp_request": generation,
+            "security.otp_expiry": {"$gt": datetime.now(timezone.utc)},
+            "security.token_used": {"$ne": True},
+            slot + ".generation": {"$ne": generation},
+        })
+    else:
+        claim.update({
+            "status": "signed",
+            "notifications.whatsapp_sent_at": None,
+            slot + ".state": {"$nin": ["sending", "accepted", "delivery_unknown"]},
+        })
+        # Both document modules mark accepted signatures as signed.
+    attempt = uuid4().hex
+    if docs.update_one(claim, {"$set": {slot: {
+        "attempt_id": attempt, "generation": generation, "state": "sending",
+        "started_at": datetime.now(timezone.utc),
+    }}}).modified_count != 1:
+        return "not_claimed"
+    guard[slot + ".attempt_id"] = attempt
+    if kind == "otp":
+        guard["security.last_otp_request"] = generation
+    session = None
+    transport = "executive_wasender_api"
+    fallback = None
+    state, pid, reason = "rejected", None, "sender_unavailable"
+    try:
+        try:
+            session = resolve_document_owner_session(db, doc)
+        except OfficeDocumentFallback as exc:
+            fallback = exc.reason
+        if fallback:
+            transport = "office_wasender_api"
+            session = office_session(db)
+        if session:
+            throttle_outgoing_message_sync()
+            # Do not deliver superseded/expired OTPs or deleted documents.
+            active = dict(guard)
+            if kind == "otp":
+                active.update({"status": "otp_requested", "security.otp_expiry": {"$gt": datetime.now(timezone.utc)}})
+            else:
+                active["status"] = "signed"
+            if not docs.find_one(active, {"_id": 1}):
+                return "superseded"
+            state, pid, reason = dispatch_document(session, recipient, message)
+            if state == "rejected" and reason in OFFICE_RETRY_REASONS and not fallback:
+                fallback = reason
+                transport = "office_wasender_api"
+                docs.update_one(guard, {"$set": {slot + ".executive_rejection": reason,
+                                                 slot + ".fallback_reason": fallback}})
+                session = office_session(db)
+                if session:
+                    throttle_outgoing_message_sync()
+                    if not docs.find_one(active, {"_id": 1}):
+                        return "superseded"
+                    state, pid, reason = dispatch_document(session, recipient, message)
+                else:
+                    state, pid, reason = "rejected", None, "office_unavailable"
+        elif fallback:
+            reason = "office_unavailable"
+    except HTTPException:
+        state, pid, reason = "rejected", None, "sender_authorization_failed"
+    except Exception:
+        # Unknown outcome: never retry from another number.
+        state, pid, reason = "delivery_unknown", None, "lifecycle_exception"
+    finished = datetime.now(timezone.utc)
+    record = {
+        "state": state, "finished_at": finished, "transport": transport,
+        "fallback_reason": fallback, "reason": reason, "provider_message_id": pid,
+        "sender_user_id": session["user_id"] if session else None,
+        "sender_session_id": session["session_id"] if session else None,
+    }
+    fields = {slot + "." + key: value for key, value in record.items()}
+    audit = {**record, "phone": recipient, "attempt_id": attempt,
+             "timestamp_utc": finished, "source": transport}
+    if state == "accepted":
+        audit.update({"message_type": kind + "_sent",
+                      "message_content": "Código de verificación enviado (contenido protegido)" if kind == "otp" else message})
+        if kind == "confirmation":
+            fields["notifications.whatsapp_sent_at"] = finished
+        docs.update_one(guard, {"$set": fields, "$push": {"messages": audit}})
+    else:
+        audit.update({"action": kind + "_delivery_" + state, "server_timestamp": finished.isoformat()})
+        docs.update_one(guard, {"$set": fields, "$push": {"timeline": audit}})
+    if state != "accepted" or fallback:
+        logger.warning("DOCUMENT_LIFECYCLE collection=%s document=%s kind=%s state=%s fallback=%s reason=%s",
+                       collection, document_id, kind, state, fallback, reason)
+    return state

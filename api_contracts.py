@@ -20,7 +20,6 @@ from pathlib import Path
 from config import Config
 from starlette.concurrency import run_in_threadpool
 from chatbot.constants import CHILE_TZ
-from chatbot.whatsapp_client import send_whatsapp_message
 
 from services.security_contracts import SecurityContracts
 from services.pdf_generator_contracts import PDFGenerator
@@ -49,29 +48,6 @@ def check_rate_limit(ip: str, limit_dict: dict, max_requests: int, window_second
         if len(limit_dict[ip]) >= max_requests:
             raise HTTPException(status_code=429, detail="Demasiadas solicitudes. Intente nuevamente en unos minutos.")
         limit_dict[ip].append(now)
-
-whatsapp_failures = 0
-whatsapp_breaker_time = 0
-whatsapp_breaker_lock = threading.Lock()
-
-async def send_whatsapp_circuit_breaker(phone: str, message: str):
-    global whatsapp_failures, whatsapp_breaker_time
-    with whatsapp_breaker_lock:
-        if time.time() < whatsapp_breaker_time:
-            logger.error("[CIRCUIT_BREAKER] whatsapp_service_unavailable activado")
-            raise Exception("whatsapp_service_unavailable")
-            
-    try:
-        await send_whatsapp_message(phone, message)
-        with whatsapp_breaker_lock:
-            whatsapp_failures = 0
-    except Exception as e:
-        with whatsapp_breaker_lock:
-            whatsapp_failures += 1
-            if whatsapp_failures >= 5:
-                whatsapp_breaker_time = time.time() + 60
-                logger.error("[CIRCUIT_BREAKER] whatsapp_service_unavailable activado debido a 5 fallos consecutivos")
-        raise e
 
 @contextmanager
 def signature_concurrency():
@@ -1149,23 +1125,14 @@ async def request_otp(token: str, request: Request, background_tasks: Background
 ⏳ Válido por 5 minutos.
 🔒 No compartas este código con nadie."""
     
-    try:
-        await adb["contracts"].update_one(
-            {"contract_code": contract["contract_code"]},
-            {"$push": {"messages": {
-                "phone": contract["phone"],
-                "message_content": mensaje,
-                "message_type": "otp_sent",
-                "timestamp_utc": datetime.now(timezone.utc)
-            }}}
-        )
-    except Exception as e:
-        logger.error(f"[MSG_LOG] Error guardando mensaje OTP: {e}")
-
     # Enviar WhatsApp en background
     async def send_wa_bg_task(phone, msg, c_code):
         try:
-            await send_whatsapp_circuit_breaker(phone, msg)
+            from chatbot.document_executive_delivery import send_document_lifecycle
+            result = await run_in_threadpool(send_document_lifecycle, get_db(), "contracts",
+                                              contract["_id"], phone, msg, "otp", generation=now)
+            if result not in ("accepted", "not_claimed", "superseded"):
+                raise RuntimeError("document_otp_" + result)
         except Exception as e:
             logger.error(f"[OTP_FAILED] Error enviando WhatsApp al {phone}: {e}")
             from chatbot.storage import get_async_db
@@ -1789,28 +1756,10 @@ Tu Convenio de Corretaje fue firmado electrónicamente y registrado de forma seg
 
     if phone and not notifications.get("whatsapp_sent_at"):
         try:
-            loop = asyncio.new_event_loop()
-            try:
-                asyncio.set_event_loop(loop)
-                success = loop.run_until_complete(send_whatsapp_message(phone, mensaje_conf))
-            finally:
-                loop.close()
-                asyncio.set_event_loop(None)
-            if success is False:
-                raise RuntimeError("Confirmación WhatsApp rechazada por proveedor")
-            sent_at = datetime.now(timezone.utc)
-            db["contracts"].update_one(
-                {"contract_code": contract_code},
-                {
-                    "$set": {"notifications.whatsapp_sent_at": sent_at},
-                    "$push": {"messages": {
-                        "phone": phone, "message_content": mensaje_conf,
-                        "message_type": "confirmation_sent", "timestamp_utc": sent_at,
-                    }},
-                },
-            )
+            from chatbot.document_executive_delivery import send_document_lifecycle
+            send_document_lifecycle(db, "contracts", contract["_id"], phone, mensaje_conf, "confirmation")
         except Exception as exc:
-            logger.error("[NOTIFY_BG] WhatsApp error %s: %s", contract_code, exc)
+            logger.error("[NOTIFY_BG] WhatsApp error %s: %s", contract_code, type(exc).__name__)
 
     if client_email and signed_pdf_bytes and not notifications.get("email_sent_at"):
         send_signed_email_task(contract_code, client_email, nombre, signed_pdf_bytes, property_code)

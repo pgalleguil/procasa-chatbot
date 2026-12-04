@@ -1349,18 +1349,19 @@ async def request_otp(token: str, request: Request, background_tasks: Background
 ⏳ Válido por 5 minutos.
 🔒 No compartas este código con nadie."""
     
-    try:
-        await _visit_docs(adb, token=token).update_one(
-            {"visita_code": contract["visita_code"]},
-            {"$push": {"messages": {
-                "phone": contract["phone"],
-                "message_content": "Código de verificación enviado (contenido protegido)" if contract.get("pilot_test") else mensaje,
-                "message_type": "otp_sent",
-                "timestamp_utc": datetime.now(timezone.utc)
-            }}}
-        )
-    except Exception as e:
-        logger.error(f"[MSG_LOG] Error guardando mensaje OTP: {e}")
+    if contract.get("pilot_test"):
+        try:
+            await _visit_docs(adb, token=token).update_one(
+                {"visita_code": contract["visita_code"]},
+                {"$push": {"messages": {
+                    "phone": contract["phone"],
+                    "message_content": "Código de verificación enviado (contenido protegido)" if contract.get("pilot_test") else mensaje,
+                    "message_type": "otp_sent",
+                    "timestamp_utc": datetime.now(timezone.utc)
+                }}}
+            )
+        except Exception as e:
+            logger.error(f"[MSG_LOG] Error guardando mensaje OTP: {e}")
 
     # Enviar WhatsApp en background
     async def send_wa_bg_task(phone, msg, c_code):
@@ -1372,7 +1373,14 @@ async def request_otp(token: str, request: Request, background_tasks: Background
                 if not await _run_blocking(_contact_isolated, get_db(), phone):
                     raise RuntimeError("pilot_recipient_not_isolated")
                 msg = "[PILOTO PROCASA] " + msg
-            await send_whatsapp_circuit_breaker(phone, msg)
+            if contract.get("pilot_test"):
+                await send_whatsapp_circuit_breaker(phone, msg)
+            else:
+                from chatbot.document_executive_delivery import send_document_lifecycle
+                result = await run_in_threadpool(send_document_lifecycle, get_db(), "visitas",
+                                                  contract["_id"], phone, msg, "otp", generation=now)
+                if result not in ("accepted", "not_claimed", "superseded"):
+                    raise RuntimeError("document_otp_" + result)
         except Exception as e:
             logger.error(f"[OTP_FAILED] Error enviando WhatsApp al {phone}: {e}")
             from chatbot.storage import get_async_db
@@ -2033,30 +2041,39 @@ Tu Orden de Visita fue firmada electrónicamente y registrada de forma segura co
 
     if contract.get("pilot_test"):
         mensaje_conf = "[PILOTO PROCASA] Firma técnica completada. Documento de prueba sin obligaciones comerciales."
-    if phone and not notifications.get("whatsapp_sent_at"):
-        try:
-            loop = asyncio.new_event_loop()
+    if contract.get("pilot_test"):
+        if phone and not notifications.get("whatsapp_sent_at"):
             try:
-                asyncio.set_event_loop(loop)
-                success = loop.run_until_complete(send_whatsapp_message(phone, mensaje_conf))
-            finally:
-                loop.close()
-                asyncio.set_event_loop(None)
-            if success is False:
-                raise RuntimeError("Proveedor WhatsApp rechazó confirmación")
-            now = datetime.now(timezone.utc)
-            _visit_docs(db, code=visita_code).update_one(
-                {"visita_code": visita_code},
-                {
-                    "$set": {"notifications.whatsapp_sent_at": now},
-                    "$push": {"messages": {
-                        "phone": phone, "message_content": mensaje_conf,
-                        "message_type": "confirmation_sent", "timestamp_utc": now,
-                    }},
-                },
-            )
-        except Exception as exc:
-            logger.error("[NOTIFY_BG] WhatsApp error %s: %s", visita_code, exc)
+                loop = asyncio.new_event_loop()
+                try:
+                    asyncio.set_event_loop(loop)
+                    success = loop.run_until_complete(send_whatsapp_message(phone, mensaje_conf))
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
+                if success is False:
+                    raise RuntimeError("Proveedor WhatsApp rechazó confirmación")
+                now = datetime.now(timezone.utc)
+                _visit_docs(db, code=visita_code).update_one(
+                    {"visita_code": visita_code},
+                    {
+                        "$set": {"notifications.whatsapp_sent_at": now},
+                        "$push": {"messages": {
+                            "phone": phone, "message_content": mensaje_conf,
+                            "message_type": "confirmation_sent", "timestamp_utc": now,
+                        }},
+                    },
+                )
+            except Exception as exc:
+                logger.error("[NOTIFY_BG] WhatsApp error %s: %s", visita_code, exc)
+
+    else:
+        if phone and not notifications.get("whatsapp_sent_at"):
+            try:
+                from chatbot.document_executive_delivery import send_document_lifecycle
+                send_document_lifecycle(db, "visitas", contract["_id"], phone, mensaje_conf, "confirmation")
+            except Exception as exc:
+                logger.error("[NOTIFY_BG] WhatsApp error %s: %s", visita_code, type(exc).__name__)
 
     if client_email and signed_pdf_bytes and not notifications.get("email_sent_at"):
         send_signed_email_task(visita_code, client_email, nombre, signed_pdf_bytes, property_code)

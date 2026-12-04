@@ -378,11 +378,15 @@ def _message_for(lead: dict, executive_name: str, *, assigned_at: datetime | Non
     subject = _property_reference(lead)
     opening = f"Te escribo por {subject}. " if subject else "Te escribo por tu consulta inmobiliaria. "
     from .visit_handoff_context import visit_context, data_question
+    from .visit_automation_policy import utc
     context = visit_context(lead, now=now)
-    question = data_question(context)
-    if context["active"] and visit_document:
+    evidence_at = utc(context.get("evidence_at"))
+    fresh_visit = bool(context["active"] and context["source"] == "office"
+                       and evidence_at and assigned_at - _CONTEXT_WINDOW <= evidence_at <= assigned_at)
+    question = data_question(context) if fresh_visit else ""
+    if fresh_visit and visit_document:
         return heading + opening + "Entiendo que quieres coordinar una visita. Continuemos con la coordinación de tu orden de visita por aquí."
-    if context["active"] and not context["blocked"] and not context["review"] and question:
+    if fresh_visit and not context["blocked"] and not context["review"] and question:
         return heading + opening + "Entiendo que quieres coordinar una visita. " + question + " Antes de emitirla, necesitamos confirmar que la propiedad sigue disponible."
     if "visita" in topics:
         visit = (

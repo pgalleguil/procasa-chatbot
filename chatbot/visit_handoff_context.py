@@ -3,12 +3,11 @@
 Only current conversation and verified assigned-executive channel are read.
 Do not infer identity from agent text or an ambiguous third-party reference.
 """
-from datetime import timezone
 import re
 
 from .executive_semantics import intent, plain, ambiguous
-from .visit_automation_evidence import client_reply, EMAIL, RUT
-from .visit_automation_policy import client_fields, valid_client_field, utc
+from .visit_automation_evidence import client_reply
+from .visit_automation_policy import client_fields, utc
 
 
 def visit_context(lead, *, session_id=None, now=None):
@@ -63,7 +62,7 @@ def visit_context(lead, *, session_id=None, now=None):
         t = plain(body)
         if actor != "customer":
             previous = body
-            if "?" in body or re.search(r"\b(?:indicame|indiqueme|enviame|envie|necesito|datos|antecedentes)\b", t):
+            if re.search(r"\b(?:indicame|indiqueme|indicar|enviame|enviarme|envie|enviar|necesito|necesitamos|proporcionar|compartir|facilitar|entregar|cual es)\b", t) and not re.search(r"\b(?:si quieres|si desea|si quieres puedes|si prefieres|puedes adelantar)\b", t):
                 for field, label in (("nombre", r"\bnombre(?: completo)?\b"), ("rut", r"\brut\b"), ("email", r"\b(?:correo|email|mail)\b")):
                     if re.search(label, t):
                         requested.add(field)
@@ -84,14 +83,16 @@ def visit_context(lead, *, session_id=None, now=None):
         if flags.get("data_collection_declined") or flags.get("signature_mode") or flags.get("human_takeover"):
             result["blocked"] = True
         if signal == "ASK_VISIT" and not result["blocked"]:
-            result.update(active=True, evidence_id=ref, source=scope)
+            if not result["active"]:
+                result["first_evidence_at"] = ts.isoformat()
+            result.update(active=True, evidence_id=ref, source=scope, evidence_at=ts.isoformat())
         if parsed.get("preference_invalidated"):
             result["schedule_known"] = False
         if parsed.get("preference"):
             result["schedule_known"] = True
         if not ambiguous(body) and re.search(r"\b(?:me acomoda|puedo|tengo disponibilidad)\b", t) and re.search(r"\b(?:de )?lunes a viernes\b", t) and re.search(r"\bcualquier horario\b", t) and not re.search(r"\b(?:no|excepto|menos)\b", t):
             result["schedule_known"] = True
-        if parsed.get("review") and re.search(r"\b(?:mi rut|mi correo|mi nombre|no es mi|de otra persona)\b", t):
+        if parsed.get("review") and re.search(r"\b(?:mi rut|mi correo|mi nombre|no es mi|de otra persona)\b", t) and not parsed["values"]:
             result["review"] = True
         for k, value in parsed["values"].items():
             values[k] = value
@@ -112,3 +113,33 @@ def data_question(context):
         return ""
     joined = " y ".join(missing) if len(missing) <= 2 else ", ".join(missing[:-1]) + " y " + missing[-1]
     return "Para preparar tu orden de visita, ¿me podrías indicar tu " + joined + "?"
+
+
+def matching_visit(db, lead, context):
+    """Reconcile a real non-pilot document with the same lead and property."""
+    if not context.get("active") or not context.get("first_evidence_at"):
+        return None
+    phone = context.get("values", {}).get("phone")
+    if not phone:
+        return None
+    first = utc(context["first_evidence_at"])
+    variants = [phone, phone[1:], phone[3:]]
+    row = db["visitas"].find_one({
+        "property_code": {"$in": [context["property_code"], int(context["property_code"])]},
+        "phone": {"$in": variants}, "pilot_test": {"$ne": True},
+        "status": {"$in": ["created", "sent", "opened", "otp_requested", "otp_verified", "signed"]},
+        "created_at": {"$gte": first},
+    }, {"visita_code": 1, "status": 1, "security.signed_hash": 1,
+         "security.server_hmac": 1, "security.token_used": 1,
+         "whatsapp_invitation.state": 1}, sort=[("created_at", -1)])
+    if not row:
+        return None
+    sec = row.get("security") or {}
+    status = row["status"]
+    if status == "signed":
+        milestone = "ORDEN_FIRMADA" if sec.get("signed_hash") and sec.get("server_hmac") and sec.get("token_used") is True else "ORDEN_FIRMA_POR_VERIFICAR"
+    elif status in ("sent", "opened", "otp_requested", "otp_verified"):
+        milestone = "ORDEN_ENVIADA"
+    else:
+        milestone = "ORDEN_GENERADA"
+    return {"code": row.get("visita_code"), "milestone": milestone}

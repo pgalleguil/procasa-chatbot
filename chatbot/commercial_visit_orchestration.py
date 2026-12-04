@@ -3,6 +3,8 @@
 Only an authenticated new visit request opens a case. Owner chats are never
 copied into leads; only correlated availability evidence is persisted.
 """
+import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import os
@@ -11,24 +13,25 @@ from uuid import uuid4
 
 from pymongo.errors import DuplicateKeyError
 
-from .visit_automation_policy import utc, availability_key, availability_state
+from .visit_automation_policy import utc, availability_key, availability_state, owner_wait_alerts, owner_deadline
 from .visit_automation_store import (AVAILABILITY, reserve_owner_check, mark_owner_sent,
     mark_owner_uncertain, record_owner_response, reserve_owner_clarification,
     reserve_action, finish_action)
-from .visit_automation_messages import owner_availability_message, owner_clarification_message
+from .visit_automation_messages import owner_availability_message, owner_clarification_message, signature_invitation
 from .visit_automation_evidence import owner_reply_action
 from .visit_handoff_context import visit_context, matching_visit
 from .phone_utils import has_real_phone, normalize_phone_strict, phone_identity_variants
 from .property_lookup import PROPERTY_COLLECTION_NAME
 from .crm_executive_outbound import eligible_manual_session, OutboundBlocked
 from .crm_executive_outbound_api import _session_status
-from .document_executive_delivery import dispatch_document
+from .document_executive_delivery import dispatch_document, office_session, send_document_invitation, resolve_document_owner_session
 from .broker_contact_role import broker_evidence
 from .whatsapp_client import throttle_outgoing_message_sync
 
 CASES = "crm_visit_commercial_cases"
 OWNER_GUARD = "crm_visit_owner_contact_guard"
 SESSION_GUARD = "crm_exec_silence_session_guard"
+logger = logging.getLogger(__name__)
 
 
 def cutover():
@@ -162,7 +165,7 @@ def _owner_key(phone):
     return _fingerprint(phone)
 
 
-def request_owner(db, case, prop, info, *, now, post=None):
+def _request_owner(db, case, prop, info, *, now, post=None):
     """One outstanding inquiry globally per owner phone; no blind repeat."""
     key = prop["key"]
     if _session_status(info["session"]) != "connected":
@@ -193,6 +196,8 @@ def request_owner(db, case, prop, info, *, now, post=None):
                    "terms_key": prop["terms_key"], "requires_exact_reply": bool(previous)}})
     message = owner_availability_message(property_code=prop["code"], operation=prop["operation"],
         name=prop["name"], recheck=record.get("recheck") is True)
+    db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
+        {"$set": {"request_content_sha256": sha256(message.encode()).hexdigest()}})
     throttle_outgoing_message_sync()
     latest = current_case(db, case, datetime.now(timezone.utc))
     if not latest or latest[3]["key"] != key or latest[3]["terms_key"] != prop["terms_key"]:
@@ -246,7 +251,9 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
     if parsed.get("from_me"):
         # An executive may have asked a different question in this chat.
         # Require an explicit reply reference before accepting a short answer.
-        if str(parsed["provider_message_id"]) != str(row["request_provider_id"]):
+        if (str(parsed["provider_message_id"]) != str(row["request_provider_id"])
+                and sha256(parsed["content"].encode()).hexdigest() not in
+                {row.get("request_content_sha256"), row.get("clarification_content_sha256")}):
             db[AVAILABILITY].update_one({"_id": row["_id"], "revision": row["revision"], "status": "sent"},
                 {"$set": {"requires_exact_reply": True}})
         return True
@@ -256,7 +263,7 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
     link = f"https://www.procasa.cl/{row['code']}"
     explicit_link = bool(re.search(re.escape(link) + r"(?![0-9])", text))
     quoted = str(parsed.get("quoted_provider_message_id") or "")
-    exact = quoted == str(row["request_provider_id"]) or explicit_link
+    exact = bool(quoted and quoted in {str(row["request_provider_id"]), str(row.get("clarification_provider_id") or "")}) or explicit_link
     action = owner_reply_action(text.replace(link, "").strip(), correlated=True,
         unique_open_request=True, operation=row["operation"],
         single_question=row.get("single_question") is True,
@@ -279,3 +286,249 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
             {"$set": {"reply_action": action["action"], "reply_evidence_id": parsed["provider_message_id"],
                       "reply_observed_at": now}})
     return True
+
+
+def request_owner(db, case, prop, info, *, now, post=None):
+    """Serialize owner sends against the existing automatic executive sender."""
+    token = uuid4().hex
+    sid = case["session_id"]
+    try:
+        db[SESSION_GUARD].insert_one({"_id": sid, "token": token, "state": "sending",
+            "at": now, "mode": "commercial_visit_owner"})
+    except DuplicateKeyError:
+        return "session_busy"
+    uncertain = True
+    try:
+        result = _request_owner(db, case, prop, info, now=now, post=post)
+        uncertain = result == "delivery_unknown"
+        return result
+    finally:
+        if uncertain:
+            db[SESSION_GUARD].update_one({"_id": sid, "token": token},
+                {"$set": {"state": "paused", "reason": "owner_delivery_unknown"}})
+        else:
+            db[SESSION_GUARD].delete_one({"_id": sid, "token": token})
+
+
+def clarify_owner(db, case, prop, info, record, *, now, post=None):
+    """One clarification only for the original inquiry's authenticated sender."""
+    if record.get("case_id") != case["_id"] or record.get("session_id") != case["session_id"]:
+        return
+    if record.get("reply_action") != "CLARIFY_PROPERTY_ONCE" or record.get("clarification_reserved"):
+        return
+    token = uuid4().hex
+    sid = case["session_id"]
+    try:
+        db[SESSION_GUARD].insert_one({"_id": sid, "token": token, "state": "sending",
+            "at": now, "mode": "commercial_visit_clarification"})
+    except DuplicateKeyError:
+        return
+    uncertain = False
+    try:
+        throttle_outgoing_message_sync()
+        fresh_now = datetime.now(timezone.utc)
+        latest = current_case(db, case, fresh_now)
+        if not latest or latest[3]["key"] != prop["key"] or latest[3]["terms_key"] != prop["terms_key"]:
+            return
+        if not reserve_owner_clarification(db, key=record["_id"], revision=record["revision"],
+            owner_identity=prop["identity"], session_id=sid,
+            request_provider_id=record["request_provider_id"], now=fresh_now):
+            return
+        message = owner_clarification_message(property_code=prop["code"], operation=prop["operation"])
+        match = {"_id": record["_id"], "revision": record["revision"], "status": "sent"}
+        db[AVAILABILITY].update_one(match, {"$set": {
+            "clarification_content_sha256": sha256(message.encode()).hexdigest()}})
+        uncertain = True
+        state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
+        db[AVAILABILITY].update_one(match, {"$set": {"clarification_state": state,
+            "clarification_provider_id": pid, "clarification_reason": reason}})
+        uncertain = state == "delivery_unknown"
+    finally:
+        if uncertain:
+            db[SESSION_GUARD].update_one({"_id": sid, "token": token},
+                {"$set": {"state": "paused", "reason": "owner_clarification_unknown"}})
+        else:
+            db[SESSION_GUARD].delete_one({"_id": sid, "token": token})
+
+
+def _finish_case(db, case, state, reason=None, **fields):
+    db[CASES].update_one({"_id": case["_id"], "lease": case["lease"], "state": "pending"},
+        {"$set": {"state": state, "reason": reason, "updated_at": datetime.now(timezone.utc),
+                  **fields}, "$unset": {"lease": "", "lease_until": ""}})
+
+
+def _defer(db, case, reason, **fields):
+    db[CASES].update_one({"_id": case["_id"], "lease": case["lease"], "state": "pending"},
+        {"$set": {"reason": reason, "due_at": datetime.now(timezone.utc)+timedelta(seconds=45),
+                  **fields}, "$unset": {"lease": "", "lease_until": ""}})
+
+
+async def _notify(db, case, *, action, reason, admin=False):
+    """One internal alert per case/action. Never remind an unresponsive owner."""
+    from .executive_session_admin_alerts import _pablo_recipient
+    from bson import ObjectId
+    if admin:
+        recipient = await asyncio.to_thread(_pablo_recipient, db)
+    else:
+        user = await asyncio.to_thread(db["usuarios"].find_one,
+            {"_id": ObjectId(case["owner_id"]), "is_active": True, "rol": "agente"})
+        raw = (user or {}).get("telefono") or (user or {}).get("phone")
+        recipient = normalize_phone_strict(str(raw)) if raw and has_real_phone(str(raw)) else None
+    if not recipient:
+        return
+    key = await asyncio.to_thread(reserve_action, db, case_id=case["_id"], action=action, scope="internal")
+    if not key:
+        return
+    state = "failed"
+    try:
+        session = await asyncio.to_thread(office_session, db)
+        if session:
+            await asyncio.to_thread(throttle_outgoing_message_sync)
+            message = ("PROCASA | VISITA PENDIENTE\n"
+                       f"{reason}\nPropiedad: https://www.procasa.cl/{case['property_code']}\n"
+                       f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{case['lead_id']}")
+            state, pid, _ = await asyncio.to_thread(dispatch_document, session, recipient, message)
+            await asyncio.to_thread(finish_action, db, key=key,
+                status=state if state in ("accepted","delivery_unknown") else "failed", reference=pid)
+            return
+    finally:
+        if state == "failed":
+            await asyncio.to_thread(finish_action, db, key=key, status="failed")
+
+
+def _confirmed(db, prop, now):
+    record = db[AVAILABILITY].find_one({"_id": prop["key"]})
+    if not record or record.get("terms_key") != prop["terms_key"]:
+        return None
+    return record if availability_state(record, key=prop["key"], operation=prop["operation"], now=now) == "available" else None
+
+
+async def issue_order(db, case, current):
+    """Reuse the real document service, without fabricating request identity."""
+    from bson import ObjectId
+    from chatbot.storage import get_async_db
+    import api_visitas
+    lead, ctx, info, prop = current
+    if ctx["missing"] or matching_visit(db, lead, ctx) or not _confirmed(db, prop, datetime.now(timezone.utc)):
+        return "blocked", None
+    actor = await asyncio.to_thread(db["usuarios"].find_one,
+        {"_id": ObjectId(case["owner_id"]), "is_active": True, "rol": "agente"})
+    if not actor or not actor.get("username"):
+        return "blocked", None
+    key = await asyncio.to_thread(reserve_action, db, case_id=case["_id"], action="ISSUE_ORDER", scope="document")
+    if not key:
+        return "existing_attempt", None
+    values = ctx["values"]
+    data = await api_visitas._enrich_with_property_data({
+        "property_code": prop["code"], "cliente_nombre": values["nombre"],
+        "cliente_rut": values["rut"], "email": values["email"], "phone": values["phone"],
+        "origen": "CRM - Visita automática"})
+    if (data.get("_property_found") is not True or data.get("operacion") != prop["operation"]
+            or not all(data.get(k) for k in ("property_comuna", "property_tipo", "precio"))):
+        await asyncio.to_thread(finish_action, db, key=key, status="failed")
+        return "property_terms_review", None
+
+    async def recheck():
+        fresh_now = datetime.now(timezone.utc)
+        latest = await asyncio.to_thread(current_case, db, case, fresh_now)
+        return bool(latest and latest[1]["values"] == values and not latest[1]["missing"]
+                    and latest[3]["key"] == prop["key"] and latest[3]["terms_key"] == prop["terms_key"]
+                    and await asyncio.to_thread(_confirmed, db, latest[3], fresh_now)
+                    and not await asyncio.to_thread(matching_visit, db, latest[0], latest[1]))
+
+    doc = None
+    try:
+        adb = get_async_db()
+        doc = await api_visitas._create_visit_record(data, adb=adb, created_by=actor["username"],
+            user_doc=actor, audit={"source": "visit_automation", "automation_case_id": case["_id"]},
+            automation_id=case["_id"], before_insert=recheck)
+        # Re-read current assignment and confirmed terms immediately before
+        # handing off to the existing signature service.
+        latest = await asyncio.to_thread(current_case, db, case, datetime.now(timezone.utc))
+        if (not latest or latest[1]["values"] != values or latest[3]["key"] != prop["key"]
+                or latest[3]["terms_key"] != prop["terms_key"]
+                or not await asyncio.to_thread(_confirmed, db, latest[3], datetime.now(timezone.utc))):
+            await asyncio.to_thread(finish_action, db, key=key, status="completed", reference=doc["visita_code"])
+            return "created_review", doc["visita_code"]
+        # This is the real existing invitation path; it records creator, token,
+        # provider result and the configured document-specific contingency.
+        token = uuid4().hex
+        message = signature_invitation(name=values["nombre"], property_code=prop["code"],
+            token=token, executive_name=actor["nombre"])
+        await send_document_invitation(adb, collection="visitas", document=doc,
+            username=actor["username"], phone=values["phone"], message=message,
+            token=token, expiry=datetime.now(timezone.utc)+timedelta(hours=api_visitas.DOCUMENT_LINK_VALIDITY_HOURS),
+            action="visita_sent", server_timestamp=api_visitas.SecurityContracts.generate_server_timestamp(),
+            ip=None, ua=None)
+        await asyncio.to_thread(finish_action, db, key=key, status="completed", reference=doc["visita_code"])
+        return "order_sent", doc["visita_code"]
+    except Exception as exc:
+        logger.warning("COMMERCIAL_VISIT issuance_error=%s", type(exc).__name__)
+        await asyncio.to_thread(finish_action, db, key=key, status="delivery_unknown" if doc else "failed",
+                               reference=doc.get("visita_code") if doc else None)
+        return "issuance_review", doc.get("visita_code") if doc else None
+
+
+async def process_due(db, *, limit=3):
+    """Bounded durable commercial queue; no historical scan and no blind retries."""
+    from pymongo import ReturnDocument
+    if not enabled():
+        return []
+    outcomes = []
+    for _ in range(limit):
+        now = datetime.now(timezone.utc)
+        lease = uuid4().hex
+        case = await asyncio.to_thread(db[CASES].find_one_and_update,
+            {"state": "pending", "due_at": {"$lte": now}, "$or": [
+                {"lease": {"$exists": False}}, {"lease_until": {"$lte": now}}]},
+            {"$set": {"lease": lease, "lease_until": now+timedelta(minutes=10)}},
+            sort=[("due_at", 1)], return_document=ReturnDocument.AFTER)
+        if not case:
+            break
+        try:
+            current = await asyncio.to_thread(current_case, db, case, now)
+            if not current:
+                await asyncio.to_thread(_finish_case, db, case, "manual_review", "assignment_property_or_contact_review")
+                continue
+            lead, ctx, info, prop = current
+            if await asyncio.to_thread(matching_visit, db, lead, ctx):
+                await asyncio.to_thread(_finish_case, db, case, "completed", "existing_order")
+                continue
+            record = await asyncio.to_thread(db[AVAILABILITY].find_one, {"_id": prop["key"]})
+            if record and record.get("terms_key") != prop["terms_key"]:
+                await _notify(db, case, action="TERMS_REVIEW", reason="Cambió la propiedad o sus condiciones. Revisar disponibilidad.", admin=True)
+                await asyncio.to_thread(_finish_case, db, case, "manual_review", "terms_changed")
+                continue
+            state = availability_state(record, key=prop["key"], operation=prop["operation"], now=now)
+            if state == "needs_confirmation":
+                result = await asyncio.to_thread(request_owner, db, case, prop, info, now=now)
+                await asyncio.to_thread(_defer, db, case, result)
+            elif state == "awaiting_owner":
+                if record.get("reply_action") == "CLARIFY_PROPERTY_ONCE":
+                    await asyncio.to_thread(clarify_owner, db, case, prop, info, record, now=now)
+                if record.get("reply_action") in ("ALERT_EXECUTIVE", "MANUAL_REVIEW"):
+                    await _notify(db, case, action="OWNER_REPLY_REVIEW", reason="Respuesta del propietario requiere su gestión.")
+                for action in owner_wait_alerts(case, record, now=now):
+                    await _notify(db, case, action=action, reason="Propietario aún no confirma disponibilidad.",
+                                  admin=action == "ALERT_ADMIN_OWNER_PENDING")
+                await asyncio.to_thread(_defer, db, case, "awaiting_owner")
+            elif state == "available":
+                if ctx["missing"]:
+                    if now >= owner_deadline(case["opened_at"]):
+                        await _notify(db, case, action="MISSING_CLIENT_DATA", reason="Cliente no completó antecedentes para la orden.")
+                        await asyncio.to_thread(_finish_case, db, case, "manual_review", "missing_client_data")
+                    else:
+                        await asyncio.to_thread(_defer, db, case, "waiting_client_data")
+                else:
+                    result, code = await issue_order(db, case, current)
+                    await asyncio.to_thread(_finish_case, db, case,
+                        "completed" if result == "order_sent" else "manual_review", result, order_code=code)
+            else:
+                await _notify(db, case, action="AVAILABILITY_REVIEW",
+                    reason="Disponibilidad sin confirmar o propiedad no disponible. Revisar alternativas.", admin=True)
+                await asyncio.to_thread(_finish_case, db, case, "manual_review", state)
+            outcomes.append(state)
+        except Exception as exc:
+            logger.warning("COMMERCIAL_VISIT worker_error=%s", type(exc).__name__)
+            await asyncio.to_thread(_finish_case, db, case, "manual_review", "worker_error")
+    return outcomes

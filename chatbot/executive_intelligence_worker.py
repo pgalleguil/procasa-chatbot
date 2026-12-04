@@ -429,13 +429,16 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         summary["funnel"] = snapshot
     # Durable primary intent is projected from the full canonical conversation,
     # independently of the latest executive message classification.
-    from .visit_handoff_context import visit_context
+    from .visit_handoff_context import visit_context, matching_visit
     canonical = db["leads"].find_one({"_id": doc["_id"],
         "lifecycle.current_assignment_cycle_id": cycle_id,
         "lifecycle.assigned_to_user_id": doc["lifecycle"]["assigned_to_user_id"]},
         {"messages": 1, "conversation_id": 1, "lifecycle": 1, "codigo_propiedad": 1,
          "codigo": 1, "phone": 1, "prospecto": 1, "property_resolution_error": 1}) or {}
     context = visit_context(canonical, session_id=session_id, now=datetime.now(timezone.utc))
+    document = matching_visit(db, canonical, context)
+    if document:
+        context["document"] = document
     summary["primary_intent"] = summary.get("intent")
     summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
     if (context["active"] and not context["blocked"]
@@ -444,7 +447,17 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         summary["primary_intent"] = "ASK_VISIT"
         management["case_type"] = "VISITA_SOLICITADA"
         management["next_step_hint"] = "COORDINAR_VISITA"
-        management["pending_customer_request"] = True
+        management["pending_customer_request"] = not bool(document)
+        if document:
+            management["case_type"] = document["milestone"]
+            management["next_step_hint"] = "COORDINAR_HORARIO_VISITA"
+            if snapshot is not None:
+                snapshot["visit_document"] = document
+                snapshot["action_candidates"] = [a for a in snapshot.get("action_candidates", [])
+                    if a.get("action") != "COORDINAR_VISITA"]
+        elif snapshot is not None and snapshot.get("need_signal") in (None, "NO_SIGNAL", "ASK_INFO", "INTERESTED", "ASK_CONTACT"):
+            snapshot["need_signal"] = "ASK_VISIT"
+            snapshot["commercial_situation"] = "VISITA_SOLICITADA"
     outcome = _finish(db, doc, summary=summary, status="ready")
     if (outcome == "ready" and doc.get("_active_search")
             and doc["_active_search"].get("followup_required")

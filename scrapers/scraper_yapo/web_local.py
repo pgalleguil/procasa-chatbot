@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import socket
+import hashlib
 import subprocess
 import sys
 import threading
@@ -15,6 +17,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 
 from .search_config import SearchConfig, PROPERTY_CATEGORIES
 
@@ -75,8 +78,8 @@ def parse_request(body):
         raise ValueError("El presupuesto IA debe ser numérico.") from None
     if not 0 <= ai_max_budget_usd <= 3.74:
         raise ValueError("El presupuesto IA debe estar entre USD 0 y USD 3,74.")
-    if use_ai and (ai_max_calls < 1 or ai_max_budget_usd <= 0):
-        raise ValueError("La IA requiere límites positivos de llamadas y presupuesto.")
+    if use_ai:
+        raise ValueError("La IA permanece desactivada en V18.1 operativo.")
     from .detail_filters import normalize_filters
     detail_filters = normalize_filters(body.get("detail_filters", {}))
     rooms = detail_filters.get("bedrooms", [None, None])
@@ -84,8 +87,8 @@ def parse_request(body):
                           communes=tuple(communes), operation=body.get("operation") or "",
                           property_type=body.get("property_type") or "",
                           price_currency=body.get("currency") or None,
-                          price_min=body.get("price_min") or None,
-                          price_max=body.get("price_max") or None,
+                          price_min=body.get("price_min"),
+                          price_max=body.get("price_max"),
                           bedrooms_min=rooms[0], bedrooms_max=rooms[1] if rooms[0] is not None else None,
                           detail_filters=detail_filters, live=True)
     resume = body.get("resume", False)
@@ -128,6 +131,42 @@ def build_command(search, batch, resume, dry, stop_path, *, use_ai=False, ai_max
                 "--ai-max-budget-usd", str(ai_max_budget_usd)]
     return cmd
 
+def validate_resume_snapshot(search, batch):
+    """Read only; reject incomplete discovery before creating a subprocess."""
+    from .local_recovery import load_discovery_snapshot, scope_key
+    prefix = REPORTS / ("yapo_operational_" + batch)
+    try:
+        manifest = json.loads(Path(str(prefix) + "_manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("batch_id") != batch or manifest.get("scope") != scope_key(search):
+            raise ValueError("El manifiesto no coincide con el lote o sus filtros.")
+        snapshot = load_discovery_snapshot(
+            REPORTS / ("yapo_search_" + batch + "_records.json"),
+            Path(str(prefix) + "_summary.json"),
+            Path(str(prefix) + "_checkpoint.jsonl"),
+            expected_scope=scope_key(search),
+        )
+        if snapshot.get("batch_id") != batch:
+            raise ValueError("recovery_batch_mismatch")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        raise ValueError("El descubrimiento quedó incompleto o no coincide con el checkpoint; este lote no se puede reanudar.") from exc
+    return snapshot
+
+
+def preview_request(body):
+    search, batch, resume, dry, *_ = parse_request(body)
+    if resume:
+        validate_resume_snapshot(search, batch)
+    return {
+        "label": " · ".join((search.region_slug, ", ".join(search.communes),
+                            search.operation, search.property_type,
+                            search.price_currency or "sin moneda",
+                            str(search.price_min if search.price_min is not None else "—"),
+                            str(search.price_max if search.price_max is not None else "—"),
+                            "validación" if dry else "persistencia")),
+        "scope": search.to_dict(),
+        "urls": [url for url, _ in search.start_urls()],
+    }
+
 
 class Jobs:
     def __init__(self):
@@ -164,8 +203,9 @@ class Jobs:
                     raise ValueError("Selecciona un lote incompleto del historial.")
                 if previous.get("blocked") and body.get("authorized") is not True:
                     raise ValueError("El acceso debe estar restablecido antes de reanudar.")
-                if not (REPORTS / ("yapo_operational_" + batch + "_manifest.json")).is_file():
-                    raise ValueError("No existe el manifiesto local del lote.")
+                if previous.get("dry_run") != dry:
+                    raise ValueError("No se puede cambiar el modo de ejecución de un lote al reanudar.")
+                validate_resume_snapshot(search, batch)
             REPORTS.mkdir(parents=True, exist_ok=True)
             self.stop_path = REPORTS / ("yapo_operational_" + batch + ".stop")
             self.stop_path.unlink(missing_ok=True)
@@ -176,6 +216,8 @@ class Jobs:
                           "dry_run": dry, "started": time.time(), "stage_started": time.time(),
                           "filters": {**{k: v for k, v in body.items() if k not in {"authorized", "resume", "batch_id"}},
                                       "workers": workers},
+                          "effective_scope": search.to_dict(),
+                          "effective_urls": [url for url, _ in search.start_urls()],
                           "pages": 0, "found": 0, "done": 0, "writes": 0, "classes": {},
                           "downloaded": 0, "classification_done": 0, "sync_pending": 0,
                           "removed": 0, "technical_errors": 0, "mongo_connected": None,
@@ -235,6 +277,24 @@ class Jobs:
                 except OSError:
                     self.state["history_error"] = "No se pudo guardar historial local."
 
+    def history_with_resume(self):
+        with self.lock:
+            rows = list(reversed(self.history))
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["resume_allowed"] = False
+            if row.get("status") in {"incomplete", "stopped", "failed"}:
+                try:
+                    body = {**(row.get("filters") or {}), "authorized": True,
+                            "resume": True, "batch_id": row.get("batch_id")}
+                    preview_request(body)
+                    item["resume_allowed"] = True
+                except (ValueError, TypeError, KeyError) as exc:
+                    item["resume_reason"] = str(exc)
+            result.append(item)
+        return result
+
     def stop(self):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
@@ -272,6 +332,8 @@ def handler(jobs, token, port):
             if not self.valid_host():
                 return self.response(403, {"error": "Host no autorizado."})
             path = urlsplit(self.path).path
+            if path == "/api/instance":
+                return self.response(200, {"service": "procasa-yapo-local-v1", "installation": installation_id()})
             if path == "/":
                 data = (UI / "index.html").read_text(encoding="utf-8").replace("__LOCAL_TOKEN__", token)
                 return self.response(200, data.encode("utf-8"), "text/html; charset=utf-8")
@@ -283,14 +345,13 @@ def handler(jobs, token, port):
             if path == "/api/status":
                 return self.response(200, jobs.snapshot())
             if path == "/api/history":
-                with jobs.lock:
-                    return self.response(200, list(reversed(jobs.history)))
+                return self.response(200, jobs.history_with_resume())
             if path == "/api/options":
                 from .config import AppConfig
                 cfg = AppConfig()
                 return self.response(200, {
                     "property_types": PROPERTY_CATEGORIES, "local_path": str(LOCAL),
-                    "deepseek_configured": bool(cfg.deepseek_api_key),
+                    "deepseek_configured": False,
                     "ai_max_calls": 187, "ai_max_budget_usd": 3.74,
                 })
             return self.response(404, {"error": "Ruta desconocida."})
@@ -304,6 +365,8 @@ def handler(jobs, token, port):
                 if not 0 <= size <= 32768:
                     raise ValueError("Solicitud demasiado grande.")
                 body = json.loads(self.rfile.read(size) or b"{}")
+                if path == "/api/preview":
+                    return self.response(200, preview_request(body))
                 if path == "/api/start":
                     return self.response(200, jobs.start(body))
                 if path == "/api/stop":
@@ -316,6 +379,36 @@ def handler(jobs, token, port):
     return Handler
 
 
+def installation_id():
+    return hashlib.sha256(os.path.normcase(str(ROOT.resolve())).encode("utf-8")).hexdigest()
+
+
+class ExclusiveLocalServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def existing_instance_matches(url):
+    """Only reuse the same installation, never a different process or redirect."""
+    try:
+        opener = build_opener(ProxyHandler({}), NoRedirect())
+        with opener.open(url + "/api/instance", timeout=1) as response:
+            payload = json.loads(response.read(4096))
+        return payload == {"service": "procasa-yapo-local-v1", "installation": installation_id()}
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
@@ -325,7 +418,20 @@ def main(argv=None):
         parser.error("Puerto inválido.")
     jobs = Jobs()
     url = "http://127.0.0.1:" + str(args.port)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(jobs, secrets.token_urlsafe(32), args.port)) as server:
+    try:
+        server = ExclusiveLocalServer(("127.0.0.1", args.port), handler(jobs, secrets.token_urlsafe(32), args.port))
+    except OSError as exc:
+        # Do not stop or replace a running process; the other instance may
+        # be starting, so allow a short bounded readiness check.
+        for _ in range(10):
+            if existing_instance_matches(url):
+                if not args.no_browser:
+                    webbrowser.open(url)
+                return 0
+            time.sleep(0.2)
+        print("Puerto local ocupado; no se inició otro servidor. Verifica la instancia existente.", file=sys.stderr)
+        return 1
+    with server:
         print("PROCASA | Scraper local: " + url, flush=True)
         if not args.no_browser:
             threading.Timer(0.5, lambda: webbrowser.open(url)).start()

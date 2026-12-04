@@ -141,3 +141,34 @@ def test_preference_correction_invalidates_previous():
 @pytest.mark.parametrize("phrase", ["No la vendí","No lo arrendé","No está arrendada","Disponible para arriendo"])
 def test_owner_conflicting_or_negated_evidence(phrase):
     assert owner_reply(phrase,correlated=True,unique_open_request=True,operation="Venta")=="review"
+
+
+@pytest.mark.parametrize("text,status,action", [
+    ("Sí", "available", "RECORD_VERIFIED_RESPONSE"),
+    ("No", "unavailable", "RECORD_VERIFIED_RESPONSE"),
+    ("Pueden mostrarlo", "available", "RECORD_VERIFIED_RESPONSE"),
+    ("Gracias", "review", "WAIT_OWNER"),
+    ("Estoy fuera de Santiago", "review", "WAIT_OWNER"),
+    ("¿Cuándo me depositan?", "review", "WAIT_OWNER"),
+    ("Disponible desde enero", "review", "WAIT_OWNER"),
+    ("Llámame", "review", "ALERT_EXECUTIVE"),
+    ("¿De qué propiedad me habla?", "review", "CLARIFY_PROPERTY_ONCE"),
+    ("No me escriban más", "review", "SUPPRESS_OWNER_CONTACT"),
+    ("Sí, pero cambió el precio", "price_changed", "MANUAL_REVIEW"),
+    ("Sí, pero ya la arrendé", "review", "WAIT_OWNER"),
+])
+def test_current_single_question_owner_routing(text, status, action):
+    from chatbot.visit_automation_evidence import owner_reply_action
+    assert owner_reply_action(text, correlated=True, unique_open_request=True,
+        operation="Arriendo", single_question=True) == {"status": status, "action": action}
+
+
+def test_unrelated_or_ambiguous_owner_reply_never_confirms_or_clarifies_twice():
+    from chatbot.visit_automation_evidence import owner_reply_action
+    args = {"operation": "Arriendo", "single_question": True}
+    assert owner_reply_action("Sí", correlated=False, unique_open_request=True, **args)["action"] == "MANUAL_REVIEW"
+    assert owner_reply_action("Sí", correlated=True, unique_open_request=False, **args)["action"] == "MANUAL_REVIEW"
+    assert owner_reply_action("¿De qué propiedad me habla?", correlated=True, unique_open_request=True,
+                              clarification_sent=True, **args)["action"] == "MANUAL_REVIEW"
+    assert owner_reply_action("Sí", correlated=True, unique_open_request=True,
+                              operation="Arriendo")["action"] == "WAIT_OWNER"

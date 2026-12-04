@@ -33,15 +33,26 @@ def _join(items):
     return ", ".join(items[:-1]) + " y " + items[-1] if len(items) > 1 else items[0]
 
 
-def owner_availability_message(*, property_code, operation, name=None):
+def owner_availability_message(*, property_code, operation, name=None, recheck=False):
     code = _code(property_code)
     if operation not in {"Venta", "Arriendo"}:
         raise ValueError("invalid_operation")
     op = "venta" if operation == "Venta" else "arriendo"
-    return (f"{_salutation(name)} ¿Cómo está? Tenemos un cliente interesado en visitar "
-            f"su propiedad:\nhttps://www.procasa.cl/{code}\n\n"
-            f"¿Me podría confirmar si sigue disponible para {op}? "
-            "Si es así, ¿qué días y horarios le acomodan para recibir visitas? Muchas gracias.")
+    first = _name(name)
+    greeting = f"Hola, {first}, ¿cómo está?" if first else "Hola, ¿cómo está?"
+    reason = ("Tenemos una nueva solicitud de visita para su propiedad"
+              if recheck else "Le escribo porque tenemos una persona interesada en visitar su propiedad")
+    return (f"{greeting} {reason}.\n\n"
+            f"¿Sigue disponible para {op}?\n\n"
+            f"https://www.procasa.cl/{code}\n\nMuchas gracias.")
+
+
+def owner_clarification_message(*, property_code, operation):
+    code = _code(property_code)
+    if operation not in {"Venta", "Arriendo"}:
+        raise ValueError("invalid_operation")
+    return (f"Me refiero a esta propiedad:\nhttps://www.procasa.cl/{code}\n\n"
+            f"¿Sigue disponible para {operation.lower()}?")
 
 
 def client_request_message(*, verified_values, outstanding_fields=(),

@@ -381,7 +381,7 @@ def _message_for(lead: dict, executive_name: str, *, assigned_at: datetime | Non
     context = visit_context(lead, now=now)
     question = data_question(context)
     if context["active"] and not context["blocked"] and not context["review"] and question:
-        return heading + opening + "Entiendo que quieres coordinar una visita. " + question + " Estoy verificando la disponibilidad de la propiedad."
+        return heading + opening + "Entiendo que quieres coordinar una visita. " + question + " Antes de emitirla, necesitamos confirmar que la propiedad sigue disponible."
     if "visita" in topics:
         visit = (
             "Entiendo que ya nos propusiste un horario para la visita"

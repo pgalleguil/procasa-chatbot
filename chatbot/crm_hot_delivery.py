@@ -355,6 +355,14 @@ def process_one_hot_sync(db, *, worker_id, now=None, sender=None):
             state="suppressed", error="ineligible_cycle_or_lead", now=current,
         )
         return {"status": "suppressed", "reason": "ineligible_cycle_or_lead"}
+    # A queued HOT event is not authority to label a now-COLD lead HOT.
+    from .lead_temperature import HOT, normalize_temperature
+    if normalize_temperature(lead.get("lead_temperature_effective")) != HOT:
+        finalize_attempt(
+            db, notification_id=notification["_id"], worker_id=worker_id,
+            state="suppressed", error="lead_no_longer_hot", now=current,
+        )
+        return {"status": "suppressed", "reason": "lead_no_longer_hot"}
     # Resolve executive and build secure context
     from .crm_delivery import resolve_executive_user, get_executive_phone
     from .whatsapp_client import send_whatsapp_message_detailed

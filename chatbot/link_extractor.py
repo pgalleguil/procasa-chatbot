@@ -25,6 +25,7 @@ def detectar_plataforma(url: str) -> str:
     return {
         "toctoc": "TocToc",
         "yapo": "Yapo",
+        "trovit": "Trovit",
         "portal_inmobiliario": "PortalInmobiliario",
         "mercadolibre": "MercadoLibre",
         "procasa": "Procasa",
@@ -413,6 +414,11 @@ def analizar_mensaje_para_link(mensaje: str, phone=None, trace_id: str = None) -
                     break
             codigo_externo = tt_id
 
+        elif plataforma == "Trovit":
+            # The shared resolver already searched the exact UUID and aliases.
+            # Keep the identifier for diagnostics; never guess a property.
+            codigo_externo = extract_property_external_id(url_clean, "trovit")
+
         elif plataforma == "Otro Portal":
             # No hacemos inventos; solo dejamos trazabilidad del link.
             propiedad = None
@@ -481,6 +487,7 @@ def analizar_mensaje_para_link(mensaje: str, phone=None, trace_id: str = None) -
                     "MercadoLibre": "publicaciones.portal_inmobiliario",
                     "Yapo": "publicaciones.yapo",
                     "TocToc": "publicaciones.toctoc",
+                    "Trovit": "publicaciones.trovit",
                     "Procasa": "publicaciones.procasa",
                 }.get(plataforma, "")
                 debug_info["resultado"] = "NOT_FOUND"

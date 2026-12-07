@@ -369,6 +369,8 @@ def canonical_portal(url: str) -> str:
         return "toctoc"
     if _host_is_or_subdomain(host, "yapo.cl"):
         return "yapo"
+    if _host_is_or_subdomain(host, "trovit.cl"):
+        return "trovit"
     if _host_is_or_subdomain(host, "procasa.cl"):
         return "procasa"
     if _host_is_or_subdomain(host, "enlaceinmobiliario.cl"):
@@ -395,6 +397,8 @@ def normalize_property_url(url: str) -> str:
     path = re.sub(r"/{2,}", "/", parts.path or "/").rstrip("/") or "/"
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
              if k.lower() not in TRACKING_PARAMS and not k.lower().startswith("utm_")]
+    if canonical_portal(raw) == "trovit" and re.fullmatch(r"/detail/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", path, re.I):
+        query = [(k, v) for k, v in query if k.lower() != "t_pvid"]
     return urlunsplit(("https", netloc, path, urlencode(sorted(query)), "")).lower()
 
 
@@ -408,6 +412,9 @@ def extract_property_external_id(url: str, portal: Optional[str] = None) -> Opti
     if portal in {"mercadolibre", "portal_inmobiliario"}:
         match = re.search(r"\bMLC[-_]?\d+\b", value, re.I)
         return match.group(0).upper().replace("_", "-") if match else None
+    if portal == "trovit":
+        match = re.fullmatch(r"/detail/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?", urlsplit(value).path, re.I)
+        return match.group(1).lower() if match else None
     if portal == "toctoc":
         match = re.search(r"/([a-f0-9]{32,})/?(?:[?#]|$)", value, re.I)
         return match.group(1).lower() if match else None
@@ -568,6 +575,16 @@ def lookup_property_link(db, url: str, collection_name: str = PROPERTY_COLLECTIO
                       for field in ("code", "external_id", "publication_id", "portal_id")),
                 ),
             ),
+            "trovit": (
+                ("publicaciones.trovit.url_trovit", "publicaciones.trovit.url", "url_trovit",
+                 *(f"publicaciones.trovit.publicaciones.{variant}.{field}"
+                   for variant in ("V", "A", "R", "arriendo", "venta")
+                   for field in ("url", "urls", "url_normalized", "urls_normalized"))),
+                ("publicaciones.trovit.external_id", "publicaciones.trovit.publication_id",
+                 *(f"publicaciones.trovit.publicaciones.{variant}.{field}"
+                   for variant in ("V", "A", "R", "arriendo", "venta")
+                   for field in ("code", "external_id", "publication_id", "portal_id"))),
+            ),
             "toctoc": (("publicaciones.toctoc.url_toctoc", "toctoc.enlace"), ()),
             "procasa": (("publicaciones.procasa.url_procasa", "source_url", "metadata.source_url"),
                         ("publicaciones.codigo_internacional", "codigo_internacional")),
@@ -580,6 +597,8 @@ def lookup_property_link(db, url: str, collection_name: str = PROPERTY_COLLECTIO
     def id_queries(fields):
         if not external_id:
             return []
+        if portal == "trovit":
+            return [{field: external_id} for field in fields]
         digits = re.sub(r"\D", "", external_id)
         values = list(dict.fromkeys(v for v in (external_id, external_id.replace("-", ""), digits) if v))
         numeric = safe_int_conversion(digits) if digits else None
@@ -587,9 +606,9 @@ def lookup_property_link(db, url: str, collection_name: str = PROPERTY_COLLECTIO
             values.append(numeric)
         return [{field: {"$in": values}} for field in fields]
 
+    alias_values = ([external_id] if portal == "trovit" else [external_id, external_id.replace("-", ""), re.sub(r"\D", "", external_id)]) if external_id else []
     alias_id_queries = [{"publicaciones.aliases": {"$elemMatch": {
-        "portal": {"$in": list(portals)}, "external_id": {"$in": [external_id,
-        external_id.replace("-", ""), re.sub(r"\D", "", external_id)]}, "resolvable": {"$ne": False}}}}
+        "portal": {"$in": list(portals)}, "external_id": {"$in": alias_values}, "resolvable": {"$ne": False}}}}
         ] if portals and external_id else []
     alias_url_queries = [{"publicaciones.aliases": {"$elemMatch": {
         "portal": {"$in": list(portals)}, "url_normalized": normalized,
@@ -635,7 +654,7 @@ def lookup_property_link(db, url: str, collection_name: str = PROPERTY_COLLECTIO
     # A fresh Portal Inmobiliario MLC can differ from Prop360's last stored MLC.
     # Only the publisher's explicit internal code may bridge this gap. Never
     # guess a property by headline, street, asking price, or shared URL slug.
-    if portal == "portal_inmobiliario" and external_id and normalized:
+    if portal in {"portal_inmobiliario", "mercadolibre"} and external_id and normalized:
         from .portal_verified_reference import recover_verified_portal_link
         verified, verified_meta = recover_verified_portal_link(
             db, raw, collection_name, operation,

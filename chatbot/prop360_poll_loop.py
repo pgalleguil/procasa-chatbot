@@ -300,6 +300,16 @@ def run_prop360_poll_cycle(db=None) -> dict:
         if not checkpoint_blocked and cid > max_confirmed_id:
             max_confirmed_id = cid
 
+    # Recover original WhatsApp events now that the canonical portal ledger
+    # has been persisted, even when the polling watermark skipped an event
+    # that was already in assignment_review_required.
+    try:
+        from chatbot.inventory_reconciliation import reconcile_correlated_prop360_events
+        metrics["correlated_recovery"] = reconcile_correlated_prop360_events(db)
+    except Exception:
+        logger.exception("[PROP360_POLL] bounded property recovery failed")
+        metrics["correlated_recovery"] = {"failed": 1}
+
     metrics["finished_at"] = datetime.now().isoformat()
     metrics["status"] = "partial_error" if metrics["errors"] or metrics["unprocessed_events"] else "ok"
     _save_checkpoint(extractor, metrics, db, max_confirmed_id=max_confirmed_id)

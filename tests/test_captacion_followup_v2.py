@@ -37,7 +37,7 @@ from chatbot.followup_tracking import (
 )
 
 
-UTC_NOW = datetime(2026, 9, 8, 15, 0, tzinfo=timezone.utc)
+UTC_NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
 
 @pytest.fixture
@@ -250,8 +250,8 @@ def test_long_future_reminder_emits_at_delivery_and_expires_from_execute_at(v2_s
     import chatbot.captacion_reminder as reminder_module
     import chatbot.followup_tracking as tracking_module
 
-    created_at = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
-    execute_at = datetime(2027, 6, 30, 12, 0, tzinfo=timezone.utc)
+    created_at = UTC_NOW - timedelta(days=1)
+    execute_at = UTC_NOW + timedelta(days=295)
 
     monkeypatch.setattr(reminder_module, "utc_now", lambda: execute_at)
     emitted_at = []

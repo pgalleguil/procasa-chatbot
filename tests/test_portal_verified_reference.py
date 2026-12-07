@@ -240,8 +240,8 @@ def test_trovit_conflicting_claims_are_not_routed():
     assert meta["error_code"] == "AMBIGUOUS_PROPERTY_REFERENCE"
 
 
-@pytest.mark.parametrize("delta, expected", [(9, True), (121, False)])
-def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch, delta, expected):
+@pytest.mark.parametrize("portal, delta, expected", [("mercadolibre", 9, True), ("mercadolibre", 121, False), ("trovit", -118, True), ("trovit", -121, False)])
+def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch, portal, delta, expected):
     from datetime import datetime, timedelta, timezone
     from bson import ObjectId
     from chatbot import commercial_intake, crm_non_hot_digest
@@ -249,7 +249,7 @@ def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch
 
     db = _db()
     lead_id = ObjectId()
-    received = datetime(2026, 12, 6, 18, 34, 2, tzinfo=timezone.utc)
+    received = datetime.now(timezone.utc) - timedelta(minutes=5)
     contact = received - timedelta(seconds=delta)
     db.leads.insert_one({
         "_id": lead_id, "phone": "+56912345678",
@@ -259,8 +259,8 @@ def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch
         "ejecutivo_asignado": "Susana Ensignia",
         "prospecto": {"codigo": CODE, "ejecutivo": "Susana Ensignia", "link_pendiente": True},
         "source_events": [{"source_system": "prop360", "source_event_id": "14447",
-                           "property_code": CODE, "portal_source": "Portal Inmobiliario",
-                           "contact_date": contact.isoformat()}],
+                           "property_code": CODE, "portal_source": "Proppit" if portal == "trovit" else "Portal Inmobiliario",
+                           "contact_date": contact.isoformat(), "assignment_cycle_id": None}],
     })
     db.lead_ingest_events.insert_one({
         "source_system": "prop360", "source_event_id": "14447", "property_code": CODE,
@@ -268,7 +268,8 @@ def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch
     })
     db.usuarios.insert_one({"nombre": "Susana Ensignia", "telefono": "+56911111111",
                             "is_active": True, "rol": "agente"})
-    url = URL.replace("www.portalinmobiliario.com", "casa.mercadolibre.cl")
+    url = ("https://casas.trovit.cl/detail/a1234567-b123-c123-d123-e123456789ab?t_pvid=tracking"
+           if portal == "trovit" else URL.replace("www.portalinmobiliario.com", "casa.mercadolibre.cl"))
     db.commercial_processing_events.insert_one({
         "source_inbound_provider_id": "correlated-test", "lead_id": lead_id,
         "phone": "+56912345678", "source_property_code": url, "source_message": url,
@@ -280,13 +281,17 @@ def test_prop360_correlation_repairs_partial_owner_without_duplicate(monkeypatch
     notices = []
     monkeypatch.setattr(crm_non_hot_digest, "accumulate_non_hot_lead",
                         lambda *a, **kw: notices.append(1))
+    from chatbot.inventory_reconciliation import reconcile_correlated_prop360_events
     event = db.commercial_processing_events.find_one({})
-    result = resume_waiting_event(db, event)
-    assert result["status"] == ("completed" if expected else "waiting")
+    report = reconcile_correlated_prop360_events(db)
+    assert report["completed"] == int(expected)
+    assert report["candidates"] == int(expected)
     assert db.crm_assignment_cycles.count_documents({"lead_id": lead_id}) == int(expected)
     assert len(notices) == int(expected)
     if expected:
         assert db.leads.find_one({"_id": lead_id})["prospecto"]["link_pendiente"] is False
         assert db.commercial_processing_events.find_one({})["resolution_method"] == "correlated_prop360_event"
+        assert db.lead_ingest_events.find_one({})["status"] == "completed"
+        assert reconcile_correlated_prop360_events(db)["candidates"] == 0
         resume_waiting_event(db, event)
         assert len(notices) == 1

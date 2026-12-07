@@ -141,3 +141,48 @@ def test_update_does_not_claim_new_hot_assignment():
     )
     assert "Actualización de cliente asignado" in message.splitlines()[0]
     assert "atención prioritaria" not in message.splitlines()[0]
+
+
+@pytest.mark.parametrize("temperature", ["COLD", None])
+def test_queued_hot_notice_is_suppressed_after_canonical_temperature_changes(
+    monkeypatch, temperature
+):
+    import mongomock
+    from chatbot import crm_hot_delivery as delivery
+    from config import Config
+
+    db = mongomock.MongoClient().test
+    db["leads"].insert_one({
+        "_id": "lead-1", "stage": "NEW",
+        "lead_temperature_effective": temperature,
+        "lead_temperature": "HOT",
+    })
+    db["crm_assignment_cycles"].insert_one({
+        "assignment_cycle_id": "cycle-1",
+        "notification_eligible": True,
+        "reason": "lead_created",
+        "cycle_origin": "inbound_message",
+        "cycle_status": "active",
+    })
+    notice = {
+        "_id": "notice-1", "lead_id": "lead-1",
+        "assignment_cycle_id": "cycle-1",
+        "message_domain": "commercial_notification",
+    }
+    monkeypatch.setattr(Config, "LEAD_HOT_NOTIFICATIONS_ENABLED", True)
+    monkeypatch.setattr(delivery, "claim_next", lambda *a, **kw: notice)
+    monkeypatch.setattr(delivery, "verified_commercial_source", lambda *a: True)
+    finalized = []
+    monkeypatch.setattr(
+        delivery, "finalize_attempt", lambda *a, **kw: finalized.append(kw)
+    )
+    def forbidden_sender(*a, **kw):
+        pytest.fail("A stale HOT notification reached the provider")
+
+    result = delivery.process_one_hot_sync(
+        db, worker_id="test-worker", sender=forbidden_sender
+    )
+    assert result == {"status": "suppressed", "reason": "lead_no_longer_hot"}
+    assert finalized[0]["state"] == "suppressed"
+    assert finalized[0]["error"] == "lead_no_longer_hot"
+    assert db["leads"].find_one({"_id": "lead-1"})["lead_temperature_effective"] == temperature

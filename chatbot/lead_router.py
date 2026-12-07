@@ -632,13 +632,11 @@ def format_whatsapp_template(lead_data: Dict[str, Any], executive_name: str, pro
     if not nombre_cliente or nombre_cliente == "None":
         nombre_cliente = ""
 
-    # Header dinámico: HOT tiene prioridad máxima
-    hot_context = lead_data.get("hot_context") or ""
-    if hot_context:
-        header = "\uD83D\uDD25 *\u00A1NUEVO LEAD HOT!* \uD83D\uDD25"
-    else:
-        header = "\uD83D\uDE80 *\u00A1Nuevo Lead Asignado!*" if is_new_assignment else "\uD83D\uDCAC *Actualizaci\u00F3n de Lead*"
-    
+    # Only the canonical persisted temperature may label a notification HOT.
+    from .lead_temperature import HOT, normalize_temperature
+
+    is_hot = normalize_temperature(lead_data.get("lead_temperature_effective")) == HOT
+
     # Si es seguimiento, enfatizamos que ya tiene dueño
     contexto_extra = ""
     if not is_new_assignment:
@@ -657,7 +655,7 @@ def format_whatsapp_template(lead_data: Dict[str, Any], executive_name: str, pro
     mensaje_usuario = lead_data.get("last_message", "Interesado en esta propiedad")
 
     if is_new_assignment:
-        header = "🔥 *Nuevo cliente de atención prioritaria*" if hot_context else "📥 *Nuevo cliente asignado*"
+        header = "🔥 *Nuevo cliente de atención prioritaria*" if is_hot else "📥 *Nuevo cliente asignado*"
         intro = f"Hola {executive_name}, tienes un nuevo cliente para atender."
         action = "Revisa su consulta y toma contacto para avanzar con su búsqueda."
     else:

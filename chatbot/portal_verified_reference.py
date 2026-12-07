@@ -19,7 +19,12 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 COLLECTION = "verified_portal_publication_links"
-_PORTAL_HOSTS = frozenset({"portalinmobiliario.com", "portalinmobiliario.cl"})
+_PORTAL_HOSTS = frozenset({
+    "portalinmobiliario.com", "portalinmobiliario.cl",
+    "casa.mercadolibre.cl", "departamento.mercadolibre.cl",
+    "local.mercadolibre.cl", "oficina.mercadolibre.cl",
+    "terreno.mercadolibre.cl", "inmueble.mercadolibre.cl",
+})
 _MLC_PATH = re.compile(r"^/MLC[-_](\d{8,13})(?:[-/]|$)", re.I)
 _PUBLISHED_CODE = re.compile(r"c[oó]digo\s+de\s+la\s+propiedad\s*:?\s*(\d{4,7})\b", re.I)
 _SELLER = re.compile(r"publicad[oa]\s+por\s+procasa\s+sucre\s+propiedades", re.I)

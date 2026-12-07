@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pymongo.errors import DuplicateKeyError
 
-from .visit_automation_policy import utc, availability_key, availability_state, owner_wait_alerts, owner_deadline
+from .visit_automation_policy import CHILE, utc, availability_key, availability_state, owner_wait_alerts, owner_deadline
 from .visit_automation_store import (AVAILABILITY, reserve_owner_check, mark_owner_sent,
     mark_owner_uncertain, record_owner_response, reserve_owner_clarification,
     reserve_action, finish_action)
@@ -165,8 +165,21 @@ def _owner_key(phone):
     return _fingerprint(phone)
 
 
+def owner_send_due(now):
+    """Earliest allowed send: daily 09:00 inclusive to 20:00 exclusive, Chile."""
+    local = utc(now).astimezone(CHILE)
+    opening = local.replace(hour=9, minute=0, second=0, microsecond=0)
+    if local < opening:
+        return opening.astimezone(timezone.utc)
+    if local >= opening.replace(hour=20):
+        return (opening + timedelta(days=1)).astimezone(timezone.utc)
+    return utc(now)
+
+
 def _request_owner(db, case, prop, info, *, now, post=None):
     """One outstanding inquiry globally per owner phone; no blind repeat."""
+    if owner_send_due(now) > utc(now):
+        return "owner_contact_hours"
     key = prop["key"]
     if _session_status(info["session"]) != "connected":
         return "session_unavailable"
@@ -206,6 +219,12 @@ def _request_owner(db, case, prop, info, *, now, post=None):
         db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
         return "superseded"
     attempt_at = datetime.now(timezone.utc).replace(microsecond=0)
+    if owner_send_due(attempt_at) > attempt_at:
+        db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
+            {"$set": {"status": "deferred", "reason": "owner_contact_hours"}})
+        db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"},
+            {"$set": {"state": "idle"}})
+        return "owner_contact_hours"
     state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
     if state == "accepted":
         if not mark_owner_sent(db, key=key, revision=revision, session_id=case["session_id"],
@@ -293,6 +312,8 @@ def capture_owner_reply(db, session, phone, parsed, *, now=None):
 
 def request_owner(db, case, prop, info, *, now, post=None):
     """Serialize owner sends against the existing automatic executive sender."""
+    if owner_send_due(now) > utc(now):
+        return "owner_contact_hours"
     token = uuid4().hex
     sid = case["session_id"]
     try:
@@ -315,6 +336,8 @@ def request_owner(db, case, prop, info, *, now, post=None):
 
 def clarify_owner(db, case, prop, info, record, *, now, post=None):
     """One clarification only for the original inquiry's authenticated sender."""
+    if owner_send_due(now) > utc(now):
+        return "owner_contact_hours"
     if record.get("case_id") != case["_id"] or record.get("session_id") != case["session_id"]:
         return
     if record.get("reply_action") != "CLARIFY_PROPERTY_ONCE" or record.get("clarification_reserved"):
@@ -330,6 +353,8 @@ def clarify_owner(db, case, prop, info, record, *, now, post=None):
     try:
         throttle_outgoing_message_sync()
         fresh_now = datetime.now(timezone.utc)
+        if owner_send_due(fresh_now) > fresh_now:
+            return "owner_contact_hours"
         latest = current_case(db, case, fresh_now)
         if not latest or latest[3]["key"] != prop["key"] or latest[3]["terms_key"] != prop["terms_key"]:
             return
@@ -341,6 +366,11 @@ def clarify_owner(db, case, prop, info, record, *, now, post=None):
         match = {"_id": record["_id"], "revision": record["revision"], "status": "sent"}
         db[AVAILABILITY].update_one(match, {"$set": {
             "clarification_content_sha256": sha256(message.encode()).hexdigest()}})
+        send_now = datetime.now(timezone.utc)
+        if owner_send_due(send_now) > send_now:
+            db[AVAILABILITY].update_one(match, {"$set": {"clarification_reserved": False},
+                "$unset": {"clarification_reserved_at": "", "clarification_content_sha256": ""}})
+            return "owner_contact_hours"
         uncertain = True
         state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
         db[AVAILABILITY].update_one(match, {"$set": {"clarification_state": state,
@@ -507,11 +537,20 @@ async def process_due(db, *, limit=3):
                 await _notify(db, case, action="OWNER_QUEUE_TIMEOUT", reason="Consulta de disponibilidad pendiente de revisión.", admin=True)
                 await asyncio.to_thread(_finish_case, db, case, "manual_review", "owner_queue_timeout")
             elif state == "needs_confirmation":
-                result = await asyncio.to_thread(request_owner, db, case, prop, info, now=now)
-                await asyncio.to_thread(_defer, db, case, result)
+                due = owner_send_due(now)
+                if due > now:
+                    await asyncio.to_thread(_defer, db, case, "owner_contact_hours", due_at=due)
+                else:
+                    result = await asyncio.to_thread(request_owner, db, case, prop, info, now=now)
+                    if result == "owner_contact_hours":
+                        await asyncio.to_thread(_defer, db, case, result,
+                            due_at=owner_send_due(datetime.now(timezone.utc)))
+                    else:
+                        await asyncio.to_thread(_defer, db, case, result)
             elif state == "awaiting_owner":
-                if record.get("reply_action") == "CLARIFY_PROPERTY_ONCE":
-                    await asyncio.to_thread(clarify_owner, db, case, prop, info, record, now=now)
+                if record.get("reply_action") == "CLARIFY_PROPERTY_ONCE" and not record.get("clarification_reserved"):
+                    if owner_send_due(now) <= now:
+                        await asyncio.to_thread(clarify_owner, db, case, prop, info, record, now=now)
                 if record.get("reply_action") in ("ALERT_EXECUTIVE", "MANUAL_REVIEW"):
                     await _notify(db, case, action="OWNER_REPLY_REVIEW", reason="Respuesta del propietario requiere su gestión.")
                 for action in owner_wait_alerts(case, record, now=now):

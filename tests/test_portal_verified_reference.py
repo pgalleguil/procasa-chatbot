@@ -191,3 +191,50 @@ def test_original_pending_event_assigns_verified_property_to_susana_without_dupl
     )
     assert repeated["commercial_processing_state"] == "completed"
     assert db.crm_assignment_cycles.count_documents({"lead_id": lead_id}) == 1
+
+
+def test_mercadolibre_republished_listing_uses_verified_publisher(monkeypatch):
+    from chatbot import portal_verified_reference as verifier
+    ml_url = URL.replace("www.portalinmobiliario.com", "casa.mercadolibre.cl")
+    monkeypatch.setattr(verifier.requests, "get", lambda *a, **kw: FakeResponse(_page()))
+    db = _db()
+    prop, meta = lookup_property_link(db, ml_url)
+    assert prop["codigo"] == CODE
+    assert meta["match_method"] == "publisher_verified_internal_code"
+    assert persist_verified_portal_link(db, ml_url, CODE, "public_portal")
+    monkeypatch.setattr(verifier.requests, "get", lambda *a, **kw: pytest.fail("should use persisted mapping"))
+    assert lookup_property_link(db, URL)[0]["codigo"] == CODE
+
+
+def test_trovit_uuid_is_exact_and_tracking_independent():
+    from chatbot.property_lookup import canonical_portal, extract_property_external_id, normalize_property_url
+    uuid = "a1234567-b123-c123-d123-e123456789ab"
+    url = "https://casas.trovit.cl/detail/" + uuid
+    tracked = url + "?t_pvid=tracking"
+    assert canonical_portal(tracked) == "trovit"
+    assert extract_property_external_id(tracked) == uuid
+    assert normalize_property_url(tracked) == url
+    db = _db()
+    db[PROPERTY_COLLECTION_NAME].update_one({"codigo": CODE}, {"$set": {
+        "publicaciones.trovit.external_id": uuid,
+    }})
+    prop, meta = lookup_property_link(db, tracked)
+    assert prop["codigo"] == CODE
+    assert meta["external_id"] == uuid
+    assert lookup_property_link(db, url.replace("a1234567", "f1234567"))[0] is None
+    assert canonical_portal("https://trovit.cl.evil.example/detail/" + uuid) != "trovit"
+
+
+def test_trovit_conflicting_claims_are_not_routed():
+    uuid = "a1234567-b123-c123-d123-e123456789ab"
+    url = "https://casas.trovit.cl/detail/" + uuid
+    db = _db()
+    db[PROPERTY_COLLECTION_NAME].update_one({"codigo": CODE}, {"$set": {
+        "publicaciones.trovit.external_id": uuid,
+    }})
+    db[PROPERTY_COLLECTION_NAME].insert_one({
+        "codigo": "99999", "publicaciones": {"trovit": {"external_id": uuid}},
+    })
+    prop, meta = lookup_property_link(db, url)
+    assert prop is None
+    assert meta["error_code"] == "AMBIGUOUS_PROPERTY_REFERENCE"

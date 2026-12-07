@@ -223,6 +223,7 @@ def prepare_pending_assignment_notification(
         "status": "ready", "lead_id": lead["_id"], "cycle_id": cycle_id,
         "owner_user_id": owner_id, "owner_name": owner_name,
         "owner_phone": str(phone_number),
+        "lead_temperature_effective": lead.get("lead_temperature_effective"),
     }
 
 

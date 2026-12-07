@@ -7380,6 +7380,9 @@ async def process_pending_leads_loop():
                         lead_data["target_phone"] = target_phone
                         lead_data["target_name"] = guarded["owner_name"]
                         lead_data["assignment_cycle_id"] = guarded["cycle_id"]
+                        if not admin_only:
+                            # Replace queued temperature with the current verified CRM value.
+                            lead_data["lead_temperature_effective"] = guarded.get("lead_temperature_effective")
                             
                         group_key = (target_phone, "missing_property_admin" if admin_only else "executive")
                         if group_key not in by_executive:

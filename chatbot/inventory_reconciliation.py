@@ -336,4 +336,39 @@ def reconcile_waiting_inventory_events(
     return report
 
 
-__all__ = ["reconcile_waiting_inventory_events", "resume_waiting_event"]
+def reconcile_correlated_prop360_events(db, limit: int = 30) -> dict:
+    """Bounded recovery after Convecta polling, including already ingested events.
+
+    Never sweep old or unrelated leads; require the same strict correlation
+    used during intake before claiming the original inbound event.
+    """
+    from .commercial_intake import _prop360_correlated_reference
+    now = _now()
+    ledger = db["lead_ingest_events"].find({
+        "source_system": "prop360", "status": "assignment_review_required",
+        "property_code": {"$nin": [None, ""]},
+    }, {"lead_id": 1}).sort("_id", -1).limit(max(1, int(limit)))
+    lead_ids = list({row["lead_id"] for row in ledger if row.get("lead_id") is not None})
+    report = {"candidates": 0, "completed": 0, "waiting": 0, "failed": 0, "skipped": 0}
+    if not lead_ids:
+        return report
+    events = db[COLLECTION].find({
+        "lead_id": {"$in": lead_ids}, "commercial_processing_state": WAITING_INVENTORY,
+        "received_at": {"$gte": now - timedelta(days=AUTO_RECONCILE_MAX_AGE_DAYS), "$lte": now},
+    }).sort("received_at", -1).limit(max(1, int(limit)))
+    for event in events:
+        lead = db["leads"].find_one({"_id": event.get("lead_id")})
+        if not lead:
+            continue
+        prop, _meta = _prop360_correlated_reference(db, lead, event, event.get("source_property_code"))
+        if not prop:
+            continue
+        report["candidates"] += 1
+        outcome = resume_waiting_event(db, event)
+        status = outcome.get("status")
+        report[status if status in report else "skipped"] += 1
+    logger.info("[PROP360_CORRELATED_RECONCILE] %s", report)
+    return report
+
+
+__all__ = ["reconcile_waiting_inventory_events", "resume_waiting_event", "reconcile_correlated_prop360_events"]

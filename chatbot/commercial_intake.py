@@ -340,10 +340,11 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
     prop_meta = {}
     if str(raw).lower().startswith(("http://", "https://")) or re.search(r"\bMLC[-_]?\d+\b", str(raw), re.I):
         prop, prop_meta = lookup_property_link(db, raw)
-        if not prop and not prop_meta.get("error_code"):
-            prop, correlated_meta = _prop360_correlated_reference(db, lead, event, raw)
-            if prop:
-                prop_meta = correlated_meta
+        if not prop_meta.get("error_code"):
+            correlated_prop, correlated_meta = _prop360_correlated_reference(db, lead, event, raw)
+            if correlated_prop and (not prop or str(prop.get("codigo") or "") == str(correlated_prop.get("codigo") or "")):
+                prop = correlated_prop
+                prop_meta = {**prop_meta, **correlated_meta}
     else:
         prop = find_property_by_any_identifier(db, raw)
     if not prop:
@@ -749,6 +750,20 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
             "prop360_source_event_id": prop_meta["prop360_source_event_id"]}
            if prop_meta.get("match_method") == "correlated_prop360_event" else {})}})
     _state(db, event["_id"], COMPLETED, "property_resolved_and_routed", now)
+    if prop_meta.get("match_method") == "correlated_prop360_event":
+        prop360_id = prop_meta["prop360_source_event_id"]
+        db["lead_ingest_events"].update_one({
+            "source_system": "prop360", "source_event_id": prop360_id,
+            "lead_id": lead["_id"], "property_code": code,
+            "status": "assignment_review_required",
+        }, {"$set": {"status": "completed", "assignment_cycle_id": cycle["assignment_cycle_id"],
+                     "recovered_via": "correlated_whatsapp_event", "recovered_at": now}})
+        db["leads"].update_one({
+            "_id": lead["_id"], "source_events": {"$elemMatch": {
+                "source_system": "prop360", "source_event_id": prop360_id, "property_code": code,
+                "assignment_cycle_id": None,
+            }},
+        }, {"$set": {"source_events.$.assignment_cycle_id": cycle["assignment_cycle_id"]}})
     completed = db[COLLECTION].find_one({"_id": event["_id"]})
     _release_visit_alert(db, completed)
     return completed

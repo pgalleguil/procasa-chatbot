@@ -89,6 +89,75 @@ def property_reference_identity(raw):
     }
 
 
+def _prop360_correlated_reference(db, lead, event, raw):
+    """Recover an original portal inquiry only from a unique, near-simultaneous
+    Prop360 event already linked to the same canonical lead, never from a
+    generic stored property code or a title match.
+    """
+    from zoneinfo import ZoneInfo
+    portal = canonical_portal(raw)
+    allowed = {
+        "mercadolibre": {"portal inmobiliario", "mercado libre", "mercadolibre"},
+        "portal_inmobiliario": {"portal inmobiliario", "mercado libre", "mercadolibre"},
+        "trovit": {"trovit", "proppit"},
+    }.get(portal)
+    if not allowed or event.get("commercial_processing_state") not in {WAITING_INVENTORY, RECONCILING}:
+        return None, {}
+    if event.get("resolution_error") or event.get("is_test"):
+        return None, {}
+
+    def as_utc(value, local=False):
+        try:
+            dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=ZoneInfo("America/Santiago") if local else timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+    received = as_utc(event.get("received_at"))
+    if not received:
+        return None, {}
+    candidates = []
+    nearby_codes = set()
+    for source in lead.get("source_events") or []:
+        if source.get("source_system") != "prop360":
+            continue
+        contact = as_utc(source.get("contact_date"), local=True)
+        if not contact or abs((contact - received).total_seconds()) > 120:
+            continue
+        code = str(source.get("property_code") or "").strip()
+        event_id = str(source.get("source_event_id") or "").strip()
+        if not code or not event_id:
+            continue
+        nearby_codes.add(code)
+        if str(source.get("portal_source") or "").strip().casefold() not in allowed:
+            continue
+        ledger = db["lead_ingest_events"].find_one({
+            "source_system": "prop360", "source_event_id": event_id,
+            "lead_id": lead["_id"], "property_code": code,
+            "status": {"$in": ["lead_persisted", "commercial_cycle_created",
+                               "notification_enqueued", "completed", "assignment_review_required"]},
+        })
+        if ledger:
+            candidates.append((code, event_id))
+    if len(set(candidates)) != 1 or len(nearby_codes) != 1:
+        return None, {}
+    code, event_id = candidates[0]
+    if str((lead.get("prospecto") or {}).get("codigo") or "").strip() != code:
+        return None, {}
+    prop = find_property_by_any_identifier(db, code)
+    if not prop or str(prop.get("codigo") or "") != code:
+        return None, {}
+    from .property_lookup import operation_from_property_url
+    operation = operation_from_property_url(raw)
+    if operation in {"venta", "arriendo"} and (prop.get("tipo_operacion") or {}).get(operation) is not True:
+        return None, {}
+    return prop, {"portal": portal, "external_id": extract_property_external_id(raw, portal),
+                  "operation": operation, "match_method": "correlated_prop360_event",
+                  "prop360_source_event_id": event_id}
+
+
 def _property_is_active(prop):
     """Do not route a lead to a property explicitly marked inactive."""
     if not isinstance(prop, dict):
@@ -271,6 +340,10 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
     prop_meta = {}
     if str(raw).lower().startswith(("http://", "https://")) or re.search(r"\bMLC[-_]?\d+\b", str(raw), re.I):
         prop, prop_meta = lookup_property_link(db, raw)
+        if not prop and not prop_meta.get("error_code"):
+            prop, correlated_meta = _prop360_correlated_reference(db, lead, event, raw)
+            if prop:
+                prop_meta = correlated_meta
     else:
         prop = find_property_by_any_identifier(db, raw)
     if not prop:
@@ -456,7 +529,22 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
         return db[COLLECTION].find_one({"_id": event["_id"]})
 
     assigned_labels = {"No Asignado", "No asignado", "Sin Asignar", "Sin asignar", ""}
-    if not active_cycle and existing_owner and existing_owner not in assigned_labels:
+    # A Prop360 merge may have written both owner mirrors but failed before
+    # creating the cycle. Only the exact correlated original event permits
+    # completing this partial assignment; unrelated legacy owners stay blocked.
+    repair_owner = bool(
+        not active_cycle
+        and prop_meta.get("match_method") == "correlated_prop360_event"
+        and existing_owner and existing_owner not in assigned_labels
+        and lead.get("ejecutivo_asignado") == existing_owner
+        and previous_prospect.get("ejecutivo") == existing_owner
+        and not lifecycle.get("current_assignment_cycle_id")
+        and not lifecycle.get("assignment_cycle_id")
+        and not lifecycle.get("assigned_to_user_id")
+        and assignment_state.get("issues") == ["assignment_without_active_cycle"]
+        and not db["crm_assignment_cycles"].find_one({"lead_id": {"$in": [lead["_id"], str(lead["_id"])]}})
+    )
+    if not active_cycle and existing_owner and existing_owner not in assigned_labels and not repair_owner:
         current_property = str(
             (lead.get("prospecto") or {}).get("codigo") or lead.get("codigo") or ""
         ).strip()
@@ -522,8 +610,11 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
                    "canonical_assignment_owner_unavailable", now)
             return db[COLLECTION].find_one({"_id": event["_id"]})
     if not reuse:
-        executive, _unused, assignment_type = find_responsible_executive(
-            property_code=code, comuna=comuna, lead_phone=phone)
+        if repair_owner:
+            executive, assignment_type = existing_owner, "PROPERTY"
+        else:
+            executive, _unused, assignment_type = find_responsible_executive(
+                property_code=code, comuna=comuna, lead_phone=phone)
         recipient = db["usuarios"].find_one({"nombre": executive, "is_active": True, "rol": "agente"})
         recipient_phone = (recipient or {}).get("telefono") or (recipient or {}).get("tel") or (recipient or {}).get("movil")
     if not recipient or not recipient_phone:
@@ -653,7 +744,10 @@ def process_inbound(db, *, inbound_provider_id, phone, text, received_at=None,
         "lead_id": fresh["_id"], "resolved_property_code": code,
         "assignment_cycle_id": cycle["assignment_cycle_id"], "assignment_type": assignment_type,
         "notification_id": notification_id, "notification_eligible": True,
-        "property_resolved_at": now, "source_message": str(text or "")}})
+        "property_resolved_at": now, "source_message": str(text or ""),
+        **({"resolution_method": "correlated_prop360_event",
+            "prop360_source_event_id": prop_meta["prop360_source_event_id"]}
+           if prop_meta.get("match_method") == "correlated_prop360_event" else {})}})
     _state(db, event["_id"], COMPLETED, "property_resolved_and_routed", now)
     completed = db[COLLECTION].find_one({"_id": event["_id"]})
     _release_visit_alert(db, completed)

@@ -484,6 +484,21 @@ async def evaluate_sla_alerts(
         ]
         excluded_outside_window = len(cycles) - len(current)
         cycles = current
+        if not cycles:
+            # No candidate can generate an alert. Avoid remote empty-$in
+            # queries while retaining the same report and exclusion counts.
+            return {
+                "as_of": now_utc.isoformat(),
+                "alert_cutover_used": alert_cutover.isoformat(),
+                "total_cycles_evaluated": total_scanned,
+                "current_window_cycles": 0,
+                "included": 0,
+                "excluded_by_reason": {"outside_current_alert_window": excluded_outside_window},
+                "alerts": [],
+                "provider_calls": 0,
+                "writes": 0,
+                "dry_run": True,
+            }
 
     # 3. Pre-fetch management_results for all active cycles
     cycle_ids = [str(c.get("assignment_cycle_id", "")) for c in cycles if c.get("assignment_cycle_id")]

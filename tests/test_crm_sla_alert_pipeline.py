@@ -20,32 +20,48 @@ class Cursor:
     async def to_list(self, length=None): return self.docs[:length] if length else self.docs
 
 
+def _matches_query(doc, query):
+    for key, expected in query.items():
+        if key == "$nor":
+            if any(_matches_query(doc, clause) for clause in expected):
+                return False
+            continue
+        value = doc.get(key)
+        if not isinstance(expected, dict):
+            if value != expected:
+                return False
+            continue
+        for op, operand in expected.items():
+            if op == "$gte":
+                ok = value is not None and value >= operand
+            elif op == "$lt":
+                ok = isinstance(value, datetime) and value < operand
+            elif op == "$in":
+                ok = value in operand
+            elif op == "$exists":
+                ok = (key in doc) == operand
+            elif op == "$ne":
+                ok = value != operand
+            elif op == "$type":
+                assert operand in {"date", "array"}
+                ok = isinstance(value, datetime if operand == "date" else list)
+            elif op == "$not":
+                if "$regex" in operand:
+                    flags = re.IGNORECASE if "i" in operand.get("$options", "") else 0
+                    ok = not isinstance(value, str) or re.search(operand["$regex"], value, flags) is None
+                else:
+                    ok = not _matches_query(doc, {key: operand})
+            else:
+                raise AssertionError(f"unsupported Mongo operator: {op}")
+            if not ok:
+                return False
+    return True
+
+
 class Collection:
     def __init__(self, docs=None): self.docs = list(docs or [])
     def find(self, query, projection=None):
-        out = []
-        for doc in self.docs:
-            ok = True
-            for key, expected in query.items():
-                value = doc.get(key)
-                if isinstance(expected, dict) and "$gte" in expected:
-                    ok = value is not None and value >= expected["$gte"]
-                elif isinstance(expected, dict) and "$in" in expected:
-                    ok = value in expected["$in"]
-                elif isinstance(expected, dict) and "$exists" in expected:
-                    ok = (key in doc) == expected["$exists"]
-                elif isinstance(expected, dict) and "$ne" in expected:
-                    ok = value != expected["$ne"]
-                elif isinstance(expected, dict) and "$not" in expected:
-                    regex = expected["$not"]
-                    assert "$regex" in regex, regex
-                    flags = re.IGNORECASE if "i" in regex.get("$options", "") else 0
-                    ok = not isinstance(value, str) or re.search(regex["$regex"], value, flags) is None
-                elif value != expected:
-                    ok = False
-                if not ok: break
-            if ok: out.append(doc)
-        return Cursor(out)
+        return Cursor([doc for doc in self.docs if _matches_query(doc, query)])
     async def find_one(self, query, *args):
         for doc in self.docs:
             if all(doc.get(k) == v for k, v in query.items()): return dict(doc)
@@ -381,3 +397,51 @@ async def test_live_monitor_does_not_load_leads_with_completed_management():
     assert result["total_cycles_scanned"] == 1
     assert result["persisted"] == 1
     assert lead_queries == [{"_id": {"$in": ["l1"]}}]
+
+
+@pytest.mark.asyncio
+async def test_live_monitor_skips_proven_expired_but_preserves_hot_transitions_and_legacy():
+    db = populated_db()
+    now = cl(10, 5, day=5)
+    recent = cycle("l1", "c1", assigned=cl(9, day=5))
+    normal_old = cycle("old-normal", "old-normal-c", assigned=cl(9))
+    normal_old["temperature_at_assignment"] = "COLD"
+    hot_old = cycle("old-hot", "old-hot-c", assigned=cl(9))
+    hot_new = cycle("new-hot", "new-hot-c", assigned=cl(9))
+    hot_new.update({"hot_started_at": cl(9, day=5),
+                    "temperature_transitioned_at": cl(9, day=5)})
+    legacy_hot = cycle("legacy-hot", "legacy-hot-c", assigned=cl(9))
+    for field in ("hot_started_at", "temperature_transitioned_at", "temperature_on_assignment"):
+        legacy_hot.pop(field)
+    legacy_lead = lead("legacy-hot")
+    legacy_lead["lifecycle"] = {"hot_since": cl(9, day=5)}
+    db["crm_assignment_cycles"].docs = [normal_old, hot_old, recent, hot_new, legacy_hot]
+    db["leads"].docs.extend([lead("old-normal"), lead("old-hot"), lead("new-hot"), legacy_lead])
+    original_find = db["leads"].find
+    queries = []
+
+    def capture_find(query, projection=None):
+        queries.append(query)
+        return original_find(query, projection)
+
+    with patch.object(db["leads"], "find", side_effect=capture_find), \
+         patch("chatbot.crm_sla_alert_pipeline.CRM_SLA_ALERTS_ENABLED", True):
+        result = await run_evaluation_and_persist_once(db=db, now=now)
+    assert result["total_cycles_scanned"] == 3
+    assert result["persisted"] == 3
+    assert queries == [{"_id": {"$in": ["l1", "new-hot", "legacy-hot"]}}]
+
+
+@pytest.mark.parametrize("now,start,expected_excluded", [
+    # Friday evening start must survive Monday morning, including weekends.
+    (datetime(2026, 8, 10, 9, 5), datetime(2026, 8, 7, 18, 55), False),
+    # December 8 is a Chilean holiday: preserve Monday starts on Wednesday.
+    (datetime(2026, 12, 9, 9, 5), datetime(2026, 12, 7, 18, 55), False),
+    (datetime(2026, 12, 9, 9, 5), datetime(2026, 12, 4, 18, 55), True),
+])
+def test_expired_filter_preserves_business_calendar_boundary(now, start, expected_excluded):
+    from chatbot.crm_sla_alert_evaluator import _conservative_expired_cycle_filter
+    now, start = CHILE_TZ.localize(now), CHILE_TZ.localize(start)
+    row = {"temperature_at_assignment": "NORMAL", "sla_started_at": start}
+    query = {"$nor": _conservative_expired_cycle_filter(now)}
+    assert (not _matches_query(row, query)) == expected_excluded

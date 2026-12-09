@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from bson import ObjectId
 
 from .constants import CHILE_TZ
-from .business_calendar import add_business_minutes
+from .business_calendar import add_business_minutes, is_business_day
 from .crm_metrics import (
     INSTRUMENTATION_CUTOVER, VALID_MANAGEMENT_RESULTS,
     calculate_cycle_sla,
@@ -68,6 +68,42 @@ def is_current_alert_deadline(deadline, now) -> bool:
     now = coerce_utc_datetime(now)
     return bool(deadline is not None and now is not None
                 and deadline >= now - timedelta(minutes=SLA_ALERT_BREACH_GRACE_MINUTES))
+
+
+def _conservative_expired_cycle_filter(now) -> list[dict]:
+    """Mongo clauses proving an SLA is older than the live alert window.
+
+    Use the opening of the business day strictly before now minus breach
+    grace. An SLA starting before that opening must finish within that
+    prior business day (the maximum SLA is 180 of its 600 minutes).
+    Only persisted, scalar BSON dates and explicit cycle temperatures are
+    eligible for this optimization. Unknown/legacy evidence stays on the
+    canonical path, notably HOT starts resolved from lead history.
+    """
+    reference = (coerce_utc_datetime(now) - timedelta(
+        minutes=SLA_ALERT_BREACH_GRACE_MINUTES)).astimezone(CHILE_TZ)
+    previous_day = reference.date() - timedelta(days=1)
+    while not is_business_day(previous_day):
+        previous_day -= timedelta(days=1)
+    cutoff = CHILE_TZ.localize(datetime(
+        previous_day.year, previous_day.month, previous_day.day, 9)).astimezone(
+            reference.tzinfo)
+    # Match scalar date only, not arrays containing a date. Non-BSON legacy
+    # strings and missing timestamps are deliberately not inferred here.
+    old_date = {"$type": "date", "$lt": cutoff, "$not": {"$type": "array"}}
+    return [
+        {
+            "temperature_at_assignment": {
+                "$in": ["COLD", "NORMAL", "WARM"], "$not": {"$type": "array"}},
+            "sla_started_at": old_date,
+        },
+        {
+            "temperature_at_assignment": {
+                "$in": ["HOT"], "$not": {"$type": "array"}},
+            "sla_started_at": old_date,
+            "hot_started_at": old_date,
+        },
+    ]
 
 
 def _within_live_alert_window(cycle, lead, now) -> bool:
@@ -450,6 +486,9 @@ async def evaluate_sla_alerts(
             "first_valid_management_at": {"$in": [None, ""]},
             "sla_first_management_status": {"$not": {"$regex": "^completed$", "$options": "i"}},
             "sla_performance_excluded": {"$ne": True},
+            # Exclude only provably expired windows. A fresh HOT transition,
+            # new SLA start or unresolved legacy timestamp remains eligible.
+            "$nor": _conservative_expired_cycle_filter(now_utc),
         })
     cycles_cursor = db["crm_assignment_cycles"].find(
         cycle_query, {"candidate_scores_snapshot": 0})

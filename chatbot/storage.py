@@ -294,6 +294,10 @@ def get_db():
             socketTimeoutMS=20000,
             connectTimeoutMS=10000,
             serverSelectionTimeoutMS=15000,
+            # Compress repetitive BSON commands/results over the Render–Atlas link.
+            # Level 1 limits CPU overhead; the driver negotiates with the server.
+            compressors="zlib",
+            zlibCompressionLevel=1,
             maxIdleTimeMS=45000,
             # Two separate clients exist (sync + Motor); cap each pool so
             # concurrent background loops cannot fan out unlimited reads.
@@ -324,6 +328,10 @@ def get_async_db():
             socketTimeoutMS=20000,
             connectTimeoutMS=10000,
             serverSelectionTimeoutMS=15000,
+            # Compress repetitive BSON commands/results over the Render–Atlas link.
+            # Level 1 limits CPU overhead; the driver negotiates with the server.
+            compressors="zlib",
+            zlibCompressionLevel=1,
             maxIdleTimeMS=45000,
             # Two separate clients exist (sync + Motor); cap each pool so
             # concurrent background loops cannot fan out unlimited reads.

@@ -437,17 +437,29 @@ async def evaluate_sla_alerts(
             "dry_run": True, "alert_cutover_used": None,
         }
 
-    # 1. Fetch active cycles
-    cycles_cursor = db["crm_assignment_cycles"].find({
+    # 1. Fetch active cycles. In live mode exclude durable first-management
+    # evidence at the database, before transferring cycles or their leads.
+    # Missing markers must remain eligible for the legacy result/event check.
+    cycle_query = {
         "unassigned_at": None, "cycle_status": "active",
         "assigned_at": {"$gte": mongo_cutover},
         "assignment_cycle_id": {"$exists": True},
-    }, {"candidate_scores_snapshot": 0})
-    # Live monitoring must cover every active cycle. The batch size is not
-    # a global cap. Fetch only cycle metadata, never ranking snapshots.
+    }
+    if live_current_only:
+        cycle_query.update({
+            "first_valid_management_at": {"$in": [None, ""]},
+            "sla_first_management_status": {"$not": {"$regex": "^completed$", "$options": "i"}},
+            "sla_performance_excluded": {"$ne": True},
+        })
+    cycles_cursor = db["crm_assignment_cycles"].find(
+        cycle_query, {"candidate_scores_snapshot": 0})
+    # No global live cap: every unresolved cycle remains eligible, including
+    # new assignments of leads managed in a different, historical cycle.
+    # Keep the canonical Python guard as defense in depth.
     cycles = [
         cycle for cycle in await cycles_cursor.to_list(length=None if live_current_only else limit_cycles)
         if cycle.get("sla_performance_excluded") is not True
+        and not (live_current_only and is_first_sla_management_completed(cycle))
     ]
     total_scanned = len(cycles)
     if not cycles:
@@ -484,6 +496,21 @@ async def evaluate_sla_alerts(
         ]
         excluded_outside_window = len(cycles) - len(current)
         cycles = current
+        if not cycles:
+            # No candidate can generate an alert. Avoid remote empty-$in
+            # queries while retaining the same report and exclusion counts.
+            return {
+                "as_of": now_utc.isoformat(),
+                "alert_cutover_used": alert_cutover.isoformat(),
+                "total_cycles_evaluated": total_scanned,
+                "current_window_cycles": 0,
+                "included": 0,
+                "excluded_by_reason": {"outside_current_alert_window": excluded_outside_window},
+                "alerts": [],
+                "provider_calls": 0,
+                "writes": 0,
+                "dry_run": True,
+            }
 
     # 3. Pre-fetch management_results for all active cycles
     cycle_ids = [str(c.get("assignment_cycle_id", "")) for c in cycles if c.get("assignment_cycle_id")]

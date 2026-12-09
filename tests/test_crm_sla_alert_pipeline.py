@@ -4,6 +4,7 @@ These tests intentionally exercise the single-switch contract rather than
 environment-controlled canary/dry-run variants.
 """
 from datetime import datetime, timezone
+import re
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +34,13 @@ class Collection:
                     ok = value in expected["$in"]
                 elif isinstance(expected, dict) and "$exists" in expected:
                     ok = (key in doc) == expected["$exists"]
+                elif isinstance(expected, dict) and "$ne" in expected:
+                    ok = value != expected["$ne"]
+                elif isinstance(expected, dict) and "$not" in expected:
+                    regex = expected["$not"]
+                    assert "$regex" in regex, regex
+                    flags = re.IGNORECASE if "i" in regex.get("$options", "") else 0
+                    ok = not isinstance(value, str) or re.search(regex["$regex"], value, flags) is None
                 elif value != expected:
                     ok = False
                 if not ok: break
@@ -348,3 +356,28 @@ async def test_breach_without_management_cta_creates_no_short_link():
     assert result["persisted"] == 1
     assert SHORT_LINK_COLLECTION not in db
     assert "/crm/s/" not in db[COLLECTION].docs[0]["rendered_message"]
+
+
+@pytest.mark.asyncio
+async def test_live_monitor_does_not_load_leads_with_completed_management():
+    db = populated_db()
+    now = cl(10, 5)
+    db["leads"].docs.extend([lead("managed-marker"), lead("managed-status")])
+    marked = cycle("managed-marker", "managed-c1")
+    marked["first_valid_management_at"] = cl(9, 10)
+    completed = cycle("managed-status", "managed-c2")
+    completed["sla_first_management_status"] = "COMPLETED"
+    db["crm_assignment_cycles"].docs.extend([marked, completed])
+    original_find = db["leads"].find
+    lead_queries = []
+
+    def capture_find(query, projection=None):
+        lead_queries.append(query)
+        return original_find(query, projection)
+
+    with patch.object(db["leads"], "find", side_effect=capture_find), \
+         patch("chatbot.crm_sla_alert_pipeline.CRM_SLA_ALERTS_ENABLED", True):
+        result = await run_evaluation_and_persist_once(db=db, now=now)
+    assert result["total_cycles_scanned"] == 1
+    assert result["persisted"] == 1
+    assert lead_queries == [{"_id": {"$in": ["l1"]}}]

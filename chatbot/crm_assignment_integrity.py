@@ -746,6 +746,7 @@ def reconcile_assignment_integrity(
             "sla_first_management_status": 1, "temperature_at_assignment": 1,
             "hot_auto_sla_exemption": 1, "sla_start_status": 1,
             "assigned_by": 1, "owner_notified_at": 1, "sla_started_at": 1,
+            "reason": 1, "transfer_authorization": 1, "reassignment_decision_id": 1,
         })
     cursor = db["crm_assignment_cycles"].find({
         "$or": [

@@ -666,10 +666,10 @@ def persist_assignment_integrity_alerts(
 def _settled_periodic_assignment(db, lead, rows, *, current):
     """Skip only a settled, consistent, canonical current assignment.
 
-    A short initial verification window covers at least two scheduled passes
-    after a new assignment. A new cycle, recent transfer, conflicting mirrors,
-    missing evidence or a pending notification stays eligible for full audit.
-    Historical/manual reconciliation is not affected.
+    No minimum age: once the current cycle has durable first-management
+    evidence (or a verified HOT exemption), it can be skipped immediately.
+    Conflicts, unauthorized visible transfers and pending notifications remain
+    auditable. Historical/manual reconciliation is not affected.
     """
     if not lead:
         return False
@@ -683,17 +683,28 @@ def _settled_periodic_assignment(db, lead, rows, *, current):
     cycle = state.get("cycle") or {}
     if cycle.get("cycle_status") != "active":
         return False
-    cutoff = current - timedelta(minutes=30)
     assigned = coerce_utc_datetime(cycle.get("assigned_at"))
-    if assigned is None or assigned >= cutoff:
+    if assigned is None or assigned > current:
         return False
     for row in rows:
         for field in ("assigned_at", "unassigned_at"):
             value = row.get(field)
             if value not in (None, ""):
                 timestamp = coerce_utc_datetime(value)
-                if timestamp is None or timestamp >= cutoff:
+                if timestamp is None or timestamp > current:
                     return False
+    # Do not let a completed SLA hide an unauthorized ownership transition
+    # in the active/recent candidate history.
+    ordered = sorted(
+        rows, key=lambda row: coerce_utc_datetime(row.get("assigned_at"))
+        or datetime.min.replace(tzinfo=timezone.utc),
+    )
+    for previous, successor in zip(ordered, ordered[1:]):
+        previous_owner = str(previous.get("assigned_to_user_id") or "")
+        successor_owner = str(successor.get("assigned_to_user_id") or "")
+        if previous_owner and previous_owner != successor_owner:
+            if not _valid_transfer_transition(previous, successor, db=db):
+                return False
     if str(cycle.get("sla_start_status") or "").lower() == "pending_notification":
         return False
     if str(cycle.get("assigned_by") or "").lower() == "sla_reassignment" and not (

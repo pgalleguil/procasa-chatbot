@@ -6642,6 +6642,214 @@ async def api_delete_personal_template(request: Request):
     success = await loop.run_in_executor(_WEB_THREAD_POOL, lambda: delete_personal_template(tid, actual_name))
     return {"status": "ok"} if success else {"status": "error"}
 
+def _dynamic_distribution_service():
+    from captacion_distribution import is_captacion_distribution_executive
+    from captacion_distribution_dynamic.service import (
+        DynamicDistributionService,
+        manifest_resolver_from_environment,
+    )
+    from chatbot.storage import get_db
+
+    return DynamicDistributionService(
+        get_db(), distribute_sourced_leads, is_captacion_distribution_executive,
+        enabled_portals=("yapo",), manifest_resolver=manifest_resolver_from_environment,
+    )
+
+
+def _dynamic_distribution_token(request: Request) -> str:
+    token = request.cookies.get("access_token", "")
+    if not token:
+        authorization = request.headers.get("Authorization", "")
+        token = authorization[7:] if authorization.startswith("Bearer ") else ""
+    if not token:
+        raise HTTPException(status_code=401, detail="No autenticado")
+    return token
+
+
+async def _dynamic_distribution_actor(request: Request) -> tuple[dict, str, str]:
+    user = await get_current_user_doc(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Sesión inválida")
+    if str(user.get("rol") or "").strip().lower() not in {"admin", "supervisor"}:
+        raise HTTPException(status_code=403, detail="Distribución comercial requiere rol administrador o supervisor")
+    user_id = str(user.get("_id") or user.get("username") or "")
+    token = _dynamic_distribution_token(request)
+    return user, user_id, token
+
+
+def _dynamic_distribution_csrf(user_id: str, session_token: str) -> str:
+    material = f"captacion-distribution-v1:{user_id}:{hashlib.sha256(session_token.encode()).hexdigest()}"
+    return hmac.new(str(Config.SECRET_KEY).encode("utf-8"), material.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+async def _dynamic_distribution_body(request: Request, user_id: str, session_token: str) -> dict:
+    origin = request.headers.get("Origin")
+    if origin:
+        origin_host = (urlsplit(origin).netloc or "").casefold()
+        request_host = str(request.headers.get("host") or request.url.netloc).casefold()
+        if not origin_host or origin_host != request_host:
+            raise HTTPException(status_code=403, detail="Origen CSRF inválido")
+    supplied = request.headers.get("X-CSRF-Token", "")
+    expected = _dynamic_distribution_csrf(user_id, session_token)
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Token CSRF inválido o vencido")
+    try:
+        length = int(request.headers.get("content-length", "0") or 0)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Tamaño de solicitud inválido") from None
+    if length < 0 or length > 65536:
+        raise HTTPException(status_code=413, detail="Solicitud demasiado grande")
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="JSON inválido") from None
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="El cuerpo debe ser un objeto JSON")
+    return data
+
+
+def _dynamic_session_fingerprint(session_token: str) -> str:
+    return hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+
+
+@app.get("/captacion/distribucion-comercial", response_class=HTMLResponse)
+async def view_dynamic_captacion_distribution(request: Request):
+    user, user_id, session_token = await _dynamic_distribution_actor(request)
+    csrf_token = _dynamic_distribution_csrf(user_id, session_token)
+    return templates.TemplateResponse(request, "captacion_dynamic_distribution.html", {
+        "request": request,
+        "csrf_token": csrf_token,
+        "user_name": user.get("nombre") or user.get("username") or "",
+        "automation_enabled": False,
+    }, headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+
+
+@app.get("/api/captacion/distribucion-dinamica/catalogo")
+async def api_dynamic_captacion_catalog(request: Request, portal: str = Query("yapo"), days: int = Query(14, ge=1, le=90)):
+    await _dynamic_distribution_actor(request)
+    loop = asyncio.get_running_loop()
+    try:
+        data = await loop.run_in_executor(
+            _WORKER_THREAD_POOL,
+            lambda: _dynamic_distribution_service().catalog_data(portal=portal, days=days),
+        )
+        return jsonable_encoder(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("[DISTRIBUCION_DINAMICA] Falló el catálogo")
+        raise HTTPException(status_code=503, detail=f"Catálogo no disponible ({type(exc).__name__})") from exc
+
+
+@app.post("/api/captacion/distribucion-dinamica/simular")
+async def api_dynamic_captacion_preview(request: Request):
+    _user, user_id, session_token = await _dynamic_distribution_actor(request)
+    data = await _dynamic_distribution_body(request, user_id, session_token)
+    batches = data.get("batches")
+    states = data.get("states")
+    communes = data.get("communes")
+    if not isinstance(batches, list) or not isinstance(states, list) or (communes is not None and not isinstance(communes, list)):
+        raise HTTPException(status_code=400, detail="Lotes, clasificaciones o comunas inválidos")
+    try:
+        days = int(data.get("days", 14))
+        total = int(data.get("total"))
+        per_agent = int(data.get("per_agent"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Ventana y límites deben ser enteros") from None
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            _WORKER_THREAD_POOL,
+            lambda: _dynamic_distribution_service().preview(
+                portal=str(data.get("portal") or "yapo"), batches=batches, days=days,
+                states=states, communes=communes, total=total, per_agent=per_agent,
+                target_executive_id=(str(data["target_executive_id"]) if data.get("target_executive_id") else None),
+                actor_id=user_id, session_fingerprint=_dynamic_session_fingerprint(session_token),
+            ),
+        )
+        return jsonable_encoder(result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("[DISTRIBUCION_DINAMICA] Falló la simulación")
+        raise HTTPException(status_code=503, detail=f"No se pudo simular ({type(exc).__name__})") from exc
+
+
+@app.post("/api/captacion/distribucion-dinamica/confirmar")
+async def api_dynamic_captacion_confirm(request: Request):
+    _user, user_id, session_token = await _dynamic_distribution_actor(request)
+    data = await _dynamic_distribution_body(request, user_id, session_token)
+    token = str(data.get("token") or "")
+    if not token:
+        raise HTTPException(status_code=400, detail="Falta la simulación aprobada")
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            _WORKER_THREAD_POOL,
+            lambda: _dynamic_distribution_service().confirm(
+                token=token, actor_id=user_id,
+                session_fingerprint=_dynamic_session_fingerprint(session_token),
+            ),
+        )
+        app.state.captacion_stats_cache = {}
+        return jsonable_encoder(result)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("[DISTRIBUCION_DINAMICA] Confirmación requiere conciliación")
+        raise HTTPException(status_code=503, detail=f"Conciliación requerida ({type(exc).__name__}); no reintentes automáticamente") from exc
+
+
+@app.post("/api/captacion/distribucion-dinamica/actualizar-disponibilidad")
+async def api_dynamic_captacion_refresh_availability(request: Request):
+    _user, user_id, session_token = await _dynamic_distribution_actor(request)
+    data = await _dynamic_distribution_body(request, user_id, session_token)
+    batches = data.get("batches")
+    if not isinstance(batches, list):
+        raise HTTPException(status_code=400, detail="Selecciona al menos un lote")
+    try:
+        days = int(data.get("days", 14))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Ventana inválida") from None
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            _WORKER_THREAD_POOL,
+            lambda: _dynamic_distribution_service().enqueue_availability_refresh(
+                portal=str(data.get("portal") or "yapo"), batches=batches,
+                days=days, actor_id=user_id,
+            ),
+        )
+        return jsonable_encoder(result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("[DISTRIBUCION_DINAMICA] No se pudo encolar verificación")
+        raise HTTPException(status_code=503, detail=f"No se pudo encolar ({type(exc).__name__})") from exc
+
+
+@app.get("/api/captacion/distribucion-dinamica/historial")
+async def api_dynamic_captacion_history(request: Request, limit: int = Query(50, ge=1, le=100)):
+    await _dynamic_distribution_actor(request)
+    loop = asyncio.get_running_loop()
+    try:
+        service = _dynamic_distribution_service()
+        distribution_rows = await loop.run_in_executor(_WORKER_THREAD_POOL, lambda: service.history(limit=limit))
+        from captacion_distribution_dynamic.service import AVAILABILITY_COLLECTION
+        availability_rows = await loop.run_in_executor(
+            _WORKER_THREAD_POOL,
+            lambda: list(service.db[AVAILABILITY_COLLECTION].find(
+                {}, {"status": 1, "portal": 1, "batch_ids": 1, "created_at": 1,
+                     "processed_count": 1, "total_count": 1, "error_reason": 1},
+            ).sort("created_at", -1).limit(limit)),
+        )
+        return jsonable_encoder({"distribution": distribution_rows, "availability_refresh": availability_rows})
+    except Exception as exc:
+        logger.exception("[DISTRIBUCION_DINAMICA] Falló historial")
+        raise HTTPException(status_code=503, detail=f"Historial no disponible ({type(exc).__name__})") from exc
+
+
+
 @app.post("/api/captacion/distribute")
 async def api_distribute_captacion(request: Request):
     user = await get_current_user_doc(request)

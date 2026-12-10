@@ -833,6 +833,7 @@ def assign_captacion_candidate_atomically(
     assignment_version: str = "global_distribution_v1",
     set_estado: str | None = "NUEVO",
     source_portals: set[str] | frozenset[str] | None = None,
+    candidate_scope: dict[str, Any] | None = None,
 ) -> str:
     """Single final gate + atomic write used by every assignment route."""
     now = now or utcnow()
@@ -845,6 +846,86 @@ def assign_captacion_candidate_atomically(
         return "stale"
     if source_portals and portal_key(fresh) not in source_portals:
         return "portal"
+    scope = candidate_scope or None
+    scope_listing_ids: set[str] = set()
+    scope_batch_ids: set[str] = set()
+    scope_states: set[str] = set()
+    scope_communes: set[str] = set()
+    scope_markers: tuple[str, ...] = ()
+    if scope:
+        from datetime import datetime as _datetime
+
+        portal = str(scope.get("portal") or "").strip().lower()
+        scope_listing_ids = {str(value) for value in scope.get("listing_ids") or []}
+        scope_batch_ids = {str(value) for value in scope.get("batch_ids") or []}
+        scope_states = {str(value) for value in scope.get("classification_states") or []}
+        scope_communes = {str(value) for value in scope.get("communes") or []}
+        scope_markers = tuple(str(value) for value in scope.get("batch_marker_fields") or ())
+        listing_id = str(fresh.get("listing_id") or "")
+        if portal and portal_key(fresh) != portal:
+            return "portal"
+        if not listing_id or (scope_listing_ids and listing_id not in scope_listing_ids):
+            return "listing_scope"
+        if scope.get("require_batch_scope") and (not scope_batch_ids or not scope_markers):
+            return "batch_scope"
+        if scope_batch_ids:
+            membership = set()
+            for marker in scope_markers:
+                value: Any = fresh
+                for part in marker.split("."):
+                    value = value.get(part) if isinstance(value, dict) else None
+                if value not in (None, ""):
+                    membership.add(str(value))
+            if not scope_batch_ids.intersection(membership):
+                return "batch_scope"
+        classification_state = str((fresh.get("classification") or {}).get("state") or "")
+        batch_classification = str((fresh.get("yapo_batch_classification") or {}).get("state") or "")
+        if scope_states and classification_state not in scope_states:
+            return "quality"
+        if batch_classification and batch_classification != classification_state:
+            return "quality"
+        if fresh.get("operational_collection_hold") is True or (
+            fresh.get("operational_batch_incomplete") is True
+            and fresh.get("yapo_operational_item_verified") is not True
+        ):
+            return "quality"
+        if (fresh.get("gestion") or {}).get("semantic_review_hold") is True:
+            return "managed"
+        if fresh.get("pipeline_complete") is not True or fresh.get("processing_state") != "CLASSIFIED":
+            return "quality"
+        if fresh.get("availability_status") != "ACTIVO":
+            return "quality"
+        if fresh.get("html_validation_status") != "OK" or fresh.get("filter_status") != "PASA":
+            return "quality"
+        checked = fresh.get("availability_checked_at")
+        expected = (scope.get("expected_by_listing_id") or {}).get(listing_id) or {}
+        expected_checked = expected.get("availability_checked_at")
+        if expected_checked is None or checked != expected_checked:
+            return "availability_changed"
+        try:
+            parsed_checked = checked
+            if isinstance(parsed_checked, str):
+                parsed_checked = _datetime.fromisoformat(parsed_checked.replace("Z", "+00:00"))
+            if not isinstance(parsed_checked, _datetime):
+                return "quality"
+            if parsed_checked.tzinfo is None:
+                parsed_checked = parsed_checked.replace(tzinfo=timezone.utc)
+            max_age_hours = float(scope.get("availability_max_age_hours") or 24)
+            if now.astimezone(timezone.utc) - parsed_checked.astimezone(timezone.utc) > timedelta(hours=max_age_hours):
+                return "availability_stale"
+        except (TypeError, ValueError, OverflowError):
+            return "quality"
+        expected_state = expected.get("classification_state")
+        if expected_state and expected_state != classification_state:
+            return "classification_changed"
+        expected_classification = expected.get("classification_document")
+        if expected_classification is not None and fresh.get("classification") != expected_classification:
+            return "classification_changed"
+        commune_slug = fresh.get("comuna_slug") or normalize_commune_canonical(fresh.get("comuna") or "")
+        if scope_communes and commune_slug not in scope_communes:
+            return "commune_scope"
+        if expected.get("commune_slug") is not None and commune_slug != expected.get("commune_slug"):
+            return "commune_changed"
     if is_terminal_state((fresh.get("gestion") or {}).get("estado")):
         return "terminal"
     if not _agent_is_active(db, agent):
@@ -904,12 +985,57 @@ def assign_captacion_candidate_atomically(
         "pipeline_complete": True,
         "gestion.semantic_review_hold": {"$ne": True},
     })
+    if scope:
+        atomic_filter["listing_id"] = str(fresh.get("listing_id") or "")
+        atomic_filter["origen"] = str(scope.get("portal") or "yapo").strip().lower()
+        atomic_filter.update({
+            "processing_state": "CLASSIFIED",
+            "pipeline_complete": True,
+            "availability_status": "ACTIVO",
+            "availability_checked_at": (scope.get("expected_by_listing_id") or {}).get(
+                str(fresh.get("listing_id") or ""), {}
+            ).get("availability_checked_at"),
+            "html_validation_status": "OK",
+            "filter_status": "PASA",
+            "operational_collection_hold": {"$ne": True},
+            "$or": [
+                {"operational_batch_incomplete": {"$ne": True}},
+                {"operational_batch_incomplete": True, "yapo_operational_item_verified": True},
+            ],
+        })
+        expected_state = (scope.get("expected_by_listing_id") or {}).get(
+            str(fresh.get("listing_id") or ""), {}
+        ).get("classification_state")
+        if expected_state:
+            atomic_filter["classification.state"] = expected_state
+        expected_classification = (scope.get("expected_by_listing_id") or {}).get(
+            str(fresh.get("listing_id") or ""), {}
+        ).get("classification_document")
+        if expected_classification is not None:
+            atomic_filter["classification"] = expected_classification
+        expected_guard = (scope.get("expected_by_listing_id") or {}).get(
+            str(fresh.get("listing_id") or ""), {}
+        )
+        if expected_guard.get("has_batch_classification_state"):
+            atomic_filter["yapo_batch_classification.state"] = expected_guard.get(
+                "yapo_batch_classification_state"
+            )
+        else:
+            atomic_filter["yapo_batch_classification.state"] = {"$exists": False}
+        if expected_guard.get("has_comuna_slug"):
+            atomic_filter["comuna_slug"] = expected_guard.get("comuna_slug_value")
+        elif expected_guard.get("has_comuna"):
+            atomic_filter["comuna"] = expected_guard.get("comuna_value")
+        if scope_batch_ids:
+            atomic_filter.setdefault("$and", []).append({
+                "$or": [{marker: {"$in": sorted(scope_batch_ids)}} for marker in scope_markers]
+            })
     if mode == "new":
-        atomic_filter.update(distribution_unassigned_clause())
+        atomic_filter.setdefault("$and", []).append(distribution_unassigned_clause())
     elif mode == "reassign":
         if not expected_current_filter:
             return "race_condition"
-        atomic_filter.update(expected_current_filter)
+        atomic_filter.setdefault("$and", []).append(expected_current_filter)
     else:
         return "invalid_mode"
     set_fields = {

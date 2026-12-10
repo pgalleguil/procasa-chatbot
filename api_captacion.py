@@ -3017,6 +3017,7 @@ def _atomic_assign_distribution_candidate(
     reason="weighted_commune_background",
     assignment_version="v2_bounded_weighted_commune",
     set_estado="NUEVO",
+    candidate_scope=None,
 ):
     """Compatibility wrapper for the one shared final assignment gate."""
     status = assign_captacion_candidate_atomically(
@@ -3035,6 +3036,7 @@ def _atomic_assign_distribution_candidate(
         assignment_version=assignment_version,
         set_estado=set_estado,
         source_portals=GLOBAL_PORTAL_ALIASES,
+        candidate_scope=candidate_scope,
     )
     return "already_assigned" if status == "race_condition" and mode == "new" else status
 
@@ -3048,6 +3050,11 @@ def distribute_sourced_leads(
     target_executive_id=None,
     candidate_listing_ids=None,
     candidate_portal=None,
+    candidate_batch_ids=None,
+    candidate_classifications=None,
+    candidate_communes=None,
+    candidate_guards=None,
+    max_per_agent=None,
 ):
     """Distribute one bounded batch, optionally scoped to a run and recipient.
 
@@ -3057,14 +3064,72 @@ def distribute_sourced_leads(
     """
     started_at = datetime.now(timezone.utc)
     run_id = str(uuid.uuid4())
-    requested_batch = int(batch_size or Config.CAPTACION_DISTRIBUTION_BATCH_SIZE)
+    if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) < 1):
+        raise ValueError("batch_size debe ser un entero positivo")
+    requested_batch = int(batch_size if batch_size is not None else Config.CAPTACION_DISTRIBUTION_BATCH_SIZE)
+    scoped_portal = str(candidate_portal or "").strip().lower() or None
+    scoped_ids = None
+    scoped_batches = None
+    scoped_states = set(DISTRIBUTION_STATES)
+    scoped_communes = None
+    if scoped_portal is not None:
+        if scoped_portal not in GLOBAL_PORTAL_ALIASES:
+            raise ValueError("candidate_portal no está habilitado en el distribuidor central")
+        if candidate_listing_ids is None or isinstance(candidate_listing_ids, (str, bytes)):
+            raise ValueError("Un alcance por portal exige una lista explícita de IDs")
+        scoped_ids = {str(value).strip() for value in candidate_listing_ids if value is not None and str(value).strip()}
+        if len(scoped_ids) > 10000:
+            raise ValueError("El alcance excede el máximo de seguridad")
+        if candidate_batch_ids is not None:
+            if isinstance(candidate_batch_ids, (str, bytes)):
+                raise ValueError("candidate_batch_ids debe ser una lista")
+            scoped_batches = {str(value).strip() for value in candidate_batch_ids if value is not None and str(value).strip()}
+            if len(scoped_batches) > 500:
+                raise ValueError("Demasiados lotes seleccionados")
+            if not scoped_batches:
+                raise ValueError("Una selección explícita de lotes no puede estar vacía")
+        if scoped_portal == "yapo" and not scoped_batches:
+            raise ValueError("La distribución YAPO exige un alcance explícito de lotes")
+        if candidate_classifications is not None:
+            if isinstance(candidate_classifications, (str, bytes)):
+                raise ValueError("candidate_classifications debe ser una lista")
+            scoped_states = {str(value).strip() for value in candidate_classifications}
+            if not scoped_states or not scoped_states <= set(DISTRIBUTION_STATES):
+                raise ValueError("Clasificaciones fuera de la política central")
+        if candidate_communes is not None:
+            if isinstance(candidate_communes, (str, bytes)):
+                raise ValueError("candidate_communes debe ser una lista")
+            scoped_communes = {
+                normalize_commune_canonical(str(value))
+                for value in candidate_communes if value is not None and str(value).strip()
+            }
+            if not scoped_communes or len(scoped_communes) > 200:
+                raise ValueError("candidate_communes está vacío o excede el límite")
+        if candidate_guards is not None and (not isinstance(candidate_guards, dict) or len(candidate_guards) > 10000):
+            raise ValueError("candidate_guards inválido")
+        if scoped_portal == "yapo" and not dry_run and candidate_guards is None:
+            raise ValueError("La confirmación YAPO requiere snapshots de elegibilidad para la compuerta atómica")
+        if scoped_portal == "yapo" and not dry_run and set(candidate_guards) != scoped_ids:
+            raise ValueError("Los snapshots deben cubrir exactamente todos los IDs confirmados")
+    effective_max_per_agent = int(max_per_agent or Config.CAPTACION_DISTRIBUTION_MAX_PER_EXECUTIVE)
+    if scoped_portal is not None:
+        if isinstance(max_per_agent, bool) or effective_max_per_agent < 1:
+            raise ValueError("max_per_agent debe ser positivo")
+        if effective_max_per_agent > int(Config.CAPTACION_DISTRIBUTION_MAX_PER_EXECUTIVE):
+            raise ValueError("max_per_agent excede el límite vigente de Config")
+        configured_max_total = int(getattr(
+            Config, "CAPTACION_DISTRIBUTION_DYNAMIC_MAX_TOTAL",
+            Config.CAPTACION_DISTRIBUTION_BATCH_SIZE,
+        ))
+        if requested_batch > configured_max_total:
+            raise ValueError("batch_size excede el límite dinámico configurado")
     metrics = {
         "_id": run_id,
         "run_id": run_id,
         "started_at": started_at,
         "source": str(trigger_source),
         "dry_run": bool(dry_run),
-        "portal_scope": [str(candidate_portal).strip().lower()] if candidate_portal else sorted(GLOBAL_PORTAL_ALIASES),
+        "portal_scope": [scoped_portal] if scoped_portal else sorted(GLOBAL_PORTAL_ALIASES),
         "batch_requested": requested_batch,
         "batch_selected": 0,
         "evaluated": 0,
@@ -3078,7 +3143,7 @@ def distribute_sourced_leads(
         "active_workable_backlog_before": {},
         "priority_workload_policy": "ACTIVE_WORKABLE_BACKLOG",
         "max_open_per_executive": int(Config.CAPTACION_MAX_OPEN_ASSIGNMENTS_PER_EXECUTIVE),
-        "max_per_executive_per_run": int(Config.CAPTACION_DISTRIBUTION_MAX_PER_EXECUTIVE),
+        "max_per_executive_per_run": effective_max_per_agent,
         "terminal_states": list(CAPTACION_TERMINAL_STATES),
         "open_status_policy": "missing_or_unknown_counted_as_open",
         "lock_acquired": False,
@@ -3098,6 +3163,21 @@ def distribute_sourced_leads(
         "failure_stage": "",
         "phase_ms": {},
     }
+    if scoped_portal is not None and not scoped_ids:
+        if dry_run:
+            return {
+                "run_id": run_id,
+                "dry_run": True,
+                "portal_scope": [scoped_portal],
+                "evaluated": 0,
+                "eligible_found": 0,
+                "batch_selected": 0,
+                "selected_preview": [],
+                "simulated_assigned": 0,
+                "assigned": 0,
+                "candidate_scope_empty": True,
+            }
+        return 0
     try:
         db = get_db()
     except Exception:
@@ -3155,6 +3235,12 @@ def distribute_sourced_leads(
             logger.info("[DISTRIBUCION] 0 agentes elegibles.")
             return 0
 
+        if target_executive_id is not None:
+            target_executive_id = str(target_executive_id).strip()
+            agents = [agent for agent in agents if agent["id"] == target_executive_id]
+            if not agents:
+                raise ValueError("El ejecutivo no está activo o ya no es elegible")
+
         agent_by_id = {agent["id"]: agent for agent in agents}
         distribution_stage = "open_workloads_query"
         phase_start = _perf_time.perf_counter()
@@ -3172,7 +3258,7 @@ def distribute_sourced_leads(
         metrics["open_workload_before"] = dict(open_workload)
         metrics["active_workable_backlog_before"] = dict(active_workable_backlog)
         max_open = int(Config.CAPTACION_MAX_OPEN_ASSIGNMENTS_PER_EXECUTIVE)
-        max_per_agent = int(Config.CAPTACION_DISTRIBUTION_MAX_PER_EXECUTIVE)
+        max_per_agent = effective_max_per_agent
         batch_size = max(1, requested_batch)
 
         eligible_query = _distribution_candidate_query(
@@ -3308,6 +3394,23 @@ def distribute_sourced_leads(
         for prop, best_id in plan:
             try:
                 distribution_stage = f"atomic_assignment:{prop.get('listing_id') or prop.get('_id')}"
+                atomic_scope = None
+                if scoped_portal == "yapo":
+                    from captacion_distribution_dynamic.catalogo_lotes import MARKERS
+
+                    atomic_scope = {
+                        "portal": scoped_portal,
+                        "listing_ids": scoped_ids,
+                        "batch_ids": scoped_batches or set(),
+                        "classification_states": scoped_states,
+                        "communes": scoped_communes or set(),
+                        "batch_marker_fields": [marker for marker, _ in MARKERS],
+                        "availability_max_age_hours": int(getattr(
+                            Config, "CAPTACION_DISTRIBUTION_AVAILABILITY_MAX_AGE_HOURS", 24
+                        )),
+                        "expected_by_listing_id": candidate_guards or {},
+                        "require_batch_scope": True,
+                    }
                 status = _atomic_assign_distribution_candidate(
                     db,
                     coll,
@@ -3317,6 +3420,7 @@ def distribute_sourced_leads(
                     now,
                     run_load=run_load.get(best_id, 0),
                     max_per_agent=max_per_agent,
+                    candidate_scope=atomic_scope,
                 )
             except Exception:
                 metrics["errors"] += 1

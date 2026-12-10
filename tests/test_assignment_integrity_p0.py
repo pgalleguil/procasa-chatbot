@@ -686,7 +686,7 @@ def test_periodic_integrity_skips_settled_current_assignments_but_preserves_new_
             row["reassignment_state"] = "AWAITING_OWNER_NOTIFICATION"
         db["crm_assignment_cycles"].insert_one(row)
         if name == "duplicate":
-            db["crm_assignment_cycles"].insert_one(dict(row, assignment_cycle_id="other-cycle"))
+            db["crm_assignment_cycles"].insert_one(dict(row, _id=ObjectId(), assignment_cycle_id="other-cycle"))
 
     original = integrity._notification_findings
     inspected = []
@@ -698,10 +698,11 @@ def test_periodic_integrity_skips_settled_current_assignments_but_preserves_new_
     report = reconcile_assignment_integrity(
         db, now=now, persist_alerts=False, periodic_unsettled_only=True)
     assert report["leads_screened"] == 10
-    assert report["settled_skipped"] == 3
-    assert report["leads_checked"] == 7
-    assert set(inspected) == {"pending", "recent", "conflict", "invalid_exempt",
+    assert report["settled_skipped"] == 4
+    assert report["leads_checked"] == 6
+    assert set(inspected) == {"pending", "conflict", "invalid_exempt",
                              "transfer", "duplicate", "orphan"}
+    assert "recent" not in inspected  # managed within minutes of assignment
     # A later reassignment must never inherit the completed prior SLA.
     db["crm_assignment_cycles"].update_one({"assignment_cycle_id": "cycle-managed"},
         {"$set": {"cycle_status": "closed", "unassigned_at": now}})
@@ -715,10 +716,34 @@ def test_periodic_integrity_skips_settled_current_assignments_but_preserves_new_
     inspected.clear()
     report = reconcile_assignment_integrity(
         db, now=now, persist_alerts=False, periodic_unsettled_only=True)
-    assert report["settled_skipped"] == 2
+    assert report["settled_skipped"] == 3
     assert "managed" in inspected
 
     inspected.clear()
     full = reconcile_assignment_integrity(db, now=now, persist_alerts=False)
     assert full["leads_checked"] == 10
     assert full["settled_skipped"] == 0
+
+
+def test_settled_periodic_assignment_checks_transfer_authorization_without_waiting():
+    from datetime import timedelta
+    from chatbot.crm_assignment_integrity import _settled_periodic_assignment
+
+    db = mongomock.MongoClient().settled_transfer
+    now = datetime(2026, 12, 9, 22, tzinfo=timezone.utc)
+    previous = {"assignment_cycle_id": "old", "assigned_to_user_id": "former",
+                "assigned_at": now - timedelta(days=1),
+                "unassigned_at": now - timedelta(minutes=2), "cycle_status": "closed"}
+    current = {"assignment_cycle_id": "new", "assigned_to_user_id": "owner",
+               "assigned_to_display_name": "Executive", "cycle_status": "active",
+               "assigned_at": now - timedelta(minutes=2), "unassigned_at": None,
+               "first_valid_management_at": now - timedelta(minutes=1)}
+    lead = {"_id": "lead", "ejecutivo_asignado": "Executive",
+            "prospecto": {"ejecutivo": "Executive"},
+            "lifecycle": {"current_assignment_cycle_id": "new", "assigned_to_user_id": "owner"}}
+    assert not _settled_periodic_assignment(db, lead, [previous, current], current=now)
+    current.update({"reason": "crm_list_admin", "assigned_by": "admin@example.com",
+                    "transfer_authorization": {"kind": "administrative", "actor": "admin@example.com"}})
+    assert _settled_periodic_assignment(db, lead, [previous, current], current=now)
+    current.pop("first_valid_management_at")
+    assert not _settled_periodic_assignment(db, lead, [previous, current], current=now)

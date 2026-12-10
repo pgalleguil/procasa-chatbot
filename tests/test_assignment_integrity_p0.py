@@ -644,3 +644,81 @@ def test_system_misassignment_cycle_is_excluded_from_sla_performance():
     assert records[0]["excluded_origin"] is True
     assert records[0]["is_current_policy_active"] is False
     assert current_policy_active(records) == []
+
+
+def test_periodic_integrity_skips_settled_current_assignments_but_preserves_new_and_conflicting_cycles(monkeypatch):
+    from datetime import timedelta
+    from chatbot import crm_assignment_integrity as integrity
+    from chatbot import crm_hot_linked_auto as hot
+
+    db = mongomock.MongoClient().settled_integrity
+    now = datetime(2026, 12, 9, 22, tzinfo=timezone.utc)
+    old = now - timedelta(days=2)
+    for name in ("managed", "completed", "pending", "recent", "conflict",
+                 "exempt", "invalid_exempt", "transfer", "duplicate", "orphan"):
+        cycle_id = "cycle-" + name
+        db["leads"].insert_one({
+            "_id": name, "ejecutivo_asignado": "Executive",
+            "prospecto": {"ejecutivo": "Executive" if name != "conflict" else "Other"},
+            "lifecycle": {"current_assignment_cycle_id": cycle_id,
+                          "assigned_to_user_id": "owner"},
+            "messages": [{"role": "assistant", "content": "Executive"}],
+        })
+        if name == "orphan":
+            continue
+        row = {"lead_id": name, "assignment_cycle_id": cycle_id,
+               "cycle_status": "active", "unassigned_at": None,
+               "assigned_at": now - timedelta(minutes=5) if name == "recent" else old,
+               "assigned_to_user_id": "owner", "assigned_to_display_name": "Executive"}
+        if name in ("managed", "recent", "conflict", "transfer", "duplicate"):
+            row["first_valid_management_at"] = now - timedelta(minutes=1)
+        if name == "completed":
+            row["sla_first_management_status"] = "COMPLETED"
+        if name in ("exempt", "invalid_exempt"):
+            row.update({"temperature_at_assignment": "HOT", "hot_auto_sla_exemption": {
+                "status": "active", "kind": hot.KIND, "policy_version": hot.POLICY,
+                "provider_message_id": "accepted", "assignment_cycle_id": cycle_id,
+                "executive_id": "owner" if name == "exempt" else "wrong-owner",
+                "session_id": "123", "accepted_at": old + timedelta(minutes=1),
+                "outbox_id": "outbox",
+            }})
+        if name == "transfer":
+            row["reassignment_state"] = "AWAITING_OWNER_NOTIFICATION"
+        db["crm_assignment_cycles"].insert_one(row)
+        if name == "duplicate":
+            db["crm_assignment_cycles"].insert_one(dict(row, assignment_cycle_id="other-cycle"))
+
+    original = integrity._notification_findings
+    inspected = []
+    def observe(db_arg, lead_id, cycles, *, notifications=None):
+        inspected.append(lead_id)
+        return original(db_arg, lead_id, cycles, notifications=notifications)
+
+    monkeypatch.setattr(integrity, "_notification_findings", observe)
+    report = reconcile_assignment_integrity(
+        db, now=now, persist_alerts=False, periodic_unsettled_only=True)
+    assert report["leads_screened"] == 10
+    assert report["settled_skipped"] == 3
+    assert report["leads_checked"] == 7
+    assert set(inspected) == {"pending", "recent", "conflict", "invalid_exempt",
+                             "transfer", "duplicate", "orphan"}
+    # A later reassignment must never inherit the completed prior SLA.
+    db["crm_assignment_cycles"].update_one({"assignment_cycle_id": "cycle-managed"},
+        {"$set": {"cycle_status": "closed", "unassigned_at": now}})
+    db["crm_assignment_cycles"].insert_one({
+        "lead_id": "managed", "assignment_cycle_id": "new-cycle",
+        "cycle_status": "active", "assigned_at": now, "unassigned_at": None,
+        "assigned_to_user_id": "owner", "assigned_to_display_name": "Executive",
+    })
+    db["leads"].update_one({"_id": "managed"},
+        {"$set": {"lifecycle.current_assignment_cycle_id": "new-cycle"}})
+    inspected.clear()
+    report = reconcile_assignment_integrity(
+        db, now=now, persist_alerts=False, periodic_unsettled_only=True)
+    assert report["settled_skipped"] == 2
+    assert "managed" in inspected
+
+    inspected.clear()
+    full = reconcile_assignment_integrity(db, now=now, persist_alerts=False)
+    assert full["leads_checked"] == 10
+    assert full["settled_skipped"] == 0

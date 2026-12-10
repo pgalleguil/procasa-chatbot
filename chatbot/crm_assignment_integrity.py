@@ -673,6 +673,10 @@ def _settled_periodic_assignment(db, lead, rows, *, current):
     """
     if not lead:
         return False
+    active_rows = [row for row in rows if row.get("unassigned_at") is None
+                   and row.get("cycle_status") in {"active", None}]
+    if len(active_rows) != 1:
+        return False
     state = assignment_context(db, lead, active_cycles_override=rows)
     if state.get("status") != "consistent":
         return False

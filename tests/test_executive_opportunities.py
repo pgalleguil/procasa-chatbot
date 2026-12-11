@@ -203,3 +203,46 @@ def test_offer_has_priority_over_later_visit_and_secondary_information():
     assert active["intent"] == "GIVE_OFFER"
     assert count == 3
     assert any(x["intent"] == "ASK_VISIT" for x in ledger)
+
+
+def test_terminal_search_completion_closes_visit_and_greeting_does_not_revive_it():
+    visit = turn("customer", "Me interesa visitar la casa", 1)
+    ledger, _, _ = update([visit])
+    done = turn("customer", "Ya encontré una casa", 2)
+    ledger, active, count = update([done], ledger)
+    assert count == 0 and active is None
+    assert ledger[0]["status"] == "DESCARTADA"
+    ledger, active, count = update([turn("customer", "Gracias", 3)], ledger)
+    assert count == 0 and active is None
+
+
+def test_property_scope_change_does_not_reassign_historical_visit():
+    visit = turn("customer", "Me interesa visitar la casa", 1)
+    args = dict(cycle_id=CYCLE, session_id=SESSION, owner_id=OWNER)
+    ledger, active, _ = merge_opportunities([visit], [],
+        classify_hybrid([visit], llm_enabled=False), property_code="100", operation="Venta", **args)
+    assert active["property_code"] == "100"
+    new = turn("customer", "Quiero visitar la propiedad", 3)
+    boundary = (BASE + timedelta(minutes=2)).isoformat()
+    ledger, active, count = merge_opportunities([visit, new], ledger,
+        classify_hybrid([visit, new], llm_enabled=False), property_code="200",
+        operation="Arriendo", scope_since=boundary,
+        previous_scope={"property_code":"100", "operation":"Venta"}, **args)
+    assert count == 1
+    assert active["property_code"] == "200" and active["operation"] == "Arriendo"
+    assert ledger[0]["status"] == "DESCARTADA"
+    assert ledger[0]["closed_reason"] == "property_scope_changed"
+
+
+def test_order_is_progress_not_completed_visit():
+    from chatbot.executive_opportunities import reconcile_visit_document
+    visit = turn("customer", "Me interesa visitarla", 1)
+    args = dict(cycle_id=CYCLE, session_id=SESSION, owner_id=OWNER,
+                property_code="100", operation="Venta")
+    ledger, _, _ = merge_opportunities([visit], [],
+        classify_hybrid([visit], llm_enabled=False), **args)
+    ledger, active, count = reconcile_visit_document(
+        ledger, {"milestone":"ORDEN_FIRMADA"}, **args)
+    assert count == 1 and active["status"] == "EN_GESTION"
+    assert active["visit_milestone"] == "ORDEN_FIRMADA"
+    assert active["next_step_hint"] == "COORDINAR_HORARIO_VISITA"

@@ -44,6 +44,35 @@ def test_effective_classification_wins_and_batch_difference_is_explained():
     assert indicator["comparison_label"] == "Lote YAPO: INCIERTO"
 
 
+def test_effective_state_has_priority_over_final_state_and_is_compared_to_batch():
+    matching = build_yapo_classification_indicator({
+        "origen": "yapo",
+        "classification": {
+            "effective_state": "OWNER_PROBABLE",
+            "final_state": "OWNER_CONFIRMED",
+        },
+        "yapo_batch_classification": {"state": "DUEÑO_PROBABLE"},
+    })
+    assert matching["state"] == "DUEÑO_PROBABLE"
+    assert matching["effective_state"] == "DUEÑO_PROBABLE"
+    assert matching["batch_state"] == "DUEÑO_PROBABLE"
+    assert matching["conflict"] is False
+    assert "coincide con yapo_batch_classification" in matching["title"]
+
+    conflict = build_yapo_classification_indicator({
+        "origen": "yapo",
+        "classification": {
+            "effective_state": "BROKER_PROBABLE",
+            "final_state": "OWNER_CONFIRMED",
+        },
+        "yapo_batch_classification": {"state": "BROKER_CONFIRMED"},
+    })
+    assert conflict["state"] == "CORREDOR_PROBABLE"
+    assert conflict["batch_state"] == "CORREDOR_SEGURO"
+    assert conflict["conflict"] is True
+    assert conflict["comparison_label"] == "Lote YAPO: CORREDOR_SEGURO"
+
+
 def test_supported_effective_fields_and_canonical_aliases_are_displayed():
     cases = (
         ({"classification": {"final": "BROKER_CONFIRMED"}}, "CORREDOR_SEGURO"),
@@ -112,10 +141,47 @@ def test_list_indicator_renders_for_yapo_outside_the_historical_cohort():
     rendered = template.render(item={
         "yapo_classification_indicator": indicator,
         "is_new_yapo_cohort": False,
-        "owner_probability_sort": 0,
+        "owner_probability_sort": -1,
         "owner_probability_title": "Sin probabilidad numérica",
-        "owner_probability_display": "Sin probabilidad numérica",
+        "owner_probability_display": "S/I",
     })
 
     assert "Anunciante incierto" in rendered
-    assert "yapo-classification-indicator--uncertain" in rendered\n
+    assert "yapo-classification-indicator--uncertain" in rendered
+    assert "S/I" not in rendered
+
+
+def test_list_hides_missing_yapo_probability_but_keeps_a_valid_zero_value():
+    list_source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    start = list_source.index('<td class="text-center" data-label="Anunciante / indicador"')
+    end = list_source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(list_source[start:end])
+    indicator = {
+        "visible": True,
+        "css_class": "yapo-classification-indicator--uncertain",
+        "label": "Anunciante incierto",
+        "title": "Clasificación efectiva: INCIERTO.",
+        "comparison_label": "",
+    }
+
+    for cohort, display in ((False, "S/I"), (True, "Probabilidad no calculada")):
+        rendered = template.render(item={
+            "yapo_classification_indicator": indicator,
+            "is_new_yapo_cohort": cohort,
+            "owner_probability_sort": -1,
+            "owner_probability_title": "Cálculo pendiente",
+            "owner_probability_display": display,
+            "availability_display": "",
+        })
+        assert "Anunciante incierto" in rendered
+        assert display not in rendered
+
+    rendered_zero = template.render(item={
+        "yapo_classification_indicator": indicator,
+        "is_new_yapo_cohort": False,
+        "owner_probability_sort": 0,
+        "owner_probability_title": "Probabilidad válida de cero",
+        "owner_probability_display": "0%",
+        "availability_display": "",
+    })
+    assert "0%" in rendered_zero

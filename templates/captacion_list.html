@@ -4705,7 +4705,9 @@
                                     {% endif %}
                                     {% endif %}
                                     {% if item.is_new_yapo_cohort %}
+                                    {% if item.owner_probability_sort >= 0 %}
                                     <div class="small">{{ item.owner_probability_display }}</div>
+                                    {% endif %}
                                     {% if item.availability_display %}
                                     <div class="small text-warning-emphasis fw-semibold">{{ item.availability_display }}</div>
                                     {% endif %}
@@ -4713,7 +4715,9 @@
                                     {% if not item.yapo_classification_indicator.visible %}
                                     {{ item.owner_probability_display }}
                                     {% else %}
+                                    {% if item.owner_probability_sort >= 0 %}
                                     <div class="small mt-1">{{ item.owner_probability_display }}</div>
+                                    {% endif %}
                                     {% endif %}
                                     {% endif %}
                                 </div>

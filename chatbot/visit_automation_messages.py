@@ -78,6 +78,19 @@ def client_request_message(*, verified_values, outstanding_fields=(),
     return " ".join(parts)
 
 
+
+def manual_signature_invitation(*, property_code, link):
+    """Neutral opening for an order invitation, with or without prior conversation."""
+    return (
+        "Le comparto la Orden de Visita de la siguiente propiedad:\n"
+        f"https://www.procasa.cl/{property_code}\n\n"
+        "Para continuar con la coordinación, por favor revise y firme electrónicamente el documento aquí:\n"
+        f"{link}\n\n"
+        "🔒 Este enlace es personal, confidencial e intransferible. Al ingresar y firmar el documento, usted confirma ser el titular de este número telefónico y acepta las condiciones asociadas a la visita.\n\n"
+        "La firma electrónica utilizada en este proceso se encuentra respaldada por la Ley N° 19.799 sobre Documentos y Firma Electrónica."
+    )
+
+
 def signature_invitation(*, name, property_code, token, executive_name):
     code = _code(property_code)
     # The token must be the existing document service's issued token.
@@ -87,7 +100,7 @@ def signature_invitation(*, name, property_code, token, executive_name):
     if not valid_client_field("nombre", executive):
         raise ValueError("unverified_executive_name")
     return (
-        f"{_salutation(name)} Ya está preparada su orden de visita de la propiedad que le interesa:\n"
+        f"Le comparto la Orden de Visita de la siguiente propiedad:\n"
         f"https://www.procasa.cl/{code}\n\n"
         "Puede revisarla y firmarla electrónicamente en tres sencillos pasos:\n"
         "1. Revise la orden y acepte sus condiciones.\n"

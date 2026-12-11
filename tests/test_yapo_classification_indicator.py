@@ -234,3 +234,14 @@ def test_recovered_v18_and_default_extraction():
     assert normalize_extraction_filter("todos") == "todos"
     assert normalize_extraction_filter("anterior") == "anterior"
     assert normalize_extraction_filter("invalid") == "nueva"
+
+
+def test_extraction_date_is_displayed_only_when_different_from_capture():
+    source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
+    end = source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(source[start:end])
+    item = {"portal_label": "Yapo", "extraction_generation": "nueva", "extraction_date_display": "11-12-2026", "fecha_str": "11-12-2026"}
+    assert "Procesada:" not in template.render(item=item)
+    assert "Procesada: 11-12-2026" in template.render(item={**item, "fecha_str": "04-11-2026"})
+    assert "Procesada:" not in template.render(item={**item, "extraction_date_display": ""})

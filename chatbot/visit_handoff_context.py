@@ -55,6 +55,7 @@ def visit_context(lead, *, session_id=None, now=None):
     # statement supersedes a CRM value. Never take identity from owner/agent text.
     prospect = lead.get("prospecto") or {}
     values.update(client_fields({k: prospect.get(k) for k in ("nombre", "rut", "email")}))
+    client_data_refs = {}
     requested = set()
     schedule_pending = False
     previous = ""
@@ -103,7 +104,12 @@ def visit_context(lead, *, session_id=None, now=None):
         for k, value in parsed["values"].items():
             values[k] = value
             requested.discard(k)
+            if scope == "executive" and result["active"] and not result["blocked"] and not parsed.get("review"):
+                client_data_refs[k] = ref
+            else:
+                client_data_refs.pop(k, None)
     result["values"] = values
+    result["client_data_refs"] = client_data_refs
     result["missing"] = [k for k in ("nombre", "rut", "email", "phone") if k not in values]
     result["outstanding"] = sorted(requested.intersection(result["missing"]))
     result["schedule_pending"] = schedule_pending and not result["schedule_known"]

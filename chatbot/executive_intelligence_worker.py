@@ -329,6 +329,14 @@ def _finish(db, doc: dict, *, summary: dict | None, status: str) -> str:
             values["commercial_intelligence.opportunities_revision"] = (
                 int(previous_revision or 0) + 1
             )
+    if summary is not None and status == "ready" and doc.get("_visit_client_updates"):
+        # Persist alongside the same current-message, assignment and lease CAS.
+        # Compare original field values to avoid overwriting a concurrent CRM edit.
+        for field, (old, new) in doc["_visit_client_updates"].items():
+            path = f"prospecto.{field}"
+            match[path] = old
+            values[path] = new
+        match["conversation_id"] = doc["_visit_conversation_id"]
     update = {"$set": values}
     if summary is not None and "_opportunities" in doc and admin_visit_alerts.enabled():
         alerts = admin_visit_alerts.new_alerts(
@@ -441,6 +449,23 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         context["document"] = document
     summary["primary_intent"] = summary.get("intent")
     summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
+    # Only authenticated, unambiguous customer evidence from an active visit.
+    # Fill missing/invalid identity fields; valid existing CRM values are never
+    # silently replaced. No outbound effects or changes to lead temperature.
+    from .visit_automation_policy import valid_client_field
+    if (context["active"] and not context["blocked"] and not context["review"]
+            and summary.get("contact_permission") != "OPTED_OUT"):
+        prospect = canonical.get("prospecto") or {}
+        updates = {}
+        for field in ("nombre", "rut", "email"):
+            new = context["values"].get(field)
+            old = prospect.get(field)
+            if (context.get("client_data_refs", {}).get(field)
+                    and valid_client_field(field, new) and not valid_client_field(field, old)):
+                updates[field] = (old, new)
+        if updates:
+            doc["_visit_client_updates"] = updates
+            doc["_visit_conversation_id"] = canonical["conversation_id"]
     if (context["active"] and not context["blocked"]
             and summary.get("contact_permission") != "OPTED_OUT"
             and summary.get("intent") not in ("GIVE_OFFER", "OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED")):

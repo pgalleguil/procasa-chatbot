@@ -85,6 +85,10 @@ def test_client_stop_signals(phrase,flag,value):
 @pytest.mark.parametrize("phrase,expected", [
  ("Mi RUT es 12.345.678-5",{"rut":"12.345.678-5"}),
  ("12345678-5",{"rut":"12345678-5"}),
+ ("123456785",{"rut":"12345678-5"}),
+ ("Mi RUT es 123456785",{"rut":"12345678-5"}),
+ ("123456780",{}),
+ ("Mi teléfono es 123456785",{}),
  ("Mi correo es carolina@example.test",{"email":"carolina@example.test"}),
  ("carolina@example.test",{"email":"carolina@example.test"}),
  ("Mi nombre completo es Carolina Pérez",{"nombre":"Carolina Pérez"}),
@@ -172,3 +176,7 @@ def test_unrelated_or_ambiguous_owner_reply_never_confirms_or_clarifies_twice():
                               clarification_sent=True, **args)["action"] == "MANUAL_REVIEW"
     assert owner_reply_action("Sí", correlated=True, unique_open_request=True,
                               operation="Arriendo")["action"] == "WAIT_OWNER"
+
+
+def test_compact_rut_requires_request_or_explicit_identity():
+    assert parse("123456785", requested_fields=())["values"] == {}

@@ -514,3 +514,34 @@ async def test_office_pilot_alert_and_customer_questions_are_separate_and_unique
     assert db.visitas_pilot.count_documents({}) == 0
     db.leads.update_one({"_id":legacy},{"$set":{"lifecycle.current_assignment_cycle_id":"active-cycle"}})
     assert not effects._contact_isolated(db,p.ADMIN_PHONE)
+
+
+
+def test_visit_reply_persists_missing_rut_and_preserves_existing_email(db, monkeypatch):
+    monkeypatch.setenv("PROCASA_VISIT_DATA_REQUESTS_ENABLED", "0")
+    monkeypatch.setenv("PROCASA_COMMERCIAL_VISIT_ENABLED", "0")
+    lead = seed(db)
+    t = datetime.now(timezone.utc) - timedelta(minutes=2)
+    messages = deepcopy(lead["messages"])
+    messages[1]["content"] = "Quiero agendar una visita"
+    for i, (actor, body) in enumerate([
+        ("automation", "Para preparar tu orden de visita, ¿me podrías indicar tu RUT?"),
+        ("customer", "123456785"),
+    ], start=2):
+        m = dict(messages[1], message_id=str(i), provider_message_id=str(i),
+                 actor_type=actor, content=body)
+        if actor == "automation":
+            m.update(source="crm_visit_data_api", automatic=True)
+        messages.append(m)
+    for i, m in enumerate(messages):
+        m.update(conversation_id="visit-test", timestamp=(t + timedelta(seconds=i)).isoformat())
+    db.leads.update_one({"_id": lead["_id"]}, {"$set": {
+        "conversation_id": "visit-test", "codigo": "1234", "messages": messages,
+        "prospecto": {"nombre": "Cliente Prueba", "email": "original@example.test"},
+        "commercial_intelligence.pending_message_id": "3"}})
+    claimed = worker._claim(db, lead["_id"], now=datetime.now(timezone.utc))
+    assert worker.process_claimed(db, claimed, llm_enabled=False) == "ready"
+    saved = db.leads.find_one({"_id": lead["_id"]})
+    assert saved["prospecto"]["rut"] == "12345678-5"
+    assert saved["prospecto"]["email"] == "original@example.test"
+    assert saved["commercial_intelligence"]["summary"]["visit_context"]["missing"] == []

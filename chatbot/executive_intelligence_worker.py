@@ -338,7 +338,7 @@ def _finish(db, doc: dict, *, summary: dict | None, status: str) -> str:
             values[path] = new
         match["conversation_id"] = doc["_visit_conversation_id"]
     update = {"$set": values}
-    if summary is not None and "_opportunities" in doc and admin_visit_alerts.enabled():
+    if summary is not None and "_opportunities" in doc and admin_visit_alerts.enabled() and summary.get("contact_permission") != "OPTED_OUT" and summary.get("search_status") != "COMPLETED":
         alerts = admin_visit_alerts.new_alerts(
             marker.get("opportunities"), doc["_opportunities"],
             cycle_id=marker.get("pending_cycle_id"),
@@ -423,11 +423,12 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     )
     # An issued order is progress, not a completed visit. Preserve its
     # milestone and prevent the same request from triggering another order.
-    if document:
+    if document or context.get("closed_at"):
         from .executive_opportunities import reconcile_visit_document
         ledger, active, open_count = reconcile_visit_document(
             ledger, document, cycle_id=cycle_id, session_id=session_id, owner_id=owner,
-            property_code=property_code, operation=operation)
+            property_code=property_code, operation=operation, context=context,
+            allow_active=summary.get("contact_permission") != "OPTED_OUT" and summary.get("search_status") != "COMPLETED")
     doc["_opportunities"] = ledger
     management = summary["executive_management"]
     management["open_opportunities_count"] = open_count
@@ -467,6 +468,11 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     # Durable primary intent is projected from the full canonical conversation,
     # independently of the latest executive message classification.
     summary["primary_intent"] = (active["intent"] if active and summary.get("intent") not in ("OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED") and summary.get("contact_permission") != "OPTED_OUT" else summary.get("intent"))
+    if not active and not context.get("active") and summary["primary_intent"] == "ASK_VISIT" and (context.get("closed_at") or scope_since):
+        summary["primary_intent"] = "NO_SIGNAL"
+        management["case_type"] = "SIN_SENAL_CLARA"
+        management["next_step_hint"] = None
+        management["pending_customer_request"] = False
     summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
     # Only authenticated, unambiguous customer evidence from an active visit.
     # Fill missing/invalid identity fields; valid existing CRM values are never

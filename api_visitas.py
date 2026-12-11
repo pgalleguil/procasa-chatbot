@@ -1189,23 +1189,9 @@ async def send_contract(visita_code: str, request: Request):
     base_url = str(request.base_url).rstrip('/')
     link = f"{base_url}/visitas/view/{token}"
     
-    nombre = contract.get('client_data', {}).get('nombre', contract.get('cliente_nombre', ''))
-    direccion = contract.get('property_data', {}).get('direccion', contract.get('propiedad_direccion', ''))
-    
+    from chatbot.visit_automation_messages import manual_signature_invitation
     property_code_display = contract.get("property_code", "")
-    mensaje = f"""Hola {nombre} 👋
-
-Para coordinar la visita de la propiedad:
-https://www.procasa.cl/{property_code_display}
-
-Necesitamos que revise y firme digitalmente la Orden de Visita.
-
-🔒 Este enlace es personal, confidencial e intransferible. Al ingresar y firmar el documento, usted confirma ser el titular de este número telefónico y acepta las condiciones asociadas a la visita.
-
-La firma electrónica utilizada en este proceso se encuentra respaldada por la Ley N° 19.799 sobre Documentos y Firma Electrónica.
-
-👉 Revise y firme aquí:
-{link}"""
+    mensaje = manual_signature_invitation(property_code=property_code_display, link=link)
     
     from chatbot.document_executive_delivery import send_document_invitation
     return await send_document_invitation(

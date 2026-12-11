@@ -6042,7 +6042,8 @@ async def view_captacion_detail_route(
         "request": request,
         "prop": data,
         "user_name": user_name,
-        "user_role": user.get("rol", "agente")
+        "user_role": user.get("rol", "agente"),
+        "captacion_wa_enabled": __import__("chatbot.captacion_whatsapp", fromlist=["enabled"]).enabled(),
     }, headers={"Content-Type": "text/html; charset=utf-8"})
 
 # --- PROTECCIÓN ANTI-SPAM PARA MATCHING ---

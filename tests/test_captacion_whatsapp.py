@@ -106,10 +106,39 @@ def test_send_uncertainty_locks_and_never_retries(monkeypatch):
     monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
     monkeypatch.setattr(wa, "_conflict", lambda *_: False)
     monkeypatch.setattr(outgoing, "_enabled_session_ids", lambda: {"123"})
+    monkeypatch.setattr(wa, "link", lambda *_: {"status": "linked"})
+    from chatbot import crm_executive_outbound_api as api
+    monkeypatch.setattr(api, "_session_status", lambda *_: "connected")
     monkeypatch.setattr(outgoing, "verify_provider_sender_identity", lambda *a, **k: None)
     provider = MagicMock(side_effect=TimeoutError)
     assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": "delivery_unknown"}
     assert db[wa.THREADS].update_one.call_count == 1
-    db[wa.DISPATCHES].find_one.return_value = {"state": "delivery_unknown"}
+    db[wa.DISPATCHES].find_one.return_value = {"state": "delivery_unknown", "content_sha256": wa._hash("mensaje")}
     assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": "delivery_unknown"}
     assert provider.call_count == 1
+
+
+def test_raw_portal_phone_is_not_eligible():
+    with pytest.raises(wa.Blocked, match="guardar_telefono_primero"):
+        wa._phone({"contact_phone": "56912345678", "telefono_normalizado": "56912345678"})
+
+
+def test_fallback_rejects_uncertain_attempt(monkeypatch):
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_SEND_ENABLED", "1")
+    owner = str(ObjectId())
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
+    phone = "+56912345678"
+    session = {"session_id": "123", "user_id": owner}
+    row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1"}
+    db = {wa.THREADS: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    db[wa.DISPATCHES].find_one.return_value = {"state": "delivery_unknown", "content_sha256": wa._hash("mensaje"),
+                                             "assignment_cycle_id": "cycle-1"}
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    with pytest.raises(wa.Blocked, match="contingencia_no_autorizada"):
+        wa.manual_fallback(db, owner, doc["_id"], "mensaje", "request-1")
+    db[wa.DISPATCHES].update_one.assert_not_called()

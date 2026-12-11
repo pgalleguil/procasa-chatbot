@@ -3,18 +3,20 @@
 - Before enabling: run production CI and regression suite, create the thread/time
   index using captacion_whatsapp.ensure_indexes(get_db()), verify current session
   bindings, perform a controlled test with an authorized test property and phone.
-- Explicitly link the commercial chat from the WhatsApp template modal. Only
+- Keep the existing manual owner-phone entry, save, button and message templates.
+  Link automatically on the existing Send button; never expose scraper phones. Only
   capture future signed text events with provider timestamps. Existing leads,
   pending owner visit inquiries, and QA pilot keep precedence. No historical import,
   media, AI, automated follow-up, KPI changes or management credit.
 - Current immutable assignment and consistent contact phone are mandatory.
   Legacy name-only assignment, missing assignment cycle, lead overlap and second property on the same
   session/phone are blocked. No cross-property reassignment of historical chats.
-- Enable receive first; use the existing manual WhatsApp path and verify outgoing
-  and incoming events. Disable capture through the feature flag or per thread.
-- Enable direct send only after the test: existing approved send-session allowlist
+- Enable both flags for an authorized test property and verify outgoing and incoming events. Disable capture through the feature flag or per thread.
+- Direct send uses: existing approved send-session allowlist
   plus forced provider sender identity verification. API acceptance is not delivery.
-  Signed webhook is the only source of visible history. An uncertain dispatch
+  Signed webhook is the only source of visible history. A confirmed disconnected
+  session permits a second explicit click to open the WhatsApp Web composer;
+  the server rechecks status and prior non-send. Uncertain sends never fall back. An uncertain dispatch
   locks further API sending on that thread; inspect provider and dispatch evidence
   before manually resolving the lock. Never automatically retry.
 - Separate collections: captacion_whatsapp_threads, captacion_whatsapp_messages,

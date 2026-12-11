@@ -54,10 +54,9 @@ async def captacion_wa_action(request: Request, property_id: str):
         raise HTTPException(status_code=400, detail="solicitud_invalida") from None
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="solicitud_invalida")
-    if data == {"action": "link"}:
-        return await _run(service.link, owner, property_id)
     if data == {"action": "unlink"}:
         return await _run(service.unlink, owner, property_id)
-    if data.get("action") == "send" and set(data) == {"action", "text", "request_id"}:
-        return await _run(service.send, owner, property_id, data["text"], data["request_id"])
+    if data.get("action") in ("send", "fallback") and set(data) == {"action", "text", "request_id"}:
+        action = service.send if data["action"] == "send" else service.manual_fallback
+        return await _run(action, owner, property_id, data["text"], data["request_id"])
     raise HTTPException(status_code=400, detail="solicitud_invalida")

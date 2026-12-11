@@ -1,7 +1,8 @@
 """Explicit, isolated commercial WhatsApp threads for assigned captaciones.
 
 Never infer ownership from text, scan private chats, or mutate CRM lead/SLA
-or captacion management counters. Capture only after an explicit link.
+or captacion management counters. Capture starts on explicit commercial send,
+not on saving a contact phone.
 """
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -45,13 +46,12 @@ def _hash(*parts):
 
 def _phone(doc):
     details = doc.get("details") or {}
-    # Respect edited contact fields before legacy scraper values. Reject
-    # inconsistent identities rather than silently select a different number.
-    values = [details.get(k) for k in ("whatsapp_phone", "contact_phone", "telefono")]
-    values += [doc.get(k) for k in ("telefono_normalizado", "phone_normalized")]
+    # Use the contact saved through the existing form, never raw portal data.
+    saved = details.get("whatsapp_phone")
+    if not saved or not has_real_phone(str(saved)):
+        raise Blocked("guardar_telefono_primero")
+    values = [saved] + [doc.get(k) for k in ("telefono_normalizado", "phone_normalized")]
     values = [v for v in values if v not in (None, "")]
-    if not values:
-        values = [doc.get(k) for k in ("whatsapp_phone", "contact_phone", "telefono") if doc.get(k)]
     phones = {normalize_phone_strict(str(v)) for v in values if has_real_phone(str(v))}
     if len(phones) != 1 or any(not has_real_phone(str(v)) for v in values):
         raise Blocked("contacto_no_verificado")
@@ -243,7 +243,9 @@ def supervisor_history(db, property_id):
 
 
 def send(db, owner_id, property_id, message, request_id, *, post=None):
-    from .crm_executive_outbound import _enabled_session_ids, verify_provider_sender_identity, OutboundBlocked
+    from .crm_executive_outbound import (_enabled_session_ids, verify_provider_sender_identity,
+                                        OutboundBlocked, _provider_rejection_reason)
+    from .crm_executive_outbound_api import _session_status, _DISCONNECTED_STATES
     if not send_enabled():
         raise Blocked("envio_no_habilitado")
     if not isinstance(message, str) or not message.strip() or len(message) > 2000:
@@ -253,19 +255,23 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
     user, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id)
     key = _thread_key(session, phone)
+    if session["session_id"] not in _enabled_session_ids():
+        raise Blocked("envio_no_autorizado")
+    link(db, owner_id, property_id)
     row = db[THREADS].find_one({"_id": key, "active": True, "opt_out": {"$ne": True}})
     if (not _same_thread(row, doc, session, phone) or _conflict(db, session, phone)
             or session["session_id"] not in _enabled_session_ids()):
         raise Blocked("envio_no_autorizado")
-    try:
-        verify_provider_sender_identity(session, expected_phone=user.get("telefono"), force=True)
-        recipient = normalize_whatsapp_recipient(phone)
-    except (OutboundBlocked, ValueError):
-        raise Blocked("identidad_emisor_no_verificada") from None
     dispatch_id = _hash(key, request_id)
     existing = db[DISPATCHES].find_one({"_id": dispatch_id})
     if existing:
+        if existing.get("content_sha256") != _hash(message):
+            raise Blocked("solicitud_invalida")
         return {"status": existing.get("state", "delivery_unknown")}
+    try:
+        recipient = normalize_whatsapp_recipient(phone)
+    except ValueError:
+        raise Blocked("contacto_no_verificado") from None
     # Atomic thread lock prevents two tabs or a timeout retry from making a
     # second irreversible provider call. Uncertain outcomes remain locked.
     locked = db[THREADS].update_one({"_id": key, "active": True, "opt_out": {"$ne": True},
@@ -274,7 +280,8 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
     if locked.modified_count != 1:
         raise Blocked("envio_pendiente_de_verificacion")
     db[DISPATCHES].insert_one({"_id": dispatch_id, "thread_id": key, "state": "provider_attempt",
-                               "created_at": _now(), "content_sha256": _hash(message)})
+                               "created_at": _now(), "content_sha256": _hash(message),
+                               "assignment_cycle_id": _assignment_cycle(doc)})
     state = "blocked"
     pid = None
     try:
@@ -289,28 +296,66 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
                 or not db[THREADS].find_one({"_id": key, "active": True, "send_lock": dispatch_id,
                                              "opt_out": {"$ne": True}})):
             raise Blocked("asignacion_o_sesion_modificada")
-        state = "delivery_unknown"
-        response = (post or requests.post)(Config.WASENDER_BASE_URL.rstrip("/") + "/send-message",
-            json={"to": recipient, "text": message},
-            headers={"Authorization": "Bearer " + session["token"], "Content-Type": "application/json"},
-            timeout=15)
-        body = response.json()
-        if isinstance(body, dict) and response.status_code in (200, 201) and body.get("success") is True:
-            pid = _provider_message_id(body)
-            state = "accepted" if pid else "accepted_without_provider_id"
-        elif response.status_code in (400, 401, 403, 404, 422, 429) and isinstance(body, dict) and body.get("success") is False:
-            state = "rejected"
-    except Blocked:
-        pass
+        status = _session_status(session)
+        if status in _DISCONNECTED_STATES:
+            state = "manual_fallback"
+        elif status != "connected":
+            state = "retry"
+        else:
+            verify_provider_sender_identity(session, expected_phone=user.get("telefono"), force=True)
+            state = "delivery_unknown"
+            response = (post or requests.post)(Config.WASENDER_BASE_URL.rstrip("/") + "/send-message",
+                json={"to": recipient, "text": message},
+                headers={"Authorization": "Bearer " + session["token"], "Content-Type": "application/json"},
+                timeout=15)
+            body = response.json()
+            if isinstance(body, dict) and response.status_code in (200, 201) and body.get("success") is True:
+                pid = _provider_message_id(body)
+                state = "accepted" if pid else "accepted_without_provider_id"
+            elif response.status_code in (400, 401, 403, 404, 422, 429) and isinstance(body, dict) and body.get("success") is False:
+                reason = _provider_rejection_reason(response.status_code, body)
+                state = ("manual_fallback" if reason == "session_disconnected" else
+                         "recipient_not_registered" if reason == "recipient_not_registered" else "rejected")
+    except (Blocked, OutboundBlocked):
+        state = "blocked"
     except Exception:
         state = "delivery_unknown"
     db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {"state": state, "provider_message_id": pid,
                                                               "result_at": _now()}})
-    if state in ("accepted", "rejected", "blocked"):
+    if state in ("accepted", "rejected", "blocked", "retry", "manual_fallback", "recipient_not_registered"):
         db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
     # Only a signed echo enters history (one source of truth). Acceptance is
     # not a delivery/read receipt. Never retry automatically.
     return {"status": state}
+
+
+def manual_fallback(db, owner_id, property_id, message, request_id):
+    """An explicit second click is allowed only after a confirmed non-send."""
+    from urllib.parse import urlencode
+    from .crm_executive_outbound_api import _session_status, _DISCONNECTED_STATES
+    if not send_enabled() or not isinstance(message, str) or not message.strip() or len(message) > 2000:
+        raise Blocked("contingencia_no_autorizada")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-zA-Z_-]{8,100}", request_id):
+        raise Blocked("solicitud_invalida")
+    _, session = _session_for_user(db, owner_id)
+    doc, phone = _property(db, property_id, owner_id)
+    key = _thread_key(session, phone)
+    row = db[THREADS].find_one({"_id": key, "active": True, "opt_out": {"$ne": True}})
+    if (not _same_thread(row, doc, session, phone) or row.get("send_lock")
+            or _conflict(db, session, phone)):
+        raise Blocked("contingencia_no_autorizada")
+    attempt = db[DISPATCHES].find_one({"_id": _hash(key, request_id)})
+    if (not attempt or attempt.get("state") != "manual_fallback"
+            or attempt.get("content_sha256") != _hash(message)
+            or attempt.get("assignment_cycle_id") != _assignment_cycle(doc)):
+        raise Blocked("contingencia_no_autorizada")
+    if _session_status(session) not in _DISCONNECTED_STATES:
+        return {"status": "retry"}
+    consumed = db[DISPATCHES].update_one({"_id": attempt["_id"], "state": "manual_fallback"},
+                                       {"$set": {"state": "manual_opened", "manual_opened_at": _now()}})
+    if consumed.modified_count != 1:
+        raise Blocked("contingencia_ya_utilizada")
+    return {"status": "manual_opened", "url": "https://wa.me/" + phone.lstrip("+") + "?" + urlencode({"text": message})}
 
 
 def ensure_indexes(db):

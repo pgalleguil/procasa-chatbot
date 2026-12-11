@@ -201,6 +201,9 @@ def test_extraction_generation_is_provenance_not_capture_date():
     selector = captacion_new_extraction_query()
     assert selector["yapo_batch_classification.classifier_version"]["$in"] == [version]
     assert "CLASSIFIED" in selector["processing_state"]["$in"]
+    import re
+    assert re.fullmatch(selector["origen"]["$regex"], "YAPO.CL", re.I)
+    assert not re.fullmatch(selector["origen"]["$regex"], "YAPOXCL", re.I)
 
 
 def test_extraction_indicator_and_filter_render():

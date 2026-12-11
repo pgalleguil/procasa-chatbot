@@ -5701,7 +5701,7 @@
 
         function clearCaptacionFilters() {
             const params = new URLSearchParams(window.location.search);
-            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana'].forEach(parameter => params.delete(parameter));
+            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana'].forEach(parameter => params.delete(parameter));
             params.set('page', '1');
             window.location.search = params.toString();
         }

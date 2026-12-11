@@ -256,7 +256,7 @@ _CURRENT_EXTRACTION_STATES = ("CLASSIFIED", "AD_REMOVED")
 
 def captacion_new_extraction_query():
     return {
-        "origen": {"$regex": r"^yapo(?:\\.cl)?$", "$options": "i"},
+        "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
         "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
         "processing_state": {"$in": list(_CURRENT_EXTRACTION_STATES)},
     }
@@ -869,11 +869,6 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         if commune_clauses:
             add_condition({"$or": commune_clauses})
     
-    if extraction_filter == "nueva":
-        add_condition(captacion_new_extraction_query())
-    elif extraction_filter == "anterior":
-        add_condition({"$nor": [captacion_new_extraction_query()]})
-
     if classification_filter and classification_filter != "Todos":
         query["classification.state"] = classification_filter
 
@@ -1082,6 +1077,11 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
 
     if portal_filter in available_portal_values:
         query["origen"] = portal_filter
+
+    if extraction_filter == "nueva":
+        add_condition(captacion_new_extraction_query())
+    elif extraction_filter == "anterior":
+        add_condition({"$nor": [captacion_new_extraction_query()]})
     
     # El listado no se cachea: sus estados cambian desde la vista de detalle
     # y debe reflejar la actualización inmediatamente al volver a la tabla.

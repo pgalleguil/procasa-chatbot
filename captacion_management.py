@@ -1051,6 +1051,82 @@ def record_manual_management_decision(
     }
 
 
+def record_confirmed_whatsapp_management(db, *, property_doc, actor_user, dispatch_id, cycle_id, occurred_at):
+    """Credit verified commercial sending, not a click or successful contact."""
+    from captacion_kpis import KPI_PENDING_STATES, is_terminal_captacion_state
+    actor = clean_id(actor_user.get("_id"))
+    prop = clean_id(property_doc.get("_id"))
+    gestion = property_doc.get("gestion") or {}
+    if (not actor or not prop or not cycle_id or not dispatch_id
+            or clean_id(gestion.get("ejecutivo_id")) != actor
+            or clean_id(gestion.get("assignment_cycle_id")) != cycle_id
+            or any(is_terminal_captacion_state(gestion.get(k)) for k in ("estado", "estado_captacion"))):
+        raise ValueError("captacion_whatsapp_assignment_changed")
+    ensure_management_indexes(db)
+    now = occurred_at if occurred_at.tzinfo else occurred_at.replace(tzinfo=timezone.utc)
+    local = localize(now, DEFAULT_TIMEZONE)
+    source_id = "captacion_wa:" + str(dispatch_id)
+    ledger = db[LEDGER_COLLECTION]
+    event = ledger.find_one({"source_event_id": source_id})
+    if not event:
+        event = {
+            "event_id": source_id, "source_event_id": source_id,
+            "event_type": "management_confirmed", "credited": True,
+            "dedup_key": management_dedup_key(prop, actor, now),
+            "property_id": prop, "assignment_cycle_id": cycle_id,
+            "actor_user_id": actor, "actor_name_snapshot": actor_user.get("nombre") or "",
+            "actor_email_snapshot": actor_user.get("email") or "",
+            "action": "message", "channel": "wa", "result": "message_sent",
+            "contact_result": "message_sent", "commercial_result": None,
+            "contact_attempt": True, "contact_effective": False,
+            "occurred_at": now, "local_date": local.date().isoformat(),
+            "timezone": DEFAULT_TIMEZONE, "source_system": "captacion_crm",
+            "migration_version": LEDGER_VERSION, "legacy_inferred": False,
+            "commercially_valid": True, "created_at": now,
+            "notes": "Envío WhatsApp confirmado por proveedor",
+            **_actor_assignment_context(property_doc, actor_user),
+        }
+        try:
+            credited, _ = _write_credited_event_or_observation(db, event)
+        except DuplicateKeyError:
+            # Concurrent retries can only recover this exact source event.
+            existing = ledger.find_one({"source_event_id": source_id})
+            if not existing:
+                raise
+            event = existing
+            credited = bool(existing.get("credited"))
+    else:
+        credited = bool(event.get("credited"))
+    # Never replace a later commercial result, terminal state or reassignment.
+    if (event.get("actor_user_id") != actor or event.get("property_id") != prop
+            or event.get("assignment_cycle_id") != cycle_id):
+        raise ValueError("captacion_whatsapp_source_mismatch")
+    collection = Config.get_captacion_collection(db)
+    scope = {"_id": property_doc["_id"], "gestion.ejecutivo_id": gestion.get("ejecutivo_id"),
+             "gestion.assignment_cycle_id": gestion.get("assignment_cycle_id")}
+    pending = dict(scope, **{
+        "gestion.estado": {"$in": list(KPI_PENDING_STATES)},
+        "gestion.estado_captacion": {"$in": list(KPI_PENDING_STATES)},
+    })
+    collection.update_one(pending, {"$set": {"gestion.estado": "En gestión",
+                                             "gestion.estado_captacion": "En gestión",
+                                             "captacion_priority": 1}})
+    collection.update_one(scope, {"$max": {"gestion.fecha_ultima_gestion": now,
+                                           "captacion_management_date": now}})
+    # Replaying an accepted dispatch can repair downstream projections after
+    # a crash; the source and daily unique indexes prevent extra credit.
+    if credited:
+        _record_first_action_for_cycle(db, event)
+        recalculate_daily_metric(db, actor, local.date(), now=now)
+        bump_captacion_kpi_revision(db)
+    from api_captacion import _invalidate_detail_cache, _invalidate_captacion_list_cache
+    from captacion_goals import clear_captacion_management_rows_cache
+    _invalidate_detail_cache(prop)
+    _invalidate_captacion_list_cache()
+    clear_captacion_management_rows_cache()
+    return {"registered": True, "credited": credited}
+
+
 def _record_first_action_for_cycle(db, event: dict) -> None:
     cycle_id = event.get("assignment_cycle_id")
     occurred_at = event.get("occurred_at")

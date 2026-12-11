@@ -403,3 +403,35 @@ def test_assignment_cycle_uses_existing_id_or_deterministic_legacy_fallback():
     assert legacy_one == legacy_two
     assert legacy_one.startswith("legacy-")
     assert management.new_assignment_cycle(property_id="p1", user_id="u1")["assignment_cycle_id"] != management.new_assignment_cycle(property_id="p1", user_id="u1")["assignment_cycle_id"]
+
+
+def test_confirmed_whatsapp_credits_daily_once_and_never_effective(monkeypatch):
+    from unittest.mock import MagicMock
+    import api_captacion
+    import captacion_goals
+    monkeypatch.setattr(api_captacion, "_invalidate_detail_cache", lambda *a: None)
+    monkeypatch.setattr(api_captacion, "_invalidate_captacion_list_cache", lambda: None)
+    monkeypatch.setattr(captacion_goals, "clear_captacion_management_rows_cache", lambda: None)
+    db = _Db()
+    collection = MagicMock()
+    monkeypatch.setattr(management.Config, "get_captacion_collection", lambda db: collection)
+    doc = _property()
+    doc["gestion"]["assignment_cycle_id"] = "cycle"
+    now = datetime(2026, 7, 20, 12, tzinfo=timezone.utc)
+    def record(dispatch):
+        return management.record_confirmed_whatsapp_management(
+            db, property_doc=doc, actor_user=_user(), dispatch_id=dispatch, cycle_id="cycle", occurred_at=now)
+    assert record("wa-1") == {"registered": True, "credited": True}
+    assert record("wa-1") == {"registered": True, "credited": True}
+    assert record("wa-2") == {"registered": True, "credited": False}
+    rows = db[management.LEDGER_COLLECTION].rows
+    assert len(rows) == 2
+    assert sum(r["credited"] for r in rows) == 1
+    assert all(r["contact_result"] == "message_sent" and not r["contact_effective"] for r in rows)
+    state_query, state_update = collection.update_one.call_args_list[0].args
+    assert state_query["gestion.assignment_cycle_id"] == "cycle"
+    assert "Captado" not in state_query["gestion.estado"]["$in"]
+    assert state_update["$set"]["gestion.estado"] == "En gestión"
+    doc["gestion"]["assignment_cycle_id"] = "other"
+    with pytest.raises(ValueError, match="assignment_changed"):
+        record("wa-3")

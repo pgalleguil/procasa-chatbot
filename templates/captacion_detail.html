@@ -1372,116 +1372,15 @@
 
                 <!-- Columna Derecha: Mercado y Timeline -->
                 <div class="right-column">
-                    <div class="card-custom">
-                        <div class="section-title">
-                            <i class="fa-solid fa-chart-line"></i> Análisis de Mercado
+                    <section class="card-custom" id="captacionWaPanel" data-property-id="{{ prop.id|default(prop._id) }}">
+                        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+                            <div class="section-title m-0"><i class="fa-brands fa-whatsapp"></i> Conversación con el propietario</div>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh" aria-label="Actualizar conversación"><i class="fa-solid fa-rotate me-1"></i> Actualizar</button>
                         </div>
-
-                        <div class="p-4 rounded-3xl mb-4" style="
-                background: rgba(16, 185, 129, 0.05);
-                border: 1px solid rgba(16, 185, 129, 0.1);
-              ">
-                            <div class="d-flex justify-content-between align-items-center mb-3">
-                                <span class="info-label m-0">Atractivo del Precio</span>
-                                <span class="badge bg-success" style="
-                    padding: 6px 12px;
-                    border-radius: 8px;
-                    font-size: 0.75rem;
-                  ">Excelente</span>
-                            </div>
-                            <div class="progress" style="
-                  height: 12px;
-                  background: rgba(255, 255, 255, 0.05);
-                  border-radius: 10px;
-                  overflow: visible;
-                ">
-                                <div class="progress-bar bg-success position-relative" role="progressbar"
-                                    style="width: 45%; border-radius: 10px">
-                                    <div style="
-                      position: absolute;
-                      right: -8px;
-                      top: -4px;
-                      width: 20px;
-                      height: 20px;
-                      background: #fff;
-                      border: 4px solid #10b981;
-                      border-radius: 50%;
-                      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-                    "></div>
-                                </div>
-                            </div>
-                            <div class="d-flex justify-content-between mt-3" style="
-                  font-size: 0.7rem;
-                  color: var(--text-secondary);
-                  font-weight: 800;
-                  text-transform: uppercase;
-                ">
-                                <span class="text-success">Barato</span>
-                                <span>Mercado</span>
-                                <span class="text-danger">Caro</span>
-                            </div>
-                        </div>
-
-                        <div class="row g-3 mb-4">
-                            <div class="col-6">
-                                <div class="p-3 rounded-2xl" style="
-                    background: rgba(255, 255, 255, 0.03);
-                    border: 1px solid var(--border-color);
-                  ">
-                                    <div class="info-label">Precio UF/m²</div>
-                                    <div class="fs-4 fw-bold text-white">{{ prop.uf_m2 }}</div>
-                                    <div class="text-success mt-1" style="font-size: 0.75rem; font-weight: 700">
-                                        <i class="fa-solid fa-caret-down me-1"></i>{{
-                                        (prop.diff_pct|abs)|round }}% bajo media
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="col-6">
-                                <div class="p-3 rounded-2xl" style="
-                    background: rgba(255, 255, 255, 0.03);
-                    border: 1px solid var(--border-color);
-                  ">
-                                    <div class="info-label">Media Zona</div>
-                                    <div class="fs-4 fw-bold text-white">
-                                        {{ prop.market_stats.avg_uf_m2 }}
-                                    </div>
-                                    <div class="text-secondary mt-1" style="font-size: 0.75rem; font-weight: 700">
-                                        UF/m²
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="p-4 rounded-3xl" style="
-                background: rgba(99, 102, 241, 0.05);
-                border: 1px solid rgba(99, 102, 241, 0.1);
-              ">
-                            <div class="info-label text-primary mb-3">
-                                <i class="fa-solid fa-sparkles me-2"></i>Puntos Críticos IA
-                            </div>
-                            <div class="d-flex flex-column gap-2">
-                                {% for motivo in prop.motivos_score %}
-                                <div class="d-flex align-items-start gap-2" style="
-                    font-size: 0.85rem;
-                    color: var(--text-primary);
-                    font-weight: 500;
-                  ">
-                                    <div style="
-                      width: 6px;
-                      height: 6px;
-                      border-radius: 50%;
-                      background: var(--accent);
-                      margin-top: 6px;
-                      flex-shrink: 0;
-                      box-shadow: 0 0 8px var(--accent);
-                    "></div>
-                                    {{ motivo }}
-                                </div>
-                                {% endfor %}
-                            </div>
-                        </div>
-                    </div>
-
+                        <div class="small text-secondary mb-3">WhatsApp · Mensajes del ejecutivo y del propietario</div>
+                        <div id="capWaHistory" style="min-height:160px;max-height:480px;overflow:auto" aria-live="polite"></div>
+                        <p id="capWaStatus" class="small text-secondary mt-2 mb-0" role="status">Cargando conversación…</p>
+                    </section>
 
                     <!-- PANEL: INTELIGENCIA DE DEMANDA (3 CAPAS) - CARGA ASÍNCRONA -->
                     <div class="card-custom" id="matching-analysis-container">
@@ -1572,18 +1471,7 @@
                                 aria-label="Close"></button>
                         </div>
                         <div class="modal-body">
-                            <section id="captacionWaPanel" class="mb-3 border rounded p-3" hidden
-                                data-property-id="{{ prop.id|default(prop._id) }}">
-                                <div class="d-flex align-items-center justify-content-between mb-2">
-                                    <strong>Conversación comercial · WhatsApp</strong>
-                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh">Actualizar</button>
-                                </div>
-                                <div id="capWaHistory" style="max-height:260px;overflow:auto" aria-live="polite"></div>
-                                <p id="capWaStatus" class="small text-secondary mt-2" role="status"></p>
-                                <div class="d-flex flex-wrap gap-2">
-                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaUnlink" hidden>Detener captura</button>
-                                </div>
-                            </section>
+                            <p id="capWaModalStatus" class="small text-secondary mb-3" role="status" hidden></p>
                             <!-- Stage Tabs -->
                             <div class="stage-tabs-wrapper">
                                 <div class="comm-stage-tabs" id="commTabs">
@@ -1871,6 +1759,7 @@
                             lastSavedPhone = payload.telefono;
                             lastSavedEmail = payload.email;
                             syncCommButtons();
+                            window.capWaRefreshHistory?.();
 
                             btn.innerHTML = '<i class="fa-solid fa-check"></i> GUARDADO';
                             btn.classList.add('bg-success', 'border-success');
@@ -2664,34 +2553,43 @@
 
                 let capWaFallback = false;
                 document.addEventListener('DOMContentLoaded', () => {
-                    if (!capWaFeature) return;
                     const panel = document.getElementById('captacionWaPanel');
+                    if (!capWaFeature) {
+                        document.getElementById('capWaStatus').textContent = 'Integración WhatsApp no habilitada.';
+                        document.getElementById('capWaRefresh').disabled = true;
+                        return;
+                    }
                     const modal = document.getElementById('commModal');
                     const list = document.getElementById('capWaHistory');
                     const status = document.getElementById('capWaStatus');
-                    const unlink = document.getElementById('capWaUnlink');
+                    const modalStatus = document.getElementById('capWaModalStatus');
                     const button = document.getElementById('btnSendComm');
                     const draft = document.getElementById('commMessage');
                     const url = '/api/captacion/' + encodeURIComponent(panel.dataset.propertyId) + '/whatsapp';
                     let busy = false, requestId = null, requestText = null, version = 0, readOnly = false;
                     let uncertain = false, serverLocked = false;
-                    function notice(message) { panel.hidden = false; status.textContent = message; }
+                    function notice(message) {
+                        status.textContent = message;
+                        modalStatus.hidden = currentCommChannel !== 'wa';
+                        if (!modalStatus.hidden) modalStatus.textContent = message;
+                    }
                     async function load() {
                         const seq = ++version;
-                        panel.hidden = currentCommChannel !== 'wa';
-                        if (panel.hidden) return;
                         try {
                             const response = await fetch(url, {cache:'no-store', credentials:'same-origin'});
                             const data = await response.json();
-                            if (seq !== version || currentCommChannel !== 'wa') return;
+                            if (seq !== version) return;
                             if (!response.ok || !data.enabled) {
-                                notice('WhatsApp no disponible: verifica el teléfono guardado, la asignación y la sesión.');
+                                list.replaceChildren();
+                                notice(data.detail === 'guardar_telefono_primero' ? 'Guarda el teléfono para iniciar la conversación.' :
+                                    'WhatsApp no disponible: verifica el teléfono guardado, la asignación y la sesión.');
                                 return;
                             }
                             list.replaceChildren();
                             for (const item of data.messages || []) {
                                 const bubble = document.createElement('div');
-                                bubble.className = 'border rounded p-2 my-1 ' + (item.from_me ? 'ms-4' : 'me-4');
+                                bubble.className = 'border rounded-3 p-3 my-2 ' + (item.from_me ? 'ms-4' : 'me-4');
+                                bubble.style.background = item.from_me ? 'rgba(16,185,129,.10)' : 'rgba(128,128,128,.08)';
                                 const header = document.createElement('div');
                                 header.className = 'small text-secondary';
                                 const time = new Date(item.timestamp.endsWith('Z') || /[+-]\d\d:\d\d$/.test(item.timestamp) ? item.timestamp : item.timestamp + 'Z');
@@ -2706,7 +2604,12 @@
                             list.scrollTop = list.scrollHeight;
                             readOnly = !!data.read_only;
                             serverLocked = !!data.opt_out || !!data.send_locked;
-                            unlink.hidden = readOnly || !data.linked;
+                            if (!(data.messages || []).length) {
+                                const empty = document.createElement('p');
+                                empty.className = 'text-secondary text-center py-4 mb-0';
+                                empty.textContent = 'Todavía no hay mensajes registrados.';
+                                list.append(empty);
+                            }
                             notice(readOnly ? 'Vista de supervisión (solo lectura).' :
                                 data.opt_out ? 'Contacto solicitó detener mensajes.' :
                                 data.send_locked ? 'Envío pendiente de verificación; no reenviar.' :
@@ -2750,7 +2653,14 @@
                             if (data.status === 'accepted') {
                                 draft.value = ''; resetAttempt();
                                 await load();
-                                notice('Mensaje aceptado por WaSender. La entrega se confirma por separado.');
+                                if (data.management_registered) {
+                                    const select = document.getElementById('statusSelect');
+                                    if (select && ['NUEVO','DETECTADO','','Por contactar'].includes(select.value)
+                                        && Array.from(select.options).some(o => o.value === 'En gestión')) select.value = 'En gestión';
+                                }
+                                notice(data.management_registered
+                                    ? (data.management_credited ? 'Mensaje aceptado por WaSender. Gestión contabilizada.' : 'Mensaje aceptado por WaSender. Gestión ya contabilizada hoy.')
+                                    : 'Mensaje aceptado por WaSender. Registro de gestión pendiente de verificación. No reenviar.');
                             } else if (data.status === 'manual_fallback') {
                                 capWaFallback = true; updateSendLink();
                                 notice('Sesión desconectada. Pulse Abrir WhatsApp Web para continuar manualmente.');
@@ -2779,18 +2689,10 @@
                         }
                     };
                     draft.addEventListener('input', () => { if (!busy && !uncertain && requestText !== draft.value.trim()) resetAttempt(); });
-                    modal.addEventListener('shown.bs.modal', load);
+                    modal.addEventListener('shown.bs.modal', () => { if (currentCommChannel === 'wa') load(); else modalStatus.hidden = true; });
                     document.getElementById('capWaRefresh').addEventListener('click', load);
-                    unlink.addEventListener('click', async () => {
-                        if (busy || readOnly) return;
-                        busy = true;
-                        try {
-                            const response = await fetch(url,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'unlink'})});
-                            if (!response.ok) { notice('No fue posible detener la captura.'); return; }
-                            await load();
-                        } catch (_) { notice('No fue posible detener la captura.'); }
-                        finally { busy = false; }
-                    });
+                    window.capWaRefreshHistory = load;
+                    load();
                 });
 
                 function updateSendLink() {

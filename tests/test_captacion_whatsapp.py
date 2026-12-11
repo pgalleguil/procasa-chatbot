@@ -166,6 +166,7 @@ def test_initial_echo_at_whole_second_requires_matching_dispatch(monkeypatch):
     db[wa.DISPATCHES].find_one.return_value = None
     assert wa.capture_signed(db, session, phone, {}) is None
     db[wa.DISPATCHES].find_one.return_value = {"_id": "dispatch"}
+    db[wa.DISPATCHES].find.return_value.limit.return_value = []
     assert wa.capture_signed(db, session, phone, {}) == "captacion_stored"
     event["from_me"] = False
     assert wa.capture_signed(db, session, phone, {}) is None
@@ -202,7 +203,13 @@ def test_send_channel_decision(monkeypatch, status, expected, provider_calls):
     monkeypatch.setattr(wa, "_provider_message_id", lambda _: "receipt")
     response = SimpleNamespace(status_code=200, json=lambda: {"success": True})
     provider = MagicMock(return_value=response)
-    assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": expected}
+    register = MagicMock(return_value={"registered": True, "credited": True})
+    monkeypatch.setattr(wa, "_register_management", register)
+    result = wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider)
+    assert result["status"] == expected
+    assert register.call_count == (1 if expected == "accepted" else 0)
+    if expected == "accepted":
+        assert result["management_registered"] and result["management_credited"]
     assert provider.call_count == provider_calls
     if provider_calls:
         assert provider.call_args.kwargs["json"]["text"] == "mensaje"

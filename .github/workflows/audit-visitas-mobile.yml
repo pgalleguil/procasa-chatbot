@@ -1,0 +1,109 @@
+name: Audit mobile visit UI (synthetic)
+on:
+  push:
+    branches: ['audit/visitas-mobile-20261211']
+permissions:
+  contents: read
+jobs:
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install jinja2 playwright reportlab
+      - run: python -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Exercise the deployed template with local synthetic PDF and simulated API
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          python - <<'PY'
+          import os, json, io, threading
+          from pathlib import Path
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from jinja2 import Environment
+          from reportlab.pdfgen import canvas
+          from playwright.sync_api import sync_playwright, expect
+          html = Environment(autoescape=True).from_string(Path('templates/visita_view.html').read_text()).render(contract={'visita_code':'VIS-TEST-MOBILE','pilot_test':True},token='synthetic-only',token_expiry_iso='2099-12-31T12:00:00Z',is_signed=False,document_finalized=False).encode()
+          stream=io.BytesIO()
+          c=canvas.Canvas(stream)
+          for p in range(2):
+              c.setFont('Helvetica',16)
+              c.drawString(60,780,'DOCUMENTO FICTICIO - SIN VALIDEZ')
+              c.setFont('Helvetica',12)
+              for i in range(30): c.drawString(60,750-i*20,'Prueba de lectura de documento - pagina '+str(p+1))
+              c.showPage()
+          c.save()
+          pdf=stream.getvalue()
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path.startswith('/visitas/api/download/'): data, mime=pdf,'application/pdf'
+                  elif self.path.startswith('/static/logo.png'): data,mime=Path('static/logo.png').read_bytes(),'image/png'
+                  else: data,mime=html,'text/html; charset=utf-8'
+                  self.send_response(200);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+              def do_POST(self):
+                  data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                  print('SYNTHETIC POST',self.path,flush=True)
+                  out={'status':'ok','visita_code':'VIS-TEST-MOBILE'}
+                  raw=json.dumps(out).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(raw)
+          server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          url=f'http://127.0.0.1:{server.server_port}/visitas/view/synthetic-only'
+          Path('mobile-audit').mkdir(exist_ok=True)
+          failures=[]
+          with sync_playwright() as p:
+              engine=os.environ['ENGINE']
+              browser=getattr(p,engine).launch()
+              devices=['iPhone SE','iPhone 13','iPhone 14 Pro Max'] if engine=='webkit' else ['Pixel 5','Galaxy S9+']
+              for device in devices:
+                  try:
+                      context=browser.new_context(**p.devices[device])
+                      page=context.new_page()
+                      errors=[]
+                      page.on('pageerror',lambda e:errors.append(str(e)))
+                      page.goto(url,wait_until='load',timeout=45000)
+                      expect(page.locator('#pdf-container canvas').last).to_be_visible(timeout=45000)
+                      expect(page.locator('#check-titular')).to_be_enabled(timeout=45000)
+                      assert page.locator('#pdf-container canvas').count()==2
+                      assert page.locator('#open-original-pdf').count()==1
+                      assert page.locator('#mobile-pdf-slot #visit-pdf-viewer').count()==1
+                      assert page.locator('#pdf-container').bounding_box()['y'] < page.locator('#check-titular').bounding_box()['y']
+                      assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+                      expect(page.locator('#btn-request-otp')).to_be_disabled()
+                      page.screenshot(path=f'mobile-audit/{device}-review.png',full_page=True)
+                      page.locator('#check-titular').check()
+                      expect(page.locator('#btn-request-otp')).to_be_disabled()
+                      page.locator('#check-intent').check()
+                      expect(page.locator('#btn-request-otp')).to_be_enabled()
+                      page.locator('#btn-request-otp').click()
+                      expect(page.locator('#input-rut-request')).to_be_visible()
+                      page.screenshot(path=f'mobile-audit/{device}-rut.png',full_page=True)
+                      page.locator('#btn-back-1').click()
+                      expect(page.locator('#pdf-container')).to_be_visible()
+                      page.locator('#btn-request-otp').click()
+                      page.locator('#input-rut-request').fill('12345678-5')
+                      page.locator('#btn-validate-rut').click()
+                      expect(page.locator('#input-otp')).to_be_visible(timeout=15000)
+                      page.screenshot(path=f'mobile-audit/{device}-otp.png',full_page=True)
+                      assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+                      assert not errors, errors
+                      print('PASS',engine,device,flush=True)
+                  except Exception as e:
+                      failures.append((device,str(e)))
+                      print('FAIL',engine,device,str(e),flush=True)
+                  finally:
+                      if 'context' in locals(): context.close()
+              browser.close()
+          assert not failures, failures
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mobile-audit-${{ matrix.engine }}
+          path: mobile-audit/

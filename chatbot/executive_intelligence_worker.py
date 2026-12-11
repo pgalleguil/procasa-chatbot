@@ -409,7 +409,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     from .executive_conversation_intelligence import EXECUTIVE_CASES
     management["last_message_case_type"] = EXECUTIVE_CASES.get(
         summary.get("last_turn_intent"), (management["case_type"], None))[0]
-    if active and summary["intent"] == "NO_SIGNAL":
+    if active and summary.get("intent") not in ("OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED") and summary.get("contact_permission") != "OPTED_OUT":
         management["case_type"] = active["case_type"]
         management["next_step_hint"] = active["next_step_hint"]
     if active and active["status"] == "PENDIENTE_GESTION":
@@ -447,7 +447,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
     document = matching_visit(db, canonical, context)
     if document:
         context["document"] = document
-    summary["primary_intent"] = summary.get("intent")
+    summary["primary_intent"] = (active["intent"] if active and summary.get("intent") not in ("OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED") and summary.get("contact_permission") != "OPTED_OUT" else summary.get("intent"))
     summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
     # Only authenticated, unambiguous customer evidence from an active visit.
     # Fill missing/invalid identity fields; valid existing CRM values are never
@@ -468,7 +468,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
             doc["_visit_conversation_id"] = canonical["conversation_id"]
     if (context["active"] and not context["blocked"]
             and summary.get("contact_permission") != "OPTED_OUT"
-            and summary.get("intent") not in ("GIVE_OFFER", "OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED")):
+            and summary.get("primary_intent") not in ("GIVE_OFFER", "OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED")):
         summary["primary_intent"] = "ASK_VISIT"
         management["case_type"] = "VISITA_SOLICITADA"
         management["next_step_hint"] = "COORDINAR_VISITA"

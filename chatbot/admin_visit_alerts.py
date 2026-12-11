@@ -503,7 +503,6 @@ def _still_actionable(db, doc, oid):
     summary = intel.get("summary") or {}
     if summary.get("contact_permission") == "OPTED_OUT" or summary.get("search_status") == "COMPLETED":
         return False
-    alert = next((x for x in intel.get("visit_admin_alerts", []) if x.get("opportunity_id") == oid), {})
     session_id = intel.get("pending_session_id")
     context = visit_context(doc, session_id=session_id, now=datetime.now(timezone.utc))
     if context.get("blocked") or context.get("review") or not context.get("active"):
@@ -518,7 +517,11 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
     # Reconcile before claiming; an already queued alert retains its identity.
     live_delivery = send is None and recipient_lookup is None and supervisor_lookup is None
     if live_delivery:
-        await asyncio.to_thread(reconcile_resolved_office_visits, db, limit=limit)
+        try:
+            await asyncio.to_thread(reconcile_resolved_office_visits, db, limit=limit)
+        except Exception as exc:
+            # A recovery scan failure must not block ordinary queued alerts.
+            logger.warning("ADMIN_VISIT_ALERT recovery_error=%s", type(exc).__name__)
     from .executive_session_admin_alerts import _pablo_recipient
     from .whatsapp_client import send_whatsapp_message_detailed
     # Explicit injected lookups support isolated dry tests; normal operation
@@ -557,6 +560,8 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
             else:
                 deliveries = []
                 for key, recipient in recipients.items():
+                    if live_delivery and attempted_send:
+                        await asyncio.sleep(SEND_INTERVAL_SECONDS)
                     if live_delivery:
                         # Re-read ownership, property and cancellation immediately before reserving.
                         fresh = await asyncio.to_thread(db["leads"].find_one, {"_id": lead_id})
@@ -569,7 +574,7 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
                         continue
                     result_status, result_id = "delivery_unknown", None
                     try:
-                        if attempted_send:
+                        if attempted_send and not live_delivery:
                             await asyncio.sleep(SEND_INTERVAL_SECONDS)
                         attempted_send = True
                         result = await sender(recipient, message)

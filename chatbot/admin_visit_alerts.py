@@ -7,7 +7,7 @@ independent office WhatsApp transport. Ambiguous sends require manual review.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 import logging
@@ -41,7 +41,7 @@ def new_alerts(previous, ledger, *, cycle_id, owner_id, session_id):
             continue
         oid = item.get("opportunity_id")
         if (not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{32}", oid)
-                or oid in existing or item.get("intent") != "ASK_VISIT"
+                or oid in existing or item.get("intent") != "ASK_VISIT" or item.get("visit_milestone")
                 or item.get("status") not in {"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"}
                 or str(item.get("assignment_cycle_id")) != str(cycle_id)
                 or str(item.get("executive_id")) != str(owner_id)
@@ -51,6 +51,7 @@ def new_alerts(previous, ledger, *, cycle_id, owner_id, session_id):
             continue
         existing.add(oid)
         alerts.append({"opportunity_id": oid, "status": "pending",
+                       "property_code": item.get("property_code"), "operation": item.get("operation"),
                        "cycle_id": str(cycle_id), "owner_id": str(owner_id),
                        "requested_at": item.get("created_at"),
                        "queued_at": datetime.now(timezone.utc)})
@@ -150,9 +151,11 @@ def reconcile_resolved_office_visits(db, *, limit=3):
     verified current cycles, active property, and uncancelled customer intent.
     """
     from .crm_notifications import verified_commercial_source
-    from .visit_handoff_context import visit_context, matching_visit
+    from .visit_handoff_context import visit_context, matching_visit, lead_operation
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=24)
     rows = db["leads"].find({
-        FIELD: {"$elemMatch": {"source": "office_chatbot", "status": "waiting_property"}},
+        FIELD: {"$elemMatch": {"source": "office_chatbot", "status": "waiting_property", "request_received_at": {"$gte": cutoff}}},
         "assignment_type": "PROPERTY",
         "prospecto.link_pendiente": False,
         "lifecycle.current_assignment_cycle_id": {"$exists": True},
@@ -160,14 +163,15 @@ def reconcile_resolved_office_visits(db, *, limit=3):
     }, {"conversation_id": 1, "lifecycle": 1, "codigo": 1, "codigo_propiedad": 1,
         "prospecto": 1, "messages": 1, "phone": 1, "operacion": 1,
         "property_resolution_error": 1, FIELD: 1,
-        "commercial_intelligence.pending_session_id": 1}).limit(max(1, min(limit, 20)))
+        "commercial_intelligence.pending_session_id": 1, "commercial_intelligence.summary.opportunity_scope": 1}).limit(max(1, min(limit, 20)))
     for lead in rows:
         life = lead.get("lifecycle") or {}
         cycle_id = str(life.get("current_assignment_cycle_id") or "")
         owner = str(life.get("assigned_to_user_id") or "")
         code = _property_code(lead)
         conversation = lead.get("conversation_id")
-        if not all((cycle_id, owner, code, conversation)):
+        operation = lead_operation(lead)
+        if not all((cycle_id, owner, code, conversation, operation)):
             continue
         cycle = db["crm_assignment_cycles"].find_one({
             "assignment_cycle_id": cycle_id, "lead_id": {"$in": [lead["_id"], str(lead["_id"])]},
@@ -177,15 +181,17 @@ def reconcile_resolved_office_visits(db, *, limit=3):
         if not verified_commercial_source(db, cycle):
             continue
         if not db["universo_cartera_prop360"].find_one(
-            {"codigo": code, "disponible_prop360": True}, {"_id": 1}):
+            {"codigo": code, "disponible_prop360": True, "tipo_operacion." + ("venta" if operation == "Venta" else "arriendo"): True}, {"_id": 1}):
             continue
         session_id = (lead.get("commercial_intelligence") or {}).get("pending_session_id")
-        context = visit_context(lead, session_id=session_id, now=datetime.now(timezone.utc))
+        context = visit_context(lead, session_id=session_id, now=now)
         if not context.get("active") or context.get("blocked") or context.get("review") or matching_visit(db, lead, context):
             continue
         for alert in (lead.get("commercial_intelligence") or {}).get("visit_admin_alerts", []):
             if (alert.get("source") != "office_chatbot" or alert.get("status") != "waiting_property"
-                    or alert.get("conversation_id") != conversation or not alert.get("source_provider_ids")):
+                    or alert.get("conversation_id") != conversation or not alert.get("source_provider_ids")
+                    or not isinstance(alert.get("request_received_at"), datetime)
+                    or _stamp(alert["request_received_at"]).astimezone(timezone.utc) < cutoff):
                 continue
             db["leads"].update_one({
                 "_id": lead["_id"], "conversation_id": conversation,
@@ -195,7 +201,8 @@ def reconcile_resolved_office_visits(db, *, limit=3):
                 "commercial_intelligence.summary.contact_permission": {"$ne": "OPTED_OUT"},
                 FIELD: {"$elemMatch": {"opportunity_id": alert["opportunity_id"], "status": "waiting_property"}},
             }, {"$set": {FIELD + ".$.status": "pending", FIELD + ".$.property_code": code,
-                         FIELD + ".$.cycle_id": cycle_id, FIELD + ".$.owner_id": owner}})
+                         FIELD + ".$.cycle_id": cycle_id, FIELD + ".$.owner_id": owner,
+                         FIELD + ".$.operation": operation}})
 
 
 def _delivery_key(doc, recipient_key):
@@ -445,6 +452,7 @@ def _message(doc, oid, property_data=None):
         if (not doc.get("conversation_id")
                 or alert.get("conversation_id") != doc["conversation_id"]
                 or alert.get("property_code") != _property_code(doc)
+                or (alert.get("operation") and alert["operation"] != _operation(doc))
                 or str(life.get("current_assignment_cycle_id") or "") != alert.get("cycle_id")
                 or str(life.get("assigned_to_user_id") or "") != alert.get("owner_id")):
             return None
@@ -453,6 +461,8 @@ def _message(doc, oid, property_data=None):
                             if x.get("opportunity_id") == oid), None)
         if (not opportunity or opportunity.get("intent") != "ASK_VISIT"
                 or opportunity.get("status") not in {"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"}):
+            return None
+        if opportunity.get("visit_milestone") or (opportunity.get("property_code") and str(opportunity["property_code"]) != _property_code(doc)) or (opportunity.get("operation") and opportunity["operation"] != _operation(doc)):
             return None
         if (str(life.get("current_assignment_cycle_id")) != str(opportunity.get("assignment_cycle_id"))
                 or str(life.get("assigned_to_user_id")) != str(opportunity.get("executive_id"))):
@@ -486,12 +496,28 @@ def _message(doc, oid, property_data=None):
             f"CRM: https://procasa-chatbot-yr8d.onrender.com/crm/lead-id/{lead_id}")
 
 
+def _still_actionable(db, doc, oid):
+    """Recheck persisted customer context, not just a stale outbox snapshot."""
+    from .visit_handoff_context import visit_context, matching_visit
+    intel = doc.get("commercial_intelligence") or {}
+    summary = intel.get("summary") or {}
+    if summary.get("contact_permission") == "OPTED_OUT" or summary.get("search_status") == "COMPLETED":
+        return False
+    alert = next((x for x in intel.get("visit_admin_alerts", []) if x.get("opportunity_id") == oid), {})
+    session_id = intel.get("pending_session_id")
+    context = visit_context(doc, session_id=session_id, now=datetime.now(timezone.utc))
+    if context.get("blocked") or context.get("review") or not context.get("active"):
+        return False
+    return not matching_visit(db, doc, context)
+
+
 async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
                       supervisor_lookup=None):
     if not enabled():
         return []
     # Reconcile before claiming; an already queued alert retains its identity.
-    if send is None and recipient_lookup is None and supervisor_lookup is None:
+    live_delivery = send is None and recipient_lookup is None and supervisor_lookup is None
+    if live_delivery:
         await asyncio.to_thread(reconcile_resolved_office_visits, db, limit=limit)
     from .executive_session_admin_alerts import _pablo_recipient
     from .whatsapp_client import send_whatsapp_message_detailed
@@ -531,6 +557,12 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
             else:
                 deliveries = []
                 for key, recipient in recipients.items():
+                    if live_delivery:
+                        # Re-read ownership, property and cancellation immediately before reserving.
+                        fresh = await asyncio.to_thread(db["leads"].find_one, {"_id": lead_id})
+                        if not fresh or not _message(fresh, oid, property_data) or _property_code(fresh) != _property_code(doc) or _operation(fresh) != _operation(doc) or not await asyncio.to_thread(_still_actionable, db, fresh, oid):
+                            deliveries.append("stale_or_closed")
+                            continue
                     if not await asyncio.to_thread(_reserve_shared, db, doc, oid,
                                                    recipient_key=key):
                         deliveries.append("duplicate_or_missing_context")

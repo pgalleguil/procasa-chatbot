@@ -111,3 +111,6 @@ def test_visita_has_only_one_pdf_download_control():
     assert 'target="_blank"' in links[0]
     assert "link.getAttribute('href') !== pdfUrl" in page
     assert "externalPdfOpened = true;" in page
+    assert "Ver en pantalla completa" not in page
+    assert "fullscreen-mode" not in page
+    assert "Abrir o descargar orden" in page

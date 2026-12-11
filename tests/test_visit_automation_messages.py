@@ -87,3 +87,23 @@ def test_automatic_signature_invitation_does_not_repeat_greeting():
     assert msg.startswith("Le comparto la Orden de Visita")
     assert "Hola" not in msg
     assert VALUES["nombre"].split()[0] not in msg
+
+
+def test_signature_otp_uses_formal_address_and_page_instruction():
+    msg = m.signature_otp_message("1234")
+    assert "*1234*" in msg
+    assert "5 minutos" in msg
+    assert "página de firma" in msg
+    assert "no comparta" in msg
+    assert "No compartas" not in msg
+
+
+def test_signature_completion_does_not_claim_email_or_appointment_confirmation():
+    msg = m.signature_completion_message()
+    assert msg.startswith("Gracias. Su Orden de Visita quedó firmada")
+    assert "Ley N° 19.799" in msg
+    assert "correo" not in msg
+    assert "Seguimos con la coordinación de su visita." in msg
+    assert "Hola" not in msg
+    sent = m.signature_completion_message(email_sent=True)
+    assert "Ya se envió una copia" in sent

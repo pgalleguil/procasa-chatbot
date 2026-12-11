@@ -3268,7 +3268,7 @@
             }
 
             .captacion-filter-toolbar .filter-bar.show-advanced .captacion-advanced-filter-row {
-                max-height: 760px;
+                max-height: 900px;
                 margin-top: 9px;
             }
 
@@ -4431,7 +4431,7 @@
 
         <div class="table-container">
             <div id="captacion-filter-toolbar" class="captacion-filter-toolbar">
-            {% set captacion_advanced_open = current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_estado or current_ejecutivo or current_sorts or (current_order and current_order != 'prioridad') %}
+            {% set captacion_advanced_open = current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion or current_estado or current_ejecutivo or current_sorts or (current_order and current_order != 'prioridad') %}
             <form action="/captacion" method="GET" class="filter-bar{% if captacion_advanced_open %} show-advanced{% endif %}" onsubmit="return submitCaptacionFilters(this)">
                 <div class="captacion-primary-filter-row">
                 <div class="filter-control filter-control-phone {{ 'is-active' if current_telefono else '' }}">
@@ -4526,6 +4526,14 @@
                         {% endfor %}
                     </select>
                 </div>
+                <div class="filter-control {{ 'is-active' if current_extraccion else '' }}">
+                    <label class="filter-control-label" for="captacion-extraccion">Extracción</label>
+                    <select id="captacion-extraccion" name="extraccion" aria-label="Filtrar por metodología de extracción">
+                        <option value="">Todos los datos</option>
+                        <option value="nueva" {% if current_extraccion == 'nueva' %}selected{% endif %}>Nueva extracción</option>
+                        <option value="anterior" {% if current_extraccion == 'anterior' %}selected{% endif %}>Extracción anterior</option>
+                    </select>
+                </div>
                 <div class="filter-control captacion-filter-state {{ 'is-active' if current_estado else '' }}">
                     <label class="filter-control-label" for="captacion-estado">Estado</label>
                     <select id="captacion-estado" name="estado">
@@ -4571,7 +4579,7 @@
                 {% endif %}
             </form>
 
-            {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
+            {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
             {% set has_any_filters = has_active_filters or temporal_filter_kind %}
             <div class="filter-toolbar-meta">
                 {% if has_any_filters %}
@@ -4614,6 +4622,11 @@
                     </button>
                     {% endif %}
                     {% endfor %}
+                    {% endif %}
+                    {% if current_extraccion %}
+                    <button type="button" class="active-filter-chip" data-filter-param="extraccion" onclick="clearCaptacionFilter(this)" title="Quitar filtro de extracción">
+                        {{ 'Nueva extracción' if current_extraccion == 'nueva' else 'Extracción anterior' }} <span class="chip-close" aria-hidden="true">×</span>
+                    </button>
                     {% endif %}
                     {% if current_estado %}
                     {% set estado_chip_label = current_estado %}
@@ -4664,7 +4677,13 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><div class="mobile-cell-value"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</div></td>
-                            <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}</div></td>
+                            <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
+                                {% if item.extraction_generation == 'nueva' %}
+                                <div class="small text-success fw-semibold" title="Metodología de extracción actual; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
+                                {% elif item.extraction_generation == 'anterior' %}
+                                <div class="small text-secondary" title="Metodología anterior o sin procedencia actual acreditada">Extracción anterior</div>
+                                {% endif %}
+                            </div></td>
                             <td data-label="Operación">
                                 <div class="mobile-cell-value"><span class="operation-text">{{ item.operacion|title }}</span></div>
                             </td>

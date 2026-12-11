@@ -214,3 +214,40 @@ def test_send_channel_decision(monkeypatch, status, expected, provider_calls):
     if provider_calls:
         assert provider.call_args.kwargs["json"]["text"] == "mensaje"
         assert provider.call_args.kwargs["headers"]["Authorization"] == "Bearer fake-token"
+
+
+def test_signed_web_echo_credits_verified_manual_dispatch_only(monkeypatch):
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    owner = str(ObjectId())
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
+    phone = "+56912345678"
+    session = {"session_id": "123", "user_id": owner}
+    now = datetime.now(timezone.utc) - timedelta(seconds=5)
+    row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1",
+           "linked_at": now - timedelta(minutes=1)}
+    db = {wa.THREADS: MagicMock(), wa.MESSAGES: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    from chatbot import executive_pilot_webhook as parser
+    parsed = {"timestamp": now.isoformat(), "timestamp_source": "provider",
+              "provider_message_id": "web-echo", "from_me": True, "content": "hola"}
+    monkeypatch.setattr(parser, "_parse_message", lambda *_: parsed)
+    register = MagicMock(return_value={"registered": True, "credited": True})
+    monkeypatch.setattr(wa, "_register_management", register)
+    dispatch = {"_id": "dispatch", "state": "manual_opened", "result_at": now}
+    db[wa.DISPATCHES].find.return_value.limit.return_value = []
+    assert wa.capture_signed(db, session, phone, {}) == "captacion_stored"
+    register.assert_not_called()
+    db[wa.DISPATCHES].find.return_value.limit.return_value = [dispatch, dispatch]
+    assert wa.capture_signed(db, session, phone, {}) == "captacion_stored"
+    register.assert_not_called()
+    db[wa.DISPATCHES].find.return_value.limit.return_value = [dispatch]
+    assert wa.capture_signed(db, session, phone, {}) == "captacion_stored"
+    register.assert_called_once_with(db, owner, doc["_id"], "dispatch", "cycle-1", now)
+    register.reset_mock()
+    parsed["from_me"] = False
+    wa.capture_signed(db, session, phone, {})
+    register.assert_not_called()

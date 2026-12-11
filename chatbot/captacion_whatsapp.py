@@ -442,3 +442,4 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
 
 def ensure_indexes(db):
     db[MESSAGES].create_index([("thread_id", 1), ("timestamp", -1)], name="captacion_wa_thread_time")
+    db[DISPATCHES].create_index([("thread_id", 1), ("content_sha256", 1), ("created_at", -1)], name="captacion_wa_dispatch_match")

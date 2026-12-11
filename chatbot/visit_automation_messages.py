@@ -111,3 +111,23 @@ def signature_invitation(*, name, property_code, token, executive_name):
         "Si tiene alguna dificultad o prefiere firmarla presencialmente, me avisa y lo coordinamos.\n\n"
         f"Saludos, {executive} – PROCASA."
     )
+
+
+def signature_otp_message(otp):
+    """Keep the established OTP expiry and explain where to enter it."""
+    return (
+        f"Código de verificación de su Orden de Visita: *{otp}*\n\n"
+        "Ingréselo en la página de firma. Es válido por 5 minutos.\n"
+        "Por su seguridad, no comparta este código con nadie."
+    )
+
+
+def signature_completion_message(*, email_sent=False):
+    """A completed signature is not a confirmed appointment or email delivery."""
+    message = (
+        "Gracias. Su Orden de Visita quedó firmada electrónicamente y registrada "
+        "conforme a la Ley N° 19.799.\n\n"
+    )
+    if email_sent:
+        message += "Ya se envió una copia del documento firmado a su correo registrado.\n\n"
+    return message + "Seguimos con la coordinación de su visita."

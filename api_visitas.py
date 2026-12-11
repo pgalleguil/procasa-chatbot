@@ -293,9 +293,62 @@ def _normalize_visita_fields(d: dict) -> dict:
     return d
 
 
+def _published_visit_price(terms: dict) -> str:
+    """Use the original operation-specific price, never its converted equivalent."""
+    from decimal import Decimal, InvalidOperation
+
+    def amount(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = Decimal(str(value).strip().replace(",", "."))
+            return number if number.is_finite() and number > 0 else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    if (terms.get("revision_precio") or {}).get("status") == "needs_review":
+        return ""
+    currencies = {str(terms.get(k) or "").strip().upper()
+                  for k in ("moneda_publicada", "moneda_publicacion")}
+    currencies.discard("")
+    if len(currencies) > 1 or currencies - {"UF", "CLP"}:
+        return ""
+    if currencies:
+        currency = currencies.pop()
+        original = amount(terms.get("precio_publicado_original"))
+        published = amount(terms.get("precio_publicado"))
+        if original is not None and published is not None and original != published:
+            return ""
+        value = original if original is not None else published
+        if value is None:
+            value = amount(terms.get("precio_" + currency.lower()))
+    else:
+        # Old records can be used only when exactly one operation price exists.
+        # Both values without provenance are ambiguous; do not infer from amount,
+        # operation, summary or the position of a label in the listing.
+        candidates = [(c, amount(terms.get("precio_" + c.lower()))) for c in ("UF", "CLP")]
+        candidates = [(c, v) for c, v in candidates if v is not None]
+        if len(candidates) != 1:
+            return ""
+        currency, value = candidates[0]
+    if value is None:
+        return ""
+    if currency == "CLP":
+        if value != value.to_integral_value():
+            return ""
+        return f"${int(value):,}".replace(",", ".")
+    whole, _, fraction = format(value, "f").partition(".")
+    fraction = fraction.rstrip("0")
+    formatted = f"{int(whole):,}".replace(",", ".")
+    return formatted + ("," + fraction if fraction else "") + " UF"
+
+
 async def _enrich_with_property_data(data: dict, *, operation_override=None) -> dict:
     prop_code = data.get("property_code", "").strip()
     if prop_code:
+        # Never retain a client-supplied/previous price on lookup failure.
+        data["precio"] = ""
+        data.pop("_property_price_error", None)
         try:
             from chatbot.storage import get_async_db
             from chatbot.property_lookup import (
@@ -304,66 +357,40 @@ async def _enrich_with_property_data(data: dict, *, operation_override=None) -> 
                 get_prop_operation
             )
             adb = get_async_db()
-            
             prop_data = None
             for query in build_property_lookup_queries(prop_code):
                 prop_data = await adb[PROPERTY_COLLECTION_NAME].find_one(query)
                 if prop_data:
                     break
-                    
-            if prop_data:
-                data["_property_found"] = True
-                
-                loc = get_prop_location(prop_data)
-                data["property_comuna"] = loc.get("comuna", "")
-                data["property_region"] = loc.get("region", "")
-                
-                op = get_prop_operation(prop_data)
-                if operation_override is not None:
-                    types = prop_data.get("tipo_operacion") or {}
-                    if operation_override not in ("Venta", "Arriendo") or types.get(operation_override.lower()) is not True:
-                        data["_property_found"] = False
-                        return data
-                    terms = types.get("precio_" + operation_override.lower()) or {}
-                    op = {"tipo": types.get("tipo"), "operacion": operation_override,
-                          "precio_clp": terms.get("precio_clp"), "precio_uf": terms.get("precio_uf")}
-                data["property_tipo"] = op.get("tipo", "")
-                
-                resumen = prop_data.get("resumen", {}) or {}
-                precio_clp = op.get("precio_clp") or resumen.get("precio_clp") or prop_data.get("precio", "")
-                precio_uf = op.get("precio_uf") or resumen.get("precio_uf") or prop_data.get("precio_uf", "")
-                if operation_override is not None:
-                    precio_clp, precio_uf = op.get("precio_clp"), op.get("precio_uf")
-                    currency = str(terms.get("moneda_publicada") or terms.get("moneda_publicacion") or "").upper()
-                    if currency == "UF":
-                        precio_clp, precio_uf = None, terms.get("precio_publicado") or precio_uf
-                    elif currency == "CLP":
-                        precio_clp, precio_uf = terms.get("precio_publicado") or precio_clp, None
-                
-                if precio_clp:
-                    try:
-                        precio_int = int(float(str(precio_clp).replace(",",".").replace(" ","")))
-                        data["precio"] = f"${precio_int:,}".replace(",",".")
-                    except:
-                        data["precio"] = str(precio_clp)
-                elif precio_uf:
-                    try:
-                        precio_float = float(str(precio_uf).replace(",",".").replace(" ",""))
-                        if precio_float.is_integer():
-                            data["precio"] = f"{int(precio_float):,} UF".replace(",",".")
-                        else:
-                            data["precio"] = f"{precio_float:,.2f} UF".replace(",",".")
-                    except:
-                        data["precio"] = f"{precio_uf} UF"
-                else:
-                    data["precio"] = ""
-                data["operacion"] = op.get("operacion", "")
-            else:
+            if not prop_data:
                 data["_property_found"] = False
+                return data
+            data["_property_found"] = True
+            loc = get_prop_location(prop_data)
+            data["property_comuna"] = loc.get("comuna", "")
+            data["property_region"] = loc.get("region", "")
+            op = get_prop_operation(prop_data)
+            types = prop_data.get("tipo_operacion") or {}
+            operation = operation_override if operation_override is not None else op.get("operacion")
+            if operation not in ("Venta", "Arriendo") or types.get(operation.lower()) is not True:
+                data["_property_price_error"] = "La operación de la propiedad no está confirmada."
+                return data
+            data["property_tipo"] = op.get("tipo", "")
+            data["operacion"] = operation
+            terms = types.get("precio_" + operation.lower()) or {}
+            data["precio"] = _published_visit_price(terms)
+            if not data["precio"]:
+                data["_property_price_error"] = "No se pudo confirmar el precio y moneda original de publicación. Revise la ficha antes de emitir la orden."
         except Exception as e:
             logger.warning(f"[ENRICH] Error enriqueciendo propiedad {prop_code}: {e}")
             data["_property_found"] = False
     return data
+
+
+def _require_published_visit_price(data: dict):
+    if data.get("_property_price_error"):
+        raise HTTPException(status_code=422, detail=data["_property_price_error"])
+
 
 @router.get("/api/property-lookup/{code}")
 async def property_lookup_api(code: str):
@@ -373,6 +400,8 @@ async def property_lookup_api(code: str):
     try:
         data = {"property_code": code}
         enriched = await _enrich_with_property_data(data)
+        if enriched.get("_property_price_error"):
+            return {"success": False, "error": enriched["_property_price_error"]}
         if enriched.get("_property_found"):
             return {
                 "success": True,
@@ -397,6 +426,7 @@ async def preview_contract(request: Request):
         # Enriquecer con datos de propiedad si el código existe en la BD
         # El preview nunca bloquea: si la propiedad no existe, simplemente no muestra sus datos
         data = await _enrich_with_property_data(data)
+        _require_published_visit_price(data)
         data.pop("_property_found", None)  # No bloquear en preview
         
         from chatbot.storage import get_async_db
@@ -414,6 +444,8 @@ async def preview_contract(request: Request):
 
         pdf_bytes = await _run_blocking(PDFGenerator.generate_original_contract, data)
         return Response(content=pdf_bytes, media_type="application/pdf")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error generating preview: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -609,6 +641,7 @@ async def create_contract(request: Request, background_tasks: BackgroundTasks):
         if data.get("_property_found") is False:
             raise HTTPException(status_code=400, detail="El código de propiedad ingresado no existe en nuestra base de datos. Por favor verifique e intente nuevamente.")
         
+        _require_published_visit_price(data)
         from chatbot.storage import get_async_db
         adb = get_async_db()
         # Extraer usuario/rol desde JWT
@@ -1012,6 +1045,7 @@ async def update_visita(visita_code: str, request: Request):
         enriched = await _enrich_with_property_data({"property_code": data["property_code"]})
         if enriched.get("_property_found") is False:
             raise HTTPException(status_code=400, detail="El código de propiedad ingresado no existe en nuestra base de datos.")
+        _require_published_visit_price(enriched)
 
     update_fields = {}
     if data.get("cliente_nombre"):
@@ -1028,8 +1062,7 @@ async def update_visita(visita_code: str, request: Request):
         update_fields["phone"] = data["phone"]
     if data.get("property_code"):
         update_fields["property_code"] = data["property_code"]
-        # Re-enriquecer con datos de la propiedad
-        enriched = await _enrich_with_property_data({"property_code": data["property_code"]})
+        # Reutilizar el precio ya validado, sin una segunda lectura de cartera.
         if enriched.get("property_comuna"):
             update_fields["property_data.comuna"] = enriched["property_comuna"]
         if enriched.get("property_region"):

@@ -268,6 +268,7 @@ def build_yapo_classification_indicator(document):
 
     effective_state = ""
     effective_values = (
+        classification.get("effective_state"),
         classification.get("final_state"),
         classification.get("final"),
         classification.get("canonical_final"),
@@ -1182,6 +1183,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "gestion.intent_count": 1,
         "gestion.fecha_ultima_gestion": 1,
         "classification.state": 1,
+        "classification.effective_state": 1,
         "classification.final": 1,
         "classification.final_state": 1,
         "classification.canonical_final": 1,

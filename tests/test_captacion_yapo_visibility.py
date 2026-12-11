@@ -367,7 +367,7 @@ def test_real_captacion_route_renders_only_eligible_rows_on_first_page(monkeypat
     assert "71 resultados" in html
     assert "Anunciante / indicador" in html
     assert "Dueño probable" in html or "Anunciante incierto" in html
-    assert "Probabilidad no calculada" in html
+    assert "Probabilidad no calculada" not in html
     assert "Disponibilidad pendiente" in html
     assert "Fecha de captura" in html
     assert "33215751" not in html and "33215722" not in html and "33213261" not in html

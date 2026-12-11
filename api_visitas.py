@@ -1189,23 +1189,9 @@ async def send_contract(visita_code: str, request: Request):
     base_url = str(request.base_url).rstrip('/')
     link = f"{base_url}/visitas/view/{token}"
     
-    nombre = contract.get('client_data', {}).get('nombre', contract.get('cliente_nombre', ''))
-    direccion = contract.get('property_data', {}).get('direccion', contract.get('propiedad_direccion', ''))
-    
+    from chatbot.visit_automation_messages import manual_signature_invitation
     property_code_display = contract.get("property_code", "")
-    mensaje = f"""Hola {nombre} 👋
-
-Para coordinar la visita de la propiedad:
-https://www.procasa.cl/{property_code_display}
-
-Necesitamos que revise y firme digitalmente la Orden de Visita.
-
-🔒 Este enlace es personal, confidencial e intransferible. Al ingresar y firmar el documento, usted confirma ser el titular de este número telefónico y acepta las condiciones asociadas a la visita.
-
-La firma electrónica utilizada en este proceso se encuentra respaldada por la Ley N° 19.799 sobre Documentos y Firma Electrónica.
-
-👉 Revise y firme aquí:
-{link}"""
+    mensaje = manual_signature_invitation(property_code=property_code_display, link=link)
     
     from chatbot.document_executive_delivery import send_document_invitation
     return await send_document_invitation(
@@ -1450,10 +1436,8 @@ async def request_otp(token: str, request: Request, background_tasks: Background
     if contract.get("pilot_test") and otp_write.modified_count != 1:
         raise HTTPException(429, "Ya existe una solicitud de código en curso")
 
-    mensaje = f"""Código de verificación: *{otp}*
-
-⏳ Válido por 5 minutos.
-🔒 No compartas este código con nadie."""
+    from chatbot.visit_automation_messages import signature_otp_message
+    mensaje = signature_otp_message(otp)
     
     if contract.get("pilot_test"):
         try:
@@ -2139,11 +2123,8 @@ def notify_client_bg(visita_code: str, phone: str, client_email: str, nombre: st
                 or not _contact_isolated(db, phone)):
             return
     notifications = contract.get("notifications") or {}
-    mensaje_conf = """✅ ¡Proceso completado con éxito!
-
-Tu Orden de Visita fue firmada electrónicamente y registrada de forma segura conforme a la Ley N° 19.799.
-
-📄 En breve recibirás una copia del documento firmado en tu correo o medio de contacto registrado."""
+    from chatbot.visit_automation_messages import signature_completion_message
+    mensaje_conf = signature_completion_message(email_sent=bool(notifications.get("email_sent_at")))
 
     if contract.get("pilot_test"):
         mensaje_conf = "[PILOTO PROCASA] Firma técnica completada. Documento de prueba sin obligaciones comerciales."
@@ -2237,18 +2218,16 @@ def send_signed_email_task(visita_code: str, email_to: str, nombre: str, pdf_byt
         msg["Subject"] = asunto
 
         verify_url_email = f"{Config.CRM_BASE_URL}/visitas/verify/{visita_code}"
-        body = f"""Estimado/a {nombre}:
+        body = f"""Le adjuntamos una copia de su Orden de Visita firmada electrónicamente, correspondiente a la propiedad N° {prop_label}.
 
-Junto con saludar, adjuntamos la Orden de Visita correspondiente a la propiedad N° {prop_label}, la cual ha sido firmada electrónicamente conforme a la Ley N° 19.799 sobre Documentos y Firma Electrónica.
+La firma se encuentra registrada conforme a la Ley N° 19.799 sobre Documentos y Firma Electrónica.
 
-Detalle del documento:
-• Propiedad: {prop_label}
-• Código de verificación: {visita_code}
+Código de verificación: {visita_code}
 
-Para validar la autenticidad del documento, puede ingresar al siguiente enlace:
+Puede verificar la autenticidad del documento en el siguiente enlace:
 {verify_url_email}
 
-Ante cualquier consulta, quedamos atentos para ayudarle.
+Gracias. Quedamos atentos para continuar con la coordinación de su visita.
 
 Saludos cordiales,
 Equipo Procasa Sucre"""

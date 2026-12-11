@@ -273,19 +273,26 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
     return ledger, (active[-1] if active else None), len(active)
 
 
-def reconcile_visit_document(ledger, document, *, cycle_id, session_id, owner_id, property_code, operation):
+def reconcile_visit_document(ledger, document, *, cycle_id, session_id, owner_id, property_code, operation, context=None, allow_active=True):
     """Project verified order progress; never assert that the visit took place."""
+    context = context or {}
+    closed_at = _utc(context.get("closed_at"))
     for item in ledger:
-        if (item.get("intent") == "ASK_VISIT" and item.get("status") in OPEN
+        if (isinstance(item, dict) and item.get("intent") == "ASK_VISIT" and item.get("status") in OPEN
                 and str(item.get("assignment_cycle_id")) == str(cycle_id)
                 and str(item.get("wasender_session_id")) == str(session_id)
                 and str(item.get("executive_id")) == str(owner_id)
                 and str(item.get("property_code")) == str(property_code)
                 and item.get("operation") == operation):
-            item["status"] = "EN_GESTION"
-            item["visit_milestone"] = document["milestone"]
-            item["next_step_hint"] = "COORDINAR_HORARIO_VISITA"
-    active = [x for x in ledger if isinstance(x, dict) and x.get("status") in OPEN
+            if closed_at is not None and (_utc(item.get("created_at")) or 0) <= closed_at:
+                item.update(status="DESCARTADA", closed_at=context["closed_at"],
+                            closed_reason=context.get("closed_reason"),
+                            closed_evidence_message_id=context.get("closed_evidence_id"))
+            elif document:
+                item["status"] = "EN_GESTION"
+                item["visit_milestone"] = document["milestone"]
+                item["next_step_hint"] = "COORDINAR_HORARIO_VISITA"
+    active = [x for x in ledger if allow_active and isinstance(x, dict) and x.get("status") in OPEN
               and str(x.get("assignment_cycle_id")) == str(cycle_id)
               and str(x.get("wasender_session_id")) == str(session_id)
               and str(x.get("executive_id")) == str(owner_id)]

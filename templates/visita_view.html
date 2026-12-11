@@ -91,20 +91,6 @@
             -webkit-overflow-scrolling: touch;
         }
 
-        #pdf-container.fullscreen-mode {
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100vw;
-            height: 100vh;
-            max-width: none;
-            z-index: 9999;
-            background: #0f172a;
-            padding: 20px;
-            overflow: auto;
-            border-radius: 0;
-        }
-
         .pdf-page-wrapper {
             width: 100%;
             margin-bottom: 8px;
@@ -297,7 +283,7 @@
                         <!-- Scroll-progress banner -->
                         <div id="read-banner">
                             <i class="fa-solid fa-arrow-down-long"></i>
-                            <span id="read-banner-text">Revisa la orden en el visor o utiliza el botón Descargar orden antes de aceptar.</span>
+                            <span id="read-banner-text">Revisa la orden en el visor o utiliza el botón Abrir o descargar orden antes de aceptar.</span>
                         </div>
 
                         <div id="page-badge">Página 1 de ?</div>
@@ -431,12 +417,8 @@
             <div class="sticky top-0 z-50 bg-[#f1f5f9] pb-3 mb-1 flex gap-2 w-full max-w-[900px] mx-auto">
                 <a id="open-original-pdf" href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" target="_blank" rel="noopener"
                     class="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-bold py-2.5 px-4 rounded-lg flex items-center justify-center transition-colors shadow-sm text-sm">
-                    <i class="fa-solid fa-download mr-2"></i> Descargar orden
+                    <i class="fa-solid fa-download mr-2"></i> Abrir o descargar orden
                 </a>
-                <button onclick="document.getElementById('pdf-container').classList.toggle('fullscreen-mode')"
-                    class="flex-1 bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-bold py-2.5 px-4 rounded-lg flex items-center justify-center transition-colors shadow-sm text-sm">
-                    <i class="fa-solid fa-expand mr-2"></i> Ver en pantalla completa
-                </button>
             </div>
             <div id="pdf-container">
                 <div id="pdf-loading">
@@ -612,7 +594,7 @@
                 <div class="text-center p-6">
                     <i class="fa-solid fa-triangle-exclamation text-red-400 text-4xl mb-3"></i>
                     <p class="text-slate-700 font-semibold mb-4">No se pudo cargar la vista previa.</p>
-                     <p class="text-slate-600 text-sm">Usa el botón Descargar orden situado encima del visor y vuelve aquí para continuar con la firma.</p>
+                     <p class="text-slate-600 text-sm">Usa el botón Abrir o descargar orden situado encima del visor y vuelve aquí para continuar con la firma.</p>
                 </div>`;
             }
         }
@@ -685,7 +667,7 @@
             checkIntent.disabled = !documentAccessible;
             readBannerText.textContent = documentAccessible
                 ? 'Después de revisar la orden, confirma ambas declaraciones.'
-                : 'Revisa el PDF en el visor o utiliza el botón Descargar orden.';
+                : 'Revisa el PDF en el visor o utiliza el botón Abrir o descargar orden.';
             timerText.textContent = documentAccessible
                 ? 'Confirma que revisaste y aceptas la orden para continuar.'
                 : 'Abre el documento para continuar.';

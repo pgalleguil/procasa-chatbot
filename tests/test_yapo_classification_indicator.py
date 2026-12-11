@@ -234,3 +234,25 @@ def test_recovered_v18_and_default_extraction():
     assert normalize_extraction_filter("todos") == "todos"
     assert normalize_extraction_filter("anterior") == "anterior"
     assert normalize_extraction_filter("invalid") == "nueva"
+
+
+def test_extraction_date_is_not_repeated_when_capture_date_matches():
+    source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    env = Environment()
+    start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
+    origin = env.from_string(source[start:source.index("</td>", start) + len("</td>")])
+    start = source.index('<td class="text-center" data-label="Fecha / antigüedad">')
+    date = env.from_string(source[start:source.index("</td>", start) + len("</td>")])
+    item = {"portal_label": "Yapo", "extraction_generation": "nueva",
+            "extraction_date_display": "11-12-2026", "fecha_str": "11-12-2026",
+            "fecha_es_captura": True}
+    same = origin.render(item=item) + date.render(item=item)
+    assert "Nueva extracción" in same
+    assert same.count("11-12-2026") == 1
+    assert "Procesada:" not in same
+    different = origin.render(item={**item, "extraction_date_display": "10-12-2026"})
+    assert "Procesada: 10-12-2026" in different
+    assert "11-12-2026" in date.render(item=item)
+    assert "Procesada:" not in origin.render(item={**item, "extraction_date_display": ""})
+    assert "Procesada:" not in origin.render(item={**item, "extraction_generation": "anterior"})
+    assert "Procesada: 10-12-2026" in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})

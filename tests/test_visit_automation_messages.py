@@ -66,3 +66,24 @@ def test_owner_recheck_and_clarification_use_public_link():
     assert "¿Sigue disponible para venta?" in again
     clarification = m.owner_clarification_message(property_code="5544", operation="Venta")
     assert "https://www.procasa.cl/5544" in clarification and clarification.count("?") == 1
+
+
+def test_manual_signature_invitation_has_neutral_opening_and_preserves_legal_text():
+    link = f"{m.BASE_URL}/visitas/view/" + "a" * 32
+    msg = m.manual_signature_invitation(property_code="5544", link=link)
+    assert msg.startswith("Le comparto la Orden de Visita")
+    assert "Hola" not in msg
+    assert "https://www.procasa.cl/5544" in msg
+    assert msg.count(link) == 1
+    assert "personal, confidencial e intransferible" in msg
+    assert "titular de este número telefónico" in msg
+    assert "acepta las condiciones asociadas a la visita" in msg
+    assert "Ley N° 19.799" in msg
+
+
+def test_automatic_signature_invitation_does_not_repeat_greeting():
+    msg = m.signature_invitation(name=VALUES["nombre"], property_code="5544",
+                                 token="a" * 32, executive_name="Ejecutivo Prueba")
+    assert msg.startswith("Le comparto la Orden de Visita")
+    assert "Hola" not in msg
+    assert VALUES["nombre"].split()[0] not in msg

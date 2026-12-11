@@ -117,6 +117,16 @@ def client_reply(text, *, evidence_id, search_id, now, authenticated=False,
                 values[field] = matches[0]
             else:
                 result["review"] = True
+    # Compact RUT is accepted only as the entire requested reply, or an
+    # explicit self-identification. Never scan arbitrary numeric strings.
+    if "rut" not in values and not list(RUT.finditer(str(text))):
+        compact = re.fullmatch(r"\s*(?:mi rut(?: es)?\s*[:=]?\s*)?(\d{7,8}[\dKk])\s*", str(text), re.I)
+        if compact and ("rut" in fields or re.search(r"\bmi rut\b", t)):
+            raw = compact.group(1).upper()
+            if valid_client_field("rut", raw):
+                values["rut"] = raw[:-1] + "-" + raw[-1]
+            else:
+                result["review"] = True
     match = NAME.search(str(text))
     if match:
         name = match.group(1).strip()

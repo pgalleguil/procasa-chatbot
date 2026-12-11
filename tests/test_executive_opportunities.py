@@ -162,3 +162,87 @@ def test_no_cross_cycle_cross_session_cross_owner_or_office_evidence():
     ledger, active, count = update([current] + foreign)
     assert ledger == []
     assert active is None and count == 0
+
+
+def test_explicit_interest_in_visiting_remains_primary_after_schedule_and_questions():
+    messages = [
+        turn("customer", "Me interesa visitar la casa", 1),
+        turn("customer", "Si es mañana am mejor", 2),
+        turn("customer", "¿Cuánto cuesta?", 3),
+        turn("customer", "Me interesa", 4),
+    ]
+    ledger, active, count = update(messages)
+    assert active["intent"] == "ASK_VISIT"
+    assert active["evidence_message_ids"] == ["provider-1"]
+    assert {item["intent"] for item in ledger} == {"ASK_VISIT", "ASK_INFO", "INTERESTED"}
+    assert count == 3
+    repeated, same, _ = update(messages, ledger)
+    assert same["opportunity_id"] == active["opportunity_id"]
+    assert repeated == ledger
+
+
+def test_explicit_visit_cancel_allows_lower_priority_request():
+    messages = [
+        turn("customer", "Me interesa visitarla", 1),
+        turn("customer", "¿Cuánto cuesta?", 2),
+        turn("customer", "Cancela la visita", 3),
+    ]
+    ledger, active, count = update(messages)
+    assert count == 1
+    assert active["intent"] == "ASK_INFO"
+    assert next(x for x in ledger if x["intent"] == "ASK_VISIT")["status"] == "DESCARTADA"
+
+
+def test_offer_has_priority_over_later_visit_and_secondary_information():
+    messages = [
+        turn("customer", "Mi oferta sería 2700 UF", 1),
+        turn("customer", "Me interesa visitar la casa", 2),
+        turn("customer", "¿Cuánto cuesta?", 3),
+    ]
+    ledger, active, count = update(messages)
+    assert active["intent"] == "GIVE_OFFER"
+    assert count == 3
+    assert any(x["intent"] == "ASK_VISIT" for x in ledger)
+
+
+def test_terminal_search_completion_closes_visit_and_greeting_does_not_revive_it():
+    visit = turn("customer", "Me interesa visitar la casa", 1)
+    ledger, _, _ = update([visit])
+    done = turn("customer", "Ya encontré una casa", 2)
+    ledger, active, count = update([done], ledger)
+    assert count == 0 and active is None
+    assert ledger[0]["status"] == "DESCARTADA"
+    ledger, active, count = update([turn("customer", "Gracias", 3)], ledger)
+    assert count == 0 and active is None
+
+
+def test_property_scope_change_does_not_reassign_historical_visit():
+    visit = turn("customer", "Me interesa visitar la casa", 1)
+    args = dict(cycle_id=CYCLE, session_id=SESSION, owner_id=OWNER)
+    ledger, active, _ = merge_opportunities([visit], [],
+        classify_hybrid([visit], llm_enabled=False), property_code="100", operation="Venta", **args)
+    assert active["property_code"] == "100"
+    new = turn("customer", "Quiero visitar la propiedad", 3)
+    boundary = (BASE + timedelta(minutes=2)).isoformat()
+    ledger, active, count = merge_opportunities([visit, new], ledger,
+        classify_hybrid([visit, new], llm_enabled=False), property_code="200",
+        operation="Arriendo", scope_since=boundary,
+        previous_scope={"property_code":"100", "operation":"Venta"}, **args)
+    assert count == 1
+    assert active["property_code"] == "200" and active["operation"] == "Arriendo"
+    assert ledger[0]["status"] == "DESCARTADA"
+    assert ledger[0]["closed_reason"] == "property_scope_changed"
+
+
+def test_order_is_progress_not_completed_visit():
+    from chatbot.executive_opportunities import reconcile_visit_document
+    visit = turn("customer", "Me interesa visitarla", 1)
+    args = dict(cycle_id=CYCLE, session_id=SESSION, owner_id=OWNER,
+                property_code="100", operation="Venta")
+    ledger, _, _ = merge_opportunities([visit], [],
+        classify_hybrid([visit], llm_enabled=False), **args)
+    ledger, active, count = reconcile_visit_document(
+        ledger, {"milestone":"ORDEN_FIRMADA"}, **args)
+    assert count == 1 and active["status"] == "EN_GESTION"
+    assert active["visit_milestone"] == "ORDEN_FIRMADA"
+    assert active["next_step_hint"] == "COORDINAR_HORARIO_VISITA"

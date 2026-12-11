@@ -384,6 +384,11 @@ def classify_hybrid(messages: list[dict], previous: dict | None = None,
     model_disagrees = bool(proposal and proposal["intent"] != rule)
     candidate = proposal.get("intent", "NO_SIGNAL")
     can_use = grounded(proposal, last_customer) and new_customer
+    # Explicit customer visit evidence cannot be downgraded by a model's
+    # generic interest/info/no-signal label on the same message. Safety and
+    # explicit withdrawal remain governed by the evidence/cancellation rules.
+    if rule == "ASK_VISIT" and candidate in ("NO_SIGNAL", "INTERESTED", "ASK_INFO", "ASK_CONTACT"):
+        can_use = False
     # Elliptical assent needs a recent, immediately preceding question;
     # neither model may silently connect a 'sí' to an old/ambiguous proposal.
     if can_use and re.match(r"^(?:si|dale|perfecto|bueno)\b", _plain(last_customer["content"])):

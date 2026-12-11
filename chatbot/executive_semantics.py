@@ -58,7 +58,7 @@ def intent(text, previous_agent=""):
     if not re.match(r'no\b', msg) and re.search(r'\b(?:quiero|necesito) (?:arrendar|alquilar) mi\b', msg):
         return "OWNER_RENT"
     # Explicit visit language from real conversations, without inventing a date.
-    if any(re.search(r'\b(?:coordinar verl[oa]|me (?:gustaria|encantaria) (?:verl[oa]|visitarl[oa]|coordinar (?:una )?visita|agendar (?:una )?visita)|es posible visitar|podemos agendar visita|cuando se puede (?:ir a )?(?:ver|visitar))\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
+    if any(re.search(r'\b(?:coordinar verl[oa]|me (?:gustaria|encantaria|interesa) (?:verl[oa]|visitar(?:l[oa])?|coordinar (?:una )?visita|agendar (?:una )?visita)|es posible visitar|podemos agendar visita|cuando se puede (?:ir a )?(?:ver|visitar))\b', p) and not re.search(r'\b(?:no|nunca|tampoco)\b', p) for p in parts):
         return "ASK_VISIT"
     for p in parts:
         if re.match(r'(?:no |tampoco |prefiero no |nunca |si )', p):

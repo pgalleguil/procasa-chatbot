@@ -22,8 +22,17 @@ ACTIONABLE = frozenset({
 EXPLICIT_REQUESTS = frozenset({"ASK_VISIT", "ASK_CONTACT", "GIVE_OFFER", "ASK_INFO", "ASK_ALTERNATIVES"})
 OPEN = frozenset({"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"})
 CLOSED = frozenset({"CONCRETADA", "DESCARTADA"})
+# Priority is operational and only applies to still-open, evidence-backed cases.
+# Keep all secondary opportunities; recency breaks ties, never urgency.
+OPPORTUNITY_PRIORITY = {
+    "GIVE_OFFER": 50, "ASK_VISIT": 40, "ASK_CONTACT": 30,
+    "ASK_ALTERNATIVES": 20, "SEARCH_UPDATED": 20,
+    "OWNER_SELL": 20, "OWNER_RENT": 20, "MIXED_NEEDS": 20,
+    "ASK_INFO": 10, "INTERESTED": 5,
+}
+
 CANCEL_VISIT = re.compile(
-    r"(?:(?:ya )?no quiero (?:visitar|la visita)|"
+    r"(?:(?:ya )?no (?:quiero|me interesa) (?:visitar(?:la|lo| (?:esa|esta|la) (?:propiedad|casa|departamento))?|la visita)|"
     r"(?:por favor )?cancel(?:a|ar|en|emos) (?:la|mi) visita)"
 )
 CANCEL_CONTACT = re.compile(r"(?:ya )?no quiero que me llamen|cancela(?:r|en)? la llamada")
@@ -53,7 +62,7 @@ def _ordered(messages):
     )
 
 
-def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, owner_id):
+def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, owner_id, property_code=None, operation=None, scope_since=None, previous_scope=None):
     """Return the entire durable ledger plus a current-cycle active case.
 
     A greeting cannot erase an opportunity. A message replay cannot duplicate
@@ -68,6 +77,32 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
         for key in [item.get("opportunity_id"), *(item.get("correlation_ids") or [])]:
             if isinstance(key, str):
                 by_id[key] = item
+    previous_scope = previous_scope or {}
+    scope_changed = bool(previous_scope.get("property_code") and
+        (str(previous_scope.get("property_code")) != str(property_code)
+         or previous_scope.get("operation") != operation))
+    boundary = _utc(scope_since)
+    def scoped_case(item):
+        return (str(item.get("assignment_cycle_id")) == str(cycle_id)
+                and str(item.get("wasender_session_id")) == str(session_id)
+                and str(item.get("executive_id")) == str(owner_id))
+    def close(item, reason, stamp, evidence=None):
+        item.update(status="DESCARTADA", closed_reason=reason, closed_at=stamp)
+        if evidence:
+            item["closed_evidence_message_id"] = evidence
+    for item in ledger:
+        if not isinstance(item, dict) or item.get("status") not in OPEN or not scoped_case(item):
+            continue
+        mismatch = ((item.get("property_code") and str(item["property_code"]) != str(property_code))
+                    or (item.get("operation") and item["operation"] != operation))
+        if property_code and (mismatch or scope_changed):
+            close(item, "property_scope_changed", scope_since or item.get("last_customer_at"))
+        elif property_code and operation:
+            # Existing records can only inherit scope if no change was observed.
+            if not item.get("property_code"):
+                item["property_code"] = str(property_code)
+            if not item.get("operation"):
+                item["operation"] = operation
     prior_agent = None
     # Defense in depth: never interpret office, private, old-owner, old-cycle
     # or other-session messages even if a caller supplies them accidentally.
@@ -120,6 +155,8 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
         stamp = _utc(m.get("timestamp"))
         if stamp is None:
             continue
+        if boundary is not None and stamp < boundary:
+            continue
         content = str(m.get("content") or "")
         previous_agent = ""
         if prior_agent:
@@ -158,7 +195,16 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
                     target["closed_at"] = m["timestamp"]
                 continue
 
-        if kind not in ACTIONABLE:
+        if kind in ("OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED"):
+            for item in ledger:
+                if (isinstance(item, dict) and item.get("status") in OPEN and scoped_case(item)
+                        and _utc(item.get("created_at")) is not None and _utc(item["created_at"]) <= stamp):
+                    # A specific property rejection must not erase an unrelated search.
+                    if kind == "PROPERTY_DECLINED" and item.get("intent") in ("ASK_ALTERNATIVES", "SEARCH_UPDATED", "OWNER_SELL", "OWNER_RENT", "MIXED_NEEDS"):
+                        continue
+                    close(item, kind.lower(), m["timestamp"], message_id)
+            continue
+        if kind not in ACTIONABLE or summary.get("contact_permission") == "OPTED_OUT":
             continue
         case_type, action = EXECUTIVE_CASES[kind]
         # An ongoing case should collect evidence from repeat messages instead
@@ -193,6 +239,8 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
             continue
         item = {
             "opportunity_id": entry_id,
+            "property_code": str(property_code) if property_code else None,
+            "operation": operation,
             "assignment_cycle_id": str(cycle_id),
             "wasender_session_id": str(session_id),
             "executive_id": str(owner_id),
@@ -217,6 +265,37 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
         and str(x.get("assignment_cycle_id")) == str(cycle_id)
         and str(x.get("wasender_session_id")) == str(session_id)
         and str(x.get("executive_id")) == str(owner_id)
+        and summary.get("contact_permission") != "OPTED_OUT"
+        and summary.get("search_status") != "COMPLETED"
     ]
-    active.sort(key=lambda x: (_utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
+    active.sort(key=lambda x: (OPPORTUNITY_PRIORITY.get(x.get("intent"), 0),
+                               _utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
+    return ledger, (active[-1] if active else None), len(active)
+
+
+def reconcile_visit_document(ledger, document, *, cycle_id, session_id, owner_id, property_code, operation, context=None, allow_active=True):
+    """Project verified order progress; never assert that the visit took place."""
+    context = context or {}
+    closed_at = _utc(context.get("closed_at"))
+    for item in ledger:
+        if (isinstance(item, dict) and item.get("intent") == "ASK_VISIT" and item.get("status") in OPEN
+                and str(item.get("assignment_cycle_id")) == str(cycle_id)
+                and str(item.get("wasender_session_id")) == str(session_id)
+                and str(item.get("executive_id")) == str(owner_id)
+                and str(item.get("property_code")) == str(property_code)
+                and item.get("operation") == operation):
+            if closed_at is not None and (_utc(item.get("created_at")) or 0) <= closed_at:
+                item.update(status="DESCARTADA", closed_at=context["closed_at"],
+                            closed_reason=context.get("closed_reason"),
+                            closed_evidence_message_id=context.get("closed_evidence_id"))
+            elif document:
+                item["status"] = "EN_GESTION"
+                item["visit_milestone"] = document["milestone"]
+                item["next_step_hint"] = "COORDINAR_HORARIO_VISITA"
+    active = [x for x in ledger if allow_active and isinstance(x, dict) and x.get("status") in OPEN
+              and str(x.get("assignment_cycle_id")) == str(cycle_id)
+              and str(x.get("wasender_session_id")) == str(session_id)
+              and str(x.get("executive_id")) == str(owner_id)]
+    active.sort(key=lambda x: (OPPORTUNITY_PRIORITY.get(x.get("intent"), 0),
+                              _utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
     return ledger, (active[-1] if active else None), len(active)

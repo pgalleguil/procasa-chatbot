@@ -6,6 +6,7 @@ Do not infer identity from agent text or an ambiguous third-party reference.
 import re
 
 from .executive_semantics import intent, plain, ambiguous
+from .executive_opportunities import CANCEL_VISIT
 from .visit_automation_evidence import client_reply
 from .visit_automation_policy import client_fields, utc
 
@@ -17,7 +18,7 @@ def lead_operation(lead):
     return next(iter(known)) if len(known) == 1 else None
 
 
-def visit_context(lead, *, session_id=None, now=None):
+def visit_context(lead, *, session_id=None, now=None, scope_since=None):
     conversation = str(lead.get("conversation_id") or "")
     life = lead.get("lifecycle") or {}
     cycle = str(life.get("current_assignment_cycle_id") or "")
@@ -28,13 +29,19 @@ def visit_context(lead, *, session_id=None, now=None):
               "blocked": False, "property_code": code}
     if not conversation or not cycle or not owner or not re.fullmatch(r"[0-9]{1,15}", code) or lead.get("property_resolution_error"):
         return result
+    recorded_scope = ((lead.get("commercial_intelligence") or {}).get("summary") or {}).get("opportunity_scope") or {}
+    if recorded_scope.get("property_code") and (recorded_scope["property_code"] != code or recorded_scope.get("operation") != lead_operation(lead)):
+        # The canonical property changed since classification; do not reuse old intent.
+        return result
+    scope_since = scope_since or recorded_scope.get("since")
+    scope_boundary = utc(scope_since) if scope_since else None
     turns = []
     for m in lead.get("messages") or []:
         if not isinstance(m, dict) or str(m.get("conversation_id") or "") != conversation:
             continue
         ts = utc(m.get("timestamp"))
         ref = m.get("provider_message_id") or m.get("message_id")
-        if not ts or (now and ts > now) or not ref:
+        if not ts or (now and ts > now) or (scope_boundary and ts < scope_boundary) or not ref:
             continue
         channel = m.get("channel") or ""
         source = m.get("source") or ""
@@ -88,17 +95,20 @@ def visit_context(lead, *, session_id=None, now=None):
         parsed = client_reply(body, evidence_id=ref, search_id=conversation, now=ts,
                               authenticated=True, requested_fields=requested, schedule_requested=schedule_pending)
         flags = parsed["flags"]
+        terminal = signal in ("OPT_OUT", "PROPERTY_DECLINED", "SEARCH_COMPLETED") or flags.get("contact_allowed") is False
+        cancelled = flags.get("status") == "cancelled" or ("?" not in body and CANCEL_VISIT.fullmatch(t.strip(" ¿?¡!.,:")))
         if signal == "OPT_OUT" or flags.get("contact_allowed") is False:
             result["blocked"] = True
+        if terminal or cancelled:
             result["active"] = False
-        if (flags.get("status") == "cancelled" or signal in ("PROPERTY_DECLINED", "SEARCH_COMPLETED", "ASK_ALTERNATIVES", "SEARCH_UPDATED")
-                or re.search(r"\b(?:no quiero (?:visitar|la visita)|cancel(?:a|ar|emos) la visita)\b", t)):
-            result["active"] = False
+            result.update(closed_at=ts.isoformat(), closed_evidence_id=ref,
+                          closed_reason=signal.lower() if terminal else "explicit_customer_withdrawal")
         if flags.get("data_collection_declined") or flags.get("signature_mode") or flags.get("human_takeover"):
             result["blocked"] = True
         if signal == "ASK_VISIT" and not result["blocked"]:
             if not result["active"]:
                 result["first_evidence_at"] = ts.isoformat()
+                result["first_evidence_id"] = ref
             result.update(active=True, evidence_id=ref, source=scope, evidence_at=ts.isoformat())
         if parsed.get("preference_invalidated"):
             result["schedule_known"] = False

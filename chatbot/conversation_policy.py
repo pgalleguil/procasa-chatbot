@@ -16,7 +16,7 @@ _PHONE_REQUEST = re.compile(
 )
 
 _VISIT_INTENT_PATTERNS = (
-    r"\b(?:quiero|quisiera|me\s+gustar[ií]a|me\s+encantar[ií]a)\s+(?:ver(?:la|lo|\s+la\s+(?:propiedad|casa)|\s+el\s+(?:inmueble|departamento|depto))|visitar(?:la|lo)?|conocer(?:la|lo))\b",
+    r"\b(?:quiero|quisiera|me\s+gustar[ií]a|me\s+encantar[ií]a|me\s+interesa)\s+(?:ver(?:la|lo|\s+la\s+(?:propiedad|casa)|\s+el\s+(?:inmueble|departamento|depto))|visitar(?:la|lo)?|conocer(?:la|lo))\b",
     r"\b(?:quiero|quisiera|me\s+gustar[ií]a|me\s+encantar[ií]a|me\s+interesa|necesito)\s+ir\s+(?:a\s+)?(?:verla|verlo|conocerla|conocerlo)\b",
     r"\b(?:me\s+interesa|quiero|quisiera|me\s+gustar[ií]a)\s+pasar\s+a\s+(?:verla|verlo|conocerla|conocerlo)\b",
     r"\b(?:se\s+puede|es\s+posible)\s+(?:visitar|ver(?:la|lo)?)\b",
@@ -340,7 +340,7 @@ def is_explicit_visit_intent(message: str) -> bool:
     normalized = re.sub(r"\bse\s+pued\b", "se puede", normalized)
     if re.search(
         r"\b(?:no|nunca|jamas)\s+(?:quiero|puedo|podria|quisiera|"
-        r"me\s+gustaria|me\s+encantaria)\b.{0,45}\b(?:visitar(?:la|lo)?|"
+        r"me\s+gustaria|me\s+encantaria|me\s+interesa)\b.{0,45}\b(?:visitar(?:la|lo)?|"
         r"verla|verlo|ir|conocer(?:la|lo)?)\b",
         normalized,
     ):

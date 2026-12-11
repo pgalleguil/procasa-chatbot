@@ -300,3 +300,35 @@ def test_supervisor_recipient_requires_verified_active_account():
     assert query["rol"] == "supervisor" and query["is_active"] is True
     users.find_one.return_value = {"telefono": "+56911112222"}
     assert alerts._jorge_recipient(db) is None
+
+
+def test_reconcile_waiting_office_alert_after_manual_assignment(monkeypatch):
+    from chatbot import visit_handoff_context
+    from chatbot import crm_notifications
+    from bson import ObjectId
+    db = MagicMock()
+    collections = {name: MagicMock() for name in (
+        "leads", "crm_assignment_cycles", "universo_cartera_prop360")}
+    db.__getitem__.side_effect = collections.__getitem__
+    doc = lead()
+    doc["_id"] = ObjectId(LEAD_ID)
+    doc["conversation_id"] = "conversation"
+    doc["commercial_intelligence"]["visit_admin_alerts"] = [
+        {"opportunity_id": OID, "source": "office_chatbot", "status": "waiting_property",
+         "conversation_id": "conversation", "source_provider_ids": ["inbound"]}]
+    collections["leads"].find.return_value.limit.return_value = [doc]
+    collections["crm_assignment_cycles"].find_one.return_value = {"notification_eligible": True}
+    collections["universo_cartera_prop360"].find_one.return_value = {"_id": "property"}
+    monkeypatch.setattr(crm_notifications, "verified_commercial_source", lambda db, cycle: True)
+    monkeypatch.setattr(visit_handoff_context, "visit_context", lambda *a, **k: {"active": True})
+    monkeypatch.setattr(visit_handoff_context, "matching_visit", lambda *a, **k: None)
+    alerts.reconcile_resolved_office_visits(db)
+    query, update = collections["leads"].update_one.call_args.args
+    assert query["lifecycle.current_assignment_cycle_id"] == "cycle"
+    assert query[alerts.FIELD]["$elemMatch"]["status"] == "waiting_property"
+    assert update["$set"][alerts.FIELD + ".$.status"] == "pending"
+    assert update["$set"][alerts.FIELD + ".$.property_code"] == "6639"
+    collections["leads"].update_one.reset_mock()
+    monkeypatch.setattr(visit_handoff_context, "visit_context", lambda *a, **k: {"active": False})
+    alerts.reconcile_resolved_office_visits(db)
+    collections["leads"].update_one.assert_not_called()

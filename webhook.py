@@ -1764,7 +1764,9 @@ app.include_router(executive_pilot_router)
 # Passive executive WhatsApp audit: separate signed URL per WaSender session.
 # Disabled by default; never attach the executive sessions to the office bot.
 from chatbot.executive_whatsapp_audit import router as executive_audit_router
+from chatbot.captacion_whatsapp_api import router as captacion_wa_router
 app.include_router(executive_audit_router)
+app.include_router(captacion_wa_router)
 
 # Manual CRM WhatsApp messages from authenticated linked executive sessions.
 # Sending is feature-gated and defaults OFF; this does not affect the office bot.
@@ -6040,7 +6042,8 @@ async def view_captacion_detail_route(
         "request": request,
         "prop": data,
         "user_name": user_name,
-        "user_role": user.get("rol", "agente")
+        "user_role": user.get("rol", "agente"),
+        "captacion_wa_enabled": __import__("chatbot.captacion_whatsapp", fromlist=["enabled"]).enabled(),
     }, headers={"Content-Type": "text/html; charset=utf-8"})
 
 # --- PROTECCIÓN ANTI-SPAM PARA MATCHING ---

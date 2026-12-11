@@ -143,6 +143,61 @@ def bind_office_visits(db, *, lead, event):
     )
 
 
+def reconcile_resolved_office_visits(db, *, limit=3):
+    """Recover persisted office requests after assignment outside normal intake.
+
+    Never create a new request or bypass shared recipient deduplication. Only
+    verified current cycles, active property, and uncancelled customer intent.
+    """
+    from .crm_notifications import verified_commercial_source
+    from .visit_handoff_context import visit_context, matching_visit
+    rows = db["leads"].find({
+        FIELD: {"$elemMatch": {"source": "office_chatbot", "status": "waiting_property"}},
+        "assignment_type": "PROPERTY",
+        "prospecto.link_pendiente": False,
+        "lifecycle.current_assignment_cycle_id": {"$exists": True},
+        "commercial_intelligence.summary.contact_permission": {"$ne": "OPTED_OUT"},
+    }, {"conversation_id": 1, "lifecycle": 1, "codigo": 1, "codigo_propiedad": 1,
+        "prospecto": 1, "messages": 1, "phone": 1, "operacion": 1,
+        "property_resolution_error": 1, FIELD: 1,
+        "commercial_intelligence.pending_session_id": 1}).limit(max(1, min(limit, 20)))
+    for lead in rows:
+        life = lead.get("lifecycle") or {}
+        cycle_id = str(life.get("current_assignment_cycle_id") or "")
+        owner = str(life.get("assigned_to_user_id") or "")
+        code = _property_code(lead)
+        conversation = lead.get("conversation_id")
+        if not all((cycle_id, owner, code, conversation)):
+            continue
+        cycle = db["crm_assignment_cycles"].find_one({
+            "assignment_cycle_id": cycle_id, "lead_id": {"$in": [lead["_id"], str(lead["_id"])]},
+            "assigned_to_user_id": owner, "cycle_status": "active",
+            "unassigned_at": None, "property_code": code,
+        })
+        if not verified_commercial_source(db, cycle):
+            continue
+        if not db["universo_cartera_prop360"].find_one(
+            {"codigo": code, "disponible_prop360": True}, {"_id": 1}):
+            continue
+        session_id = (lead.get("commercial_intelligence") or {}).get("pending_session_id")
+        context = visit_context(lead, session_id=session_id, now=datetime.now(timezone.utc))
+        if not context.get("active") or context.get("blocked") or context.get("review") or matching_visit(db, lead, context):
+            continue
+        for alert in (lead.get("commercial_intelligence") or {}).get("visit_admin_alerts", []):
+            if (alert.get("source") != "office_chatbot" or alert.get("status") != "waiting_property"
+                    or alert.get("conversation_id") != conversation or not alert.get("source_provider_ids")):
+                continue
+            db["leads"].update_one({
+                "_id": lead["_id"], "conversation_id": conversation,
+                "lifecycle.current_assignment_cycle_id": cycle_id,
+                "lifecycle.assigned_to_user_id": owner,
+                "prospecto.link_pendiente": False,
+                "commercial_intelligence.summary.contact_permission": {"$ne": "OPTED_OUT"},
+                FIELD: {"$elemMatch": {"opportunity_id": alert["opportunity_id"], "status": "waiting_property"}},
+            }, {"$set": {FIELD + ".$.status": "pending", FIELD + ".$.property_code": code,
+                         FIELD + ".$.cycle_id": cycle_id, FIELD + ".$.owner_id": owner}})
+
+
 def _delivery_key(doc, recipient_key):
     return sha256(f"{doc['_id']}:{_property_code(doc)}:{recipient_key}".encode()).hexdigest()
 
@@ -196,6 +251,8 @@ def ensure_indexes(db):
         [(PENDING, 1)], name="visit_admin_alerts_pending",
         partialFilterExpression={PENDING: "pending"},
     )
+    db["leads"].create_index([(PENDING, 1)], name="visit_admin_alerts_waiting_property",
+        partialFilterExpression={PENDING: "waiting_property"})
 
 
 def _claim(db, lead_id, oid):
@@ -433,6 +490,9 @@ async def process_due(db, *, limit=3, send=None, recipient_lookup=None,
                       supervisor_lookup=None):
     if not enabled():
         return []
+    # Reconcile before claiming; an already queued alert retains its identity.
+    if send is None and recipient_lookup is None and supervisor_lookup is None:
+        await asyncio.to_thread(reconcile_resolved_office_visits, db, limit=limit)
     from .executive_session_admin_alerts import _pablo_recipient
     from .whatsapp_client import send_whatsapp_message_detailed
     # Explicit injected lookups support isolated dry tests; normal operation

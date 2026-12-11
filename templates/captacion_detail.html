@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" />
     <!-- npmcdn.com era obsoleto y muy lento; reemplazado por jsdelivr -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css" />
+    <link rel="stylesheet" href="/static/css/yapo-classification-indicator.css?v=20261211-1" />
 
     <style>
         :root {
@@ -1140,6 +1141,20 @@
                             prop.score_captacion >= 50 %}Propiedad Analizada{% else
                             %}Captación Compleja{% endif %}
                         </h2>
+                        {% if prop.yapo_classification_indicator.visible %}
+                        <div class="mb-3">
+                            <span class="yapo-classification-indicator {{ prop.yapo_classification_indicator.css_class }}"
+                                title="{{ prop.yapo_classification_indicator.title }}">
+                                {{ prop.yapo_classification_indicator.label }}
+                            </span>
+                            {% if prop.yapo_classification_indicator.comparison_label %}
+                            <div class="small text-warning-emphasis mt-1"
+                                title="{{ prop.yapo_classification_indicator.title }}">
+                                {{ prop.yapo_classification_indicator.comparison_label }}
+                            </div>
+                            {% endif %}
+                        </div>
+                        {% endif %}
                         <div style="
                   font-size: 0.9rem;
                   color: var(--accent);

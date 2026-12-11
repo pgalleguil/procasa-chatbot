@@ -22,6 +22,15 @@ ACTIONABLE = frozenset({
 EXPLICIT_REQUESTS = frozenset({"ASK_VISIT", "ASK_CONTACT", "GIVE_OFFER", "ASK_INFO", "ASK_ALTERNATIVES"})
 OPEN = frozenset({"DETECTADA", "PENDIENTE_GESTION", "EN_GESTION"})
 CLOSED = frozenset({"CONCRETADA", "DESCARTADA"})
+# Priority is operational and only applies to still-open, evidence-backed cases.
+# Keep all secondary opportunities; recency breaks ties, never urgency.
+OPPORTUNITY_PRIORITY = {
+    "GIVE_OFFER": 50, "ASK_VISIT": 40, "ASK_CONTACT": 30,
+    "ASK_ALTERNATIVES": 20, "SEARCH_UPDATED": 20,
+    "OWNER_SELL": 20, "OWNER_RENT": 20, "MIXED_NEEDS": 20,
+    "ASK_INFO": 10, "INTERESTED": 5,
+}
+
 CANCEL_VISIT = re.compile(
     r"(?:(?:ya )?no quiero (?:visitar|la visita)|"
     r"(?:por favor )?cancel(?:a|ar|en|emos) (?:la|mi) visita)"
@@ -218,5 +227,6 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
         and str(x.get("wasender_session_id")) == str(session_id)
         and str(x.get("executive_id")) == str(owner_id)
     ]
-    active.sort(key=lambda x: (_utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
+    active.sort(key=lambda x: (OPPORTUNITY_PRIORITY.get(x.get("intent"), 0),
+                               _utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
     return ledger, (active[-1] if active else None), len(active)

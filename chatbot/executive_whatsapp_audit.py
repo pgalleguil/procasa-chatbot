@@ -829,6 +829,12 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
                     if pilot_parsed is not None and capture_inbound(
                             db, session=session, phone=phone, parsed=pilot_parsed):
                         return "visit_pilot_captured"
+        if write:
+            from .captacion_whatsapp import enabled as captacion_wa_enabled, capture_signed
+            if captacion_wa_enabled():
+                captured = capture_signed(db, session, phone, payload, lid)
+                if captured:
+                    return captured
         return _ignored(session, "peer_not_authorized")
     lead, cycle = matched
     # Read message text only after exact-session, phone and ownership checks.

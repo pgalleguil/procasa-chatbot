@@ -1,0 +1,287 @@
+"""Explicit, isolated commercial WhatsApp threads for assigned captaciones.
+
+Never infer ownership from text, scan private chats, or mutate CRM lead/SLA
+or captacion management counters. Capture only after an explicit link.
+"""
+from datetime import datetime, timezone
+from hashlib import sha256
+import os
+import re
+
+from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
+import requests
+
+from config import Config
+from captacion_kpis import VISIBLE_CLASSIFICATION_STATES, is_terminal_captacion_state
+from captacion_visibility import apply_captacion_visibility
+from .phone_utils import has_real_phone, normalize_phone_strict, phone_identity_variants
+from .whatsapp_client import normalize_whatsapp_recipient, _provider_message_id
+
+THREADS = "captacion_whatsapp_threads"
+MESSAGES = "captacion_whatsapp_messages"
+DISPATCHES = "captacion_whatsapp_dispatches"
+
+
+class Blocked(ValueError):
+    pass
+
+
+def enabled():
+    return os.getenv("PROCASA_CAPTACION_WA_ENABLED", "0") == "1"
+
+
+def send_enabled():
+    return enabled() and os.getenv("PROCASA_CAPTACION_WA_SEND_ENABLED", "0") == "1"
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _hash(*parts):
+    return sha256("\x1f".join(str(p) for p in parts).encode()).hexdigest()
+
+
+def _phone(doc):
+    details = doc.get("details") or {}
+    # Respect edited contact fields before legacy scraper values. Reject
+    # inconsistent identities rather than silently select a different number.
+    values = [details.get(k) for k in ("whatsapp_phone", "contact_phone", "telefono")]
+    values += [doc.get(k) for k in ("telefono_normalizado", "phone_normalized")]
+    values = [v for v in values if v not in (None, "")]
+    if not values:
+        values = [doc.get(k) for k in ("whatsapp_phone", "contact_phone", "telefono") if doc.get(k)]
+    phones = {normalize_phone_strict(str(v)) for v in values if has_real_phone(str(v))}
+    if len(phones) != 1 or any(not has_real_phone(str(v)) for v in values):
+        raise Blocked("contacto_no_verificado")
+    return phones.pop()
+
+
+def _property(db, property_id, owner_id, *, active=True):
+    if not ObjectId.is_valid(str(owner_id)):
+        raise Blocked("ejecutivo_no_autorizado")
+    ids = [str(property_id)]
+    if ObjectId.is_valid(str(property_id)):
+        ids.append(ObjectId(str(property_id)))
+    collection = Config.get_captacion_collection(db)
+    rows = list(collection.find({"_id": {"$in": ids}}).limit(2))
+    if len(rows) != 1:
+        raise Blocked("captacion_no_disponible")
+    doc = rows[0]
+    gestion = doc.get("gestion") or {}
+    if str(gestion.get("ejecutivo_id") or "") != str(owner_id):
+        raise Blocked("captacion_no_asignada")
+    if active:
+        state = (doc.get("classification") or {}).get("final_state") or (doc.get("classification") or {}).get("state") or doc.get("classification_state") or (doc.get("details") or {}).get("classification_state")
+        if (state not in VISIBLE_CLASSIFICATION_STATES or gestion.get("known_broker_auto_match")
+                or any(is_terminal_captacion_state(gestion.get(k)) for k in ("estado", "estado_captacion"))
+                or not collection.find_one(apply_captacion_visibility({"_id": doc["_id"]}), {"_id": 1})):
+            raise Blocked("captacion_no_elegible")
+    return doc, _phone(doc)
+
+
+def _session_for_user(db, owner_id):
+    from .executive_whatsapp_audit import _session
+    if not enabled() or not ObjectId.is_valid(str(owner_id)):
+        raise Blocked("integracion_no_disponible")
+    user = db["usuarios"].find_one({"_id": ObjectId(str(owner_id)), "rol": "agente", "is_active": True})
+    if not user:
+        raise Blocked("ejecutivo_no_autorizado")
+    sid = str((user.get("wasender") or {}).get("session_id") or "")
+    session = _session(db, sid)
+    if (not session or session.get("user_id") != str(owner_id) or not session.get("capture_enabled")
+            or os.getenv("PROCASA_EXEC_AUDIT_ENABLED") != "1"
+            or os.getenv("PROCASA_EXEC_AUDIT_WRITE_ENABLED") != "1"):
+        raise Blocked("sesion_no_disponible")
+    return user, session
+
+
+def _conflict(db, session, phone):
+    # A phone shared with any known lead is intentionally not routed to this
+    # pilot. Also leave pending visit inquiries to their existing handler.
+    if db["leads"].find_one({"phone": {"$in": phone_identity_variants(phone)}}, {"_id": 1}):
+        return True
+    from .commercial_visit_orchestration import enabled as visit_enabled, owner_request_for_peer
+    return bool(visit_enabled() and owner_request_for_peer(db, session, phone, _now()))
+
+
+def _thread_key(session, phone):
+    return _hash(session["session_id"], phone)
+
+
+def _same_thread(row, doc, session, phone):
+    return bool(row and row.get("property_id") == doc["_id"] and
+                row.get("executive_id") == session["user_id"] and row.get("phone") == phone
+                and row.get("session_id") == str(session["session_id"]))
+
+
+def link(db, owner_id, property_id):
+    user, session = _session_for_user(db, owner_id)
+    doc, phone = _property(db, property_id, owner_id)
+    if _conflict(db, session, phone):
+        raise Blocked("contacto_con_otro_flujo")
+    key = _thread_key(session, phone)
+    row = {"_id": key, "property_id": doc["_id"], "executive_id": str(owner_id),
+           "session_id": str(session["session_id"]), "phone": phone, "active": True,
+           "linked_at": _now()}
+    try:
+        db[THREADS].insert_one(row)
+    except DuplicateKeyError:
+        existing = db[THREADS].find_one({"_id": key})
+        if not _same_thread(existing, doc, session, phone):
+            raise Blocked("contacto_vinculado_a_otra_captacion") from None
+        if existing.get("opt_out"):
+            raise Blocked("contacto_no_autoriza") from None
+        db[THREADS].update_one({"_id": key, "active": False, "opt_out": {"$ne": True}},
+                               {"$set": {"active": True, "linked_at": _now()}})
+    return {"status": "linked"}
+
+
+def unlink(db, owner_id, property_id):
+    _, session = _session_for_user(db, owner_id)
+    doc, phone = _property(db, property_id, owner_id, active=False)
+    db[THREADS].update_one({"_id": _thread_key(session, phone), "property_id": doc["_id"],
+                            "executive_id": str(owner_id)}, {"$set": {"active": False}})
+    return {"status": "unlinked"}
+
+
+def capture_signed(db, session, phone, payload, lid=None):
+    """Only called after the existing signed webhook and higher-priority routing."""
+    if not enabled():
+        return None
+    row = db[THREADS].find_one({"_id": _thread_key(session, phone), "active": True})
+    if not row or row.get("executive_id") != session["user_id"] or row.get("phone") != phone:
+        return None
+    try:
+        _, current_session = _session_for_user(db, session["user_id"])
+        doc, current_phone = _property(db, row["property_id"], session["user_id"])
+        if (current_session["session_id"] != session["session_id"] or current_phone != phone
+                or not _same_thread(row, doc, session, phone) or _conflict(db, session, phone)):
+            return None
+    except Blocked:
+        return None
+    from .executive_pilot_webhook import _parse_message
+    if payload.get("event") == "message.sent":
+        payload = {**payload, "event": "messages.upsert"}
+    parsed = _parse_message(payload, phone, lid)
+    if not parsed or parsed.get("timestamp_source") != "provider":
+        return None
+    try:
+        stamp = datetime.fromisoformat(parsed["timestamp"].replace("Z", "+00:00"))
+        linked = row["linked_at"]
+        if linked.tzinfo is None:
+            linked = linked.replace(tzinfo=timezone.utc)
+        if stamp.tzinfo is None or stamp < linked or stamp > _now():
+            return None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    # Recheck the active link immediately before storing. Deterministic unique
+    # _id deduplicates provider retries without growing the property document.
+    if not db[THREADS].find_one({"_id": row["_id"], "active": True, "linked_at": row["linked_at"]}):
+        return None
+    message = {"_id": _hash(session["session_id"], parsed["provider_message_id"]),
+               "thread_id": row["_id"], "property_id": doc["_id"], "executive_id": session["user_id"],
+               "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"]}
+    try:
+        db[MESSAGES].insert_one(message)
+    except DuplicateKeyError:
+        return "captacion_duplicate"
+    if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
+        db[THREADS].update_one({"_id": row["_id"]}, {"$set": {"opt_out": True, "active": False}})
+    return "captacion_stored"
+
+
+def history(db, owner_id, property_id):
+    _, session = _session_for_user(db, owner_id)
+    doc, phone = _property(db, property_id, owner_id, active=False)
+    row = db[THREADS].find_one({"_id": _thread_key(session, phone)})
+    if not _same_thread(row, doc, session, phone):
+        return {"enabled": True, "linked": False, "can_send": False, "messages": []}
+    # No new index required: per-thread timestamp ordering is installed as a
+    # release prerequisite. Never return raw provider payloads or credentials.
+    rows = list(db[MESSAGES].find({"thread_id": row["_id"], "property_id": doc["_id"],
+                                 "executive_id": str(owner_id)},
+                                 {"_id": 0, "timestamp": 1, "from_me": 1, "content": 1})
+                .sort("timestamp", -1).limit(100))
+    from .crm_executive_outbound import _enabled_session_ids
+    return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
+            "send_locked": bool(row.get("send_lock")),
+            "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out")
+                             and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
+            "messages": [{"timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
+                          "content": m["content"]} for m in reversed(rows)]}
+
+
+def send(db, owner_id, property_id, message, request_id, *, post=None):
+    from .crm_executive_outbound import _enabled_session_ids, verify_provider_sender_identity, OutboundBlocked
+    if not send_enabled():
+        raise Blocked("envio_no_habilitado")
+    if not isinstance(message, str) or not message.strip() or len(message) > 2000:
+        raise Blocked("mensaje_invalido")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-zA-Z_-]{8,100}", request_id):
+        raise Blocked("solicitud_invalida")
+    user, session = _session_for_user(db, owner_id)
+    doc, phone = _property(db, property_id, owner_id)
+    key = _thread_key(session, phone)
+    row = db[THREADS].find_one({"_id": key, "active": True, "opt_out": {"$ne": True}})
+    if (not _same_thread(row, doc, session, phone) or _conflict(db, session, phone)
+            or session["session_id"] not in _enabled_session_ids()):
+        raise Blocked("envio_no_autorizado")
+    try:
+        verify_provider_sender_identity(session, expected_phone=user.get("telefono"), force=True)
+        recipient = normalize_whatsapp_recipient(phone)
+    except (OutboundBlocked, ValueError):
+        raise Blocked("identidad_emisor_no_verificada") from None
+    dispatch_id = _hash(key, request_id)
+    existing = db[DISPATCHES].find_one({"_id": dispatch_id})
+    if existing:
+        return {"status": existing.get("state", "delivery_unknown")}
+    # Atomic thread lock prevents two tabs or a timeout retry from making a
+    # second irreversible provider call. Uncertain outcomes remain locked.
+    locked = db[THREADS].update_one({"_id": key, "active": True, "opt_out": {"$ne": True},
+                                    "linked_at": row["linked_at"], "send_lock": {"$exists": False}},
+                                   {"$set": {"send_lock": dispatch_id}})
+    if locked.modified_count != 1:
+        raise Blocked("envio_pendiente_de_verificacion")
+    db[DISPATCHES].insert_one({"_id": dispatch_id, "thread_id": key, "state": "provider_attempt",
+                               "created_at": _now(), "content_sha256": _hash(message)})
+    state = "blocked"
+    pid = None
+    try:
+        current_user, current_session = _session_for_user(db, owner_id)
+        fresh_doc, fresh_phone = _property(db, property_id, owner_id)
+        if (fresh_phone != phone or fresh_doc["_id"] != doc["_id"]
+                or current_session["session_id"] != session["session_id"]
+                or current_session["token"] != session["token"]
+                or current_user.get("telefono") != user.get("telefono")
+                or _conflict(db, session, phone)
+                or not db[THREADS].find_one({"_id": key, "active": True, "send_lock": dispatch_id,
+                                             "opt_out": {"$ne": True}})):
+            raise Blocked("asignacion_o_sesion_modificada")
+        state = "delivery_unknown"
+        response = (post or requests.post)(Config.WASENDER_BASE_URL.rstrip("/") + "/send-message",
+            json={"to": recipient, "text": message},
+            headers={"Authorization": "Bearer " + session["token"], "Content-Type": "application/json"},
+            timeout=15)
+        body = response.json()
+        if isinstance(body, dict) and response.status_code in (200, 201) and body.get("success") is True:
+            pid = _provider_message_id(body)
+            state = "accepted" if pid else "accepted_without_provider_id"
+        elif response.status_code in (400, 401, 403, 404, 422, 429) and isinstance(body, dict) and body.get("success") is False:
+            state = "rejected"
+    except Blocked:
+        pass
+    except Exception:
+        state = "delivery_unknown"
+    db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {"state": state, "provider_message_id": pid,
+                                                              "result_at": _now()}})
+    if state in ("accepted", "rejected", "blocked"):
+        db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
+    # Only a signed echo enters history (one source of truth). Acceptance is
+    # not a delivery/read receipt. Never retry automatically.
+    return {"status": state}
+
+
+def ensure_indexes(db):
+    db[MESSAGES].create_index([("thread_id", 1), ("timestamp", -1)], name="captacion_wa_thread_time")

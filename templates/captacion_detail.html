@@ -1557,6 +1557,20 @@
                                 aria-label="Close"></button>
                         </div>
                         <div class="modal-body">
+                            <section id="captacionWaPanel" class="mb-3 border rounded p-3" hidden
+                                data-property-id="{{ prop.id|default(prop._id) }}">
+                                <div class="d-flex align-items-center justify-content-between mb-2">
+                                    <strong>Conversación comercial · WhatsApp</strong>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh">Actualizar</button>
+                                </div>
+                                <div id="capWaHistory" style="max-height:260px;overflow:auto" aria-live="polite"></div>
+                                <p id="capWaStatus" class="small text-secondary mt-2" role="status"></p>
+                                <div class="d-flex flex-wrap gap-2">
+                                    <button type="button" class="btn btn-sm btn-outline-success" id="capWaLink" hidden>Vincular diálogo comercial</button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaUnlink" hidden>Detener captura</button>
+                                    <button type="button" class="btn btn-sm btn-success" id="capWaSend" hidden>Enviar mensaje por API</button>
+                                </div>
+                            </section>
                             <!-- Stage Tabs -->
                             <div class="stage-tabs-wrapper">
                                 <div class="comm-stage-tabs" id="commTabs">
@@ -2628,6 +2642,112 @@
                     email: '',
                     subject: ''
                 };
+
+
+                // Read-only history on modal opening; no polling or provider
+                // request until an explicit send. Text is rendered as text.
+                document.addEventListener('DOMContentLoaded', () => {
+                    const panel = document.getElementById('captacionWaPanel');
+                    const modal = document.getElementById('commModal');
+                    const list = document.getElementById('capWaHistory');
+                    const status = document.getElementById('capWaStatus');
+                    const link = document.getElementById('capWaLink');
+                    const unlink = document.getElementById('capWaUnlink');
+                    const send = document.getElementById('capWaSend');
+                    if (!panel || !modal) return;
+                    const url = '/api/captacion/' + encodeURIComponent(panel.dataset.propertyId) + '/whatsapp';
+                    let busy = false, requestId = null, requestText = null, canSend = false, version = 0;
+                    const show = () => currentCommChannel === 'wa';
+                    async function load() {
+                        const seq = ++version;
+                        panel.hidden = true;
+                        if (!show()) return;
+                        try {
+                            const response = await fetch(url, {cache: 'no-store', credentials: 'same-origin'});
+                            const data = await response.json();
+                            if (seq !== version || !show()) return;
+                            if (!response.ok || !data.enabled) return;
+                            panel.hidden = false;
+                            list.replaceChildren();
+                            for (const item of data.messages || []) {
+                                const bubble = document.createElement('div');
+                                bubble.className = 'border rounded p-2 my-1 ' + (item.from_me ? 'ms-4' : 'me-4');
+                                const header = document.createElement('div');
+                                header.className = 'small text-secondary';
+                                const time = new Date(item.timestamp.endsWith('Z') || /[+-]\d\d:\d\d$/.test(item.timestamp) ? item.timestamp : item.timestamp + 'Z');
+                                header.textContent = (item.from_me ? 'Ejecutivo · ' : 'Propietario · ') + time.toLocaleString('es-CL', {timeZone: 'America/Santiago'});
+                                const text = document.createElement('div');
+                                text.style.whiteSpace = 'pre-wrap';
+                                text.style.overflowWrap = 'anywhere';
+                                text.textContent = item.content;
+                                bubble.append(header, text);
+                                list.append(bubble);
+                            }
+                            list.scrollTop = list.scrollHeight;
+                            link.hidden = !!data.linked || !!data.opt_out;
+                            unlink.hidden = !data.linked;
+                            canSend = !!data.can_send;
+                            send.hidden = !canSend;
+                            status.textContent = data.opt_out ? 'Contacto solicitó detener mensajes.' :
+                                data.send_locked ? 'Envío pendiente de verificación; no reenviar.' :
+                                data.linked ? 'Captura activa desde la vinculación. Últimos 100 mensajes de texto.' :
+                                'Vincule únicamente si este contacto corresponde a una conversación comercial de esta captación.';
+                        } catch (_) {
+                            if (seq === version) panel.hidden = true;
+                        }
+                    }
+                    async function action(body) {
+                        if (busy || !show()) return;
+                        busy = true;
+                        [link, unlink, send].forEach(b => b.disabled = true);
+                        try {
+                            const response = await fetch(url, {method: 'POST', credentials: 'same-origin',
+                                headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+                            const data = await response.json();
+                            if (!response.ok) {
+                                status.textContent = 'Operación no disponible: ' + (typeof data.detail === 'string' ? data.detail : 'verifique la sesión');
+                                return;
+                            }
+                            await load();
+                            if (body.action === 'send') {
+                                status.textContent = data.status === 'accepted' ?
+                                    'WaSender aceptó el mensaje. El historial se actualizará al recibir el evento firmado.' :
+                                    data.status === 'rejected' || data.status === 'blocked' ?
+                                    'Mensaje no enviado: ' + data.status :
+                                    'Resultado no confirmado. No reenviar; verificar en WhatsApp.';
+                                if (data.status === 'accepted') {
+                                    document.getElementById('commMessage').value = '';
+                                    requestId = requestText = null;
+                                    updateSendLink();
+                                } else if (data.status === 'rejected' || data.status === 'blocked') {
+                                    requestId = requestText = null;
+                                }
+                            }
+                        } catch (_) {
+                            status.textContent = 'No se pudo confirmar la operación. No reenviar sin verificar WhatsApp.';
+                        } finally {
+                            busy = false;
+                            [link, unlink, send].forEach(b => b.disabled = false);
+                        }
+                    }
+                    modal.addEventListener('shown.bs.modal', load);
+                    document.getElementById('capWaRefresh').addEventListener('click', load);
+                    link.addEventListener('click', () => action({action: 'link'}));
+                    unlink.addEventListener('click', () => action({action: 'unlink'}));
+                    send.addEventListener('click', () => {
+                        if (!canSend || phoneLearningLockApplies()) return;
+                        const text = document.getElementById('commMessage').value.trim();
+                        if (!text || text.length > 2000) {
+                            status.textContent = 'Escriba un mensaje de hasta 2.000 caracteres.';
+                            return;
+                        }
+                        if (!requestId || requestText !== text) {
+                            requestId = crypto.randomUUID();
+                            requestText = text;
+                        }
+                        action({action: 'send', text, request_id: requestId});
+                    });
+                });
 
                 function updateSendLink() {
                     const btn = document.getElementById('btnSendComm');

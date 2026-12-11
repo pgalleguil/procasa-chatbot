@@ -360,7 +360,8 @@ def test_real_captacion_route_renders_only_eligible_rows_on_first_page(monkeypat
     # The route's async path is cached above; all property reads run against
     # this in-memory Mongo fixture through api_captacion.get_db.
     client = TestClient(webhook.app)
-    response = client.get("/captacion?orden=recientes&page=1")
+    # Explicitly request the historical universe: the default now shows new extractions.
+    response = client.get("/captacion?extraccion=todos&orden=recientes&page=1")
 
     assert response.status_code == 200
     html = response.text
@@ -372,3 +373,9 @@ def test_real_captacion_route_renders_only_eligible_rows_on_first_page(monkeypat
     assert "Fecha de captura" in html
     assert "33215751" not in html and "33215722" not in html and "33213261" not in html
     assert "33216485" not in html and "33215229" not in html
+
+    default_response = client.get("/captacion")
+    assert default_response.status_code == 200
+    assert "0 resultados" in default_response.text
+    assert 'value="nueva" selected' in default_response.text
+    assert 'value="recientes" selected' in default_response.text

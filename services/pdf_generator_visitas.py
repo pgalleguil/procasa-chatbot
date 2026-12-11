@@ -286,9 +286,9 @@ arbitrador designado por Centro Nacional de Arbitrajes S.A.("CNA"), de acuerdo a
             ["Fecha y hora exacta:", chile_time],
             ["Zona horaria:", evidence_data.get('timezone', "America/Santiago (CLT)")],
             ["Dispositivo/Navegador:", evidence_data.get('user_agent', '')[:60]],
-            ["M\u00e9todo de lectura:", evidence_data.get('read_method', 'scroll')],
-            ["Tiempo de lectura del documento:", f"{evidence_data.get('read_time_seconds', 0)} segundos"],
-            ["Confirmaci\u00f3n de visualizaci\u00f3n completa:", evidence_data.get('scrolled_to_bottom', 'S\u00ed')],
+            ["Modalidad de revisi\u00f3n declarada:", {'declaracion_explicita_pdf_externo': 'Declaraci\u00f3n expresa (PDF externo)', 'declaracion_explicita_visor': 'Declaraci\u00f3n expresa (visor)'}.get(evidence_data.get('read_method'), evidence_data.get('read_method', 'No registrado'))],
+            ["Tiempo registrado desde apertura:", f"{evidence_data.get('read_time_seconds', 0)} segundos"],
+            ["Desplazamiento al final detectado:", evidence_data.get('scrolled_to_bottom', 'No registrado')],
             ["Hash SHA-256 del PDF original:", str(evidence_data.get('original_hash', ''))],
             ["Hash SHA-256 de evidencia de aceptación:", str(evidence_data.get('timeline_hash', ''))]
         ]

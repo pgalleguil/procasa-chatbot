@@ -85,14 +85,3 @@ def test_contact_shortcuts_require_a_confirmed_result_before_credit():
         assert f"confirmManagementResult('{result_code}')" in template
     assert "opened_app" not in template
     assert "opened_dialer" not in template
-
-
-def test_captacion_history_replaces_market_and_is_visible_without_modal():
-    template = _detail_template_source()
-    Environment(loader=FileSystemLoader(ROOT / "templates")).get_template("captacion_detail.html")
-    assert "Análisis de Mercado" not in template
-    assert "Conversación con el propietario" in template
-    assert template.count('id="captacionWaPanel"') == 1
-    assert template.index('id="captacionWaPanel"') < template.index('id="commModal"')
-    assert "text.textContent = item.content" in template
-    assert "Inteligencia de Demanda" in template

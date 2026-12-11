@@ -251,3 +251,17 @@ def test_signed_web_echo_credits_verified_manual_dispatch_only(monkeypatch):
     parsed["from_me"] = False
     wa.capture_signed(db, session, phone, {})
     register.assert_not_called()
+
+
+def test_captacion_history_replaces_market_and_is_visible_without_modal():
+    from pathlib import Path
+    from jinja2 import Environment, FileSystemLoader
+    root = Path(__file__).resolve().parents[1] / "templates"
+    template = (root / "captacion_detail.html").read_text(encoding="utf-8")
+    Environment(loader=FileSystemLoader(root)).get_template("captacion_detail.html")
+    assert "Análisis de Mercado" not in template
+    assert "Conversación con el propietario" in template
+    assert template.count('id="captacionWaPanel"') == 1
+    assert template.index('id="captacionWaPanel"') < template.index('id="commModal"')
+    assert "text.textContent = item.content" in template
+    assert "Inteligencia de Demanda" in template

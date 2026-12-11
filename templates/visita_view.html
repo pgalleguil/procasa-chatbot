@@ -33,8 +33,8 @@
         /* --- NEW LAYOUT --- */
         .contract-layout {
             display: grid;
-            grid-template-columns: 1.2fr 1fr;
-            gap: 24px;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+            gap: 16px;
             align-items: start;
             height: 100vh;
         }
@@ -61,7 +61,14 @@
         }
 
         body.pdf-step .contract-layout {
-            grid-template-columns: 1.2fr 1fr;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+        }
+
+        @media (min-width: 769px) {
+            body.pdf-step .form-section .page-wrap {
+                margin-left: auto;
+                margin-right: 0;
+            }
         }
 
         body:not(.pdf-step) .contract-layout {
@@ -145,13 +152,13 @@
             display: flex;
             align-items: center;
             gap: 10px;
-            background: #fffbeb;
-            border: 1px solid #fcd34d;
+            background: #eff6ff;
+            border: 1px solid #bfdbfe;
             border-radius: 8px;
             padding: 10px 14px;
             margin-bottom: 12px;
             font-size: 13px;
-            color: #92400e;
+            color: #1e40af;
             font-weight: 600;
         }
 
@@ -231,7 +238,7 @@
                 <!-- Header -->
                 <div class="mb-3">
                     <div class="flex items-center justify-center mb-0">
-                        <img src="/static/logo.png?v=1.0.1" alt="Procasa" style="max-height:110px;width:auto;">
+                        <img src="/static/logo.png?v=1.0.1" alt="Procasa" style="max-height:122px;width:auto;max-width:100%;">
                     </div>
                     <div class="text-center">
                         <span
@@ -254,11 +261,9 @@
                     <!-- â”€â”€ PROGRESS BAR (3 steps) â”€â”€ -->
                     <div id="progress-bar-wrap" class="mb-6">
                         <div class="flex items-center justify-between mb-2">
-                            <h3 id="progress-label" class="text-sm font-bold text-gray-800">Paso 1 de 3 — Revisión</h3>
-                            <span id="progress-fraction"
-                                class="text-xs font-bold text-blue-600 bg-blue-100 py-1 px-2 rounded-full">1 / 3</span>
+                            <h3 id="progress-label" class="text-sm font-bold text-gray-800" aria-live="polite">Paso 1 de 3 — Revisión</h3>
                         </div>
-                        <div class="w-full bg-gray-200 rounded-full h-2 mb-6 mt-1">
+                        <div class="w-full bg-gray-200 rounded-full h-2 mb-6 mt-1" aria-hidden="true">
                             <div id="progress-fill" class="bg-blue-600 h-2 rounded-full transition-all duration-500"
                                 style="width: 33%"></div>
                         </div>
@@ -467,7 +472,6 @@
             document.getElementById('step-5').classList.add('active');
             document.getElementById('btn-download-signed').href = `/visitas/api/download_signed/${CONTRACT_CODE}${PILOT_PDF_QUERY}`;
             document.getElementById('progress-label').textContent = 'Firmado — ¡Proceso completado!';
-            document.getElementById('progress-fraction').textContent = '3 / 3';
             document.getElementById('progress-fill').style.width = '100%';
             document.getElementById('progress-fill').classList.replace('bg-blue-600', 'bg-green-500');
             if (!documentFinalized) showPendingDocumentFinalization();
@@ -499,7 +503,7 @@
                     countdownEl.textContent = new Intl.DateTimeFormat('es-CL', {
                         timeZone: 'America/Santiago', day: 'numeric', month: 'long',
                         year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
-                    }).format(expiryDate) + ' (hora de Chile continental)';
+                    }).format(expiryDate) + ' (hora de Santiago)';
                 } catch (err) {
                     countdownEl.textContent = expiryDate.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
                 }
@@ -716,7 +720,6 @@
             const p = STEP_PROGRESS[targetId];
             if (p) {
                 document.getElementById('progress-label').textContent = p.label;
-                document.getElementById('progress-fraction').textContent = p.n + ' / 3';
                 document.getElementById('progress-fill').style.width = p.pct;
                 if (targetId === 'step-5') {
                     document.getElementById('progress-fill').classList.replace('bg-blue-600', 'bg-green-500');

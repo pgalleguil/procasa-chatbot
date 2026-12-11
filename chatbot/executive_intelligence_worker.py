@@ -442,7 +442,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         "lifecycle.current_assignment_cycle_id": cycle_id,
         "lifecycle.assigned_to_user_id": doc["lifecycle"]["assigned_to_user_id"]},
         {"messages": 1, "conversation_id": 1, "lifecycle": 1, "codigo_propiedad": 1,
-         "codigo": 1, "phone": 1, "prospecto": 1, "property_resolution_error": 1}) or {}
+         "codigo": 1, "phone": 1, "prospecto": 1, "operacion": 1, "property_resolution_error": 1}) or {}
     context = visit_context(canonical, session_id=session_id, now=datetime.now(timezone.utc))
     document = matching_visit(db, canonical, context)
     if document:

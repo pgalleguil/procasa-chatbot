@@ -13,13 +13,13 @@ from uuid import uuid4
 
 from pymongo.errors import DuplicateKeyError
 
-from .visit_automation_policy import utc, availability_key, availability_state, owner_wait_alerts, owner_deadline
+from .visit_automation_policy import CHILE, utc, availability_key, availability_state, owner_wait_alerts, owner_deadline
 from .visit_automation_store import (AVAILABILITY, reserve_owner_check, mark_owner_sent,
     mark_owner_uncertain, record_owner_response, reserve_owner_clarification,
     reserve_action, finish_action)
 from .visit_automation_messages import owner_availability_message, owner_clarification_message, signature_invitation
 from .visit_automation_evidence import owner_reply_action
-from .visit_handoff_context import visit_context, matching_visit
+from .visit_handoff_context import visit_context, matching_visit, lead_operation
 from .phone_utils import has_real_phone, normalize_phone_strict, phone_identity_variants
 from .property_lookup import PROPERTY_COLLECTION_NAME
 from .crm_executive_outbound import eligible_manual_session, OutboundBlocked
@@ -48,6 +48,38 @@ def _fingerprint(*parts):
     return sha256("\x1f".join(str(v) for v in parts).encode()).hexdigest()
 
 
+def recent_listing_evidence(prop, operation, now):
+    """Only actual Prop360 registration/operation activation, not sync or price edits."""
+    current = utc(now)
+    if not current:
+        return None
+    candidates = []
+    for event in prop.get("bitacora") or []:
+        if not isinstance(event, dict):
+            continue
+        label = str(event.get("valor") or "").strip().casefold()
+        if not (re.match(r"^propiedad nueva en " + operation.casefold() + r"(?:\s*:|\s*$)", label)
+                or label == "se agregó la propiedad"):
+            continue
+        raw = event.get("fecha")
+        try:
+            stamp = datetime.strptime(str(raw), "%d/%m/%Y %H:%M:%S").replace(tzinfo=CHILE).astimezone(timezone.utc)
+        except ValueError:
+            stamp = utc(raw)
+        if stamp and timedelta(0) <= current-stamp < timedelta(days=30):
+            candidates.append(stamp)
+    return max(candidates) if candidates else None
+
+
+def _commercial_availability(record, prop, now):
+    state = availability_state(record, key=prop["key"], operation=prop["operation"], now=now)
+    # Explicit negative, pending, uncertain or conflicting evidence always wins.
+    if state == "needs_confirmation" and (not record or record.get("status") in ("available", "superseded_recent_listing")):
+        if recent_listing_evidence(prop["property"], prop["operation"], now):
+            return "recent_listing"
+    return state
+
+
 def resolve_property(db, lead):
     """One active property, one operation, one unambiguous owner mobile."""
     code = str(lead.get("codigo_propiedad") or lead.get("codigo") or "")
@@ -55,22 +87,18 @@ def resolve_property(db, lead):
         return None
     rows = list(db[PROPERTY_COLLECTION_NAME].find({"codigo": {"$in": [code, int(code)]}},
         {"codigo": 1, "tipo_operacion": 1, "estado": 1, "disponible_prop360": 1,
-         "datos_propietario": 1, "ubicacion": 1, "resumen": 1}).limit(2))
+         "datos_propietario": 1, "ubicacion": 1, "resumen": 1, "bitacora": 1}).limit(2))
     if len(rows) != 1:
         return None
     prop = rows[0]
     state = prop.get("estado") or {}
     if state.get("disponible_prop360") is not True or str(state.get("estado_prop360") or "").casefold() != "activa" or prop.get("disponible_prop360") is False:
         return None
-    op = str(lead.get("operacion") or (lead.get("prospecto") or {}).get("operacion") or "").casefold()
-    operation = {"a": "Arriendo", "arriendo": "Arriendo", "v": "Venta", "venta": "Venta"}.get(op)
+    operation = lead_operation(lead)
     types = prop.get("tipo_operacion") or {}
     if not operation or types.get(operation.lower()) is not True:
         return None
-    # A dual-operation listing has ambiguous document terms in the existing
-    # enrichment helper; do not automatically issue against that listing.
-    if types.get("venta") is True and types.get("arriendo") is True:
-        return None
+    # Availability and document terms are keyed by the requested operation.
     owner = prop.get("datos_propietario") or {}
     if owner.get("opt_out") is True or owner.get("contact_allowed") is False:
         return None
@@ -107,7 +135,9 @@ def open_case(db, *, lead_id, cycle_id, owner_id, session_id, source, pending_me
         return None
     lead = db["leads"].find_one({"_id": lead_id, "lifecycle.current_assignment_cycle_id": cycle_id,
         "lifecycle.assigned_to_user_id": owner_id})
-    if not lead or lead.get("conversation_owner") != "human" or broker_evidence(lead):
+    if not lead or broker_evidence(lead):
+        return None
+    if source != "executive" and lead.get("conversation_owner") != "human":
         return None
     ctx = visit_context(lead, session_id=session_id, now=now)
     stamp = utc(ctx.get("evidence_at"))
@@ -123,8 +153,14 @@ def open_case(db, *, lead_id, cycle_id, owner_id, session_id, source, pending_me
         return None
     # One case per assigned lead/property. Closed cases are never silently
     # reopened by old or reclassified messages.
-    case_id = _fingerprint(lead_id, cycle_id, ctx["property_code"])
-    row = {"_id": case_id, "lead_id": lead_id, "cycle_id": cycle_id,
+    operation = lead_operation(lead)
+    if not operation:
+        return None
+    legacy_id = _fingerprint(lead_id, cycle_id, ctx["property_code"])
+    if db[CASES].find_one({"_id": legacy_id}, {"_id": 1}):
+        return None  # Existing legacy case requires reconciliation, never duplicate it.
+    case_id = _fingerprint(lead_id, cycle_id, ctx["property_code"], operation)
+    row = {"_id": case_id, "lead_id": lead_id, "cycle_id": cycle_id, "operation": operation,
            "owner_id": owner_id, "session_id": str(session_id), "property_code": ctx["property_code"],
            "intent_ref": ctx["evidence_id"], "opened_at": now, "state": "pending", "due_at": now}
     try:
@@ -138,9 +174,11 @@ def current_case(db, case, now):
     lead = db["leads"].find_one({"_id": case["lead_id"],
         "lifecycle.current_assignment_cycle_id": case["cycle_id"],
         "lifecycle.assigned_to_user_id": case["owner_id"]})
-    if not lead or lead.get("conversation_owner") != "human" or broker_evidence(lead):
+    if not lead or broker_evidence(lead):
         return None
     ctx = visit_context(lead, session_id=case["session_id"], now=now)
+    if ctx.get("source") != "executive" and lead.get("conversation_owner") != "human":
+        return None
     if not ctx["active"] or ctx["blocked"] or ctx["review"] or ctx["property_code"] != case["property_code"]:
         return None
     # A human response after the case opened pauses automatic intervention.
@@ -156,7 +194,7 @@ def current_case(db, case, now):
     if str(info["session"]["session_id"]) != case["session_id"]:
         return None
     prop = resolve_property(db, lead)
-    if not prop:
+    if not prop or (case.get("operation") and case["operation"] != prop["operation"]):
         return None
     return lead, ctx, info, prop
 
@@ -168,6 +206,9 @@ def _owner_key(phone):
 def _request_owner(db, case, prop, info, *, now, post=None):
     """One outstanding inquiry globally per owner phone; no blind repeat."""
     key = prop["key"]
+    record = db[AVAILABILITY].find_one({"_id": key})
+    if _commercial_availability(record, prop, now) == "recent_listing":
+        return "recent_listing"
     if _session_status(info["session"]) != "connected":
         return "session_unavailable"
     guard = _owner_key(prop["phone"])
@@ -205,6 +246,11 @@ def _request_owner(db, case, prop, info, *, now, post=None):
             {"$set": {"status": "failed", "reason": "superseded"}})
         db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
         return "superseded"
+    if recent_listing_evidence(latest[3]["property"], latest[3]["operation"], datetime.now(timezone.utc)):
+        db[AVAILABILITY].update_one({"_id": key, "revision": revision, "status": "reserved"},
+            {"$set": {"status": "superseded_recent_listing"}})
+        db[OWNER_GUARD].update_one({"_id": guard, "token": token, "state": "open"}, {"$set": {"state": "idle"}})
+        return "recent_listing"
     attempt_at = datetime.now(timezone.utc).replace(microsecond=0)
     state, pid, reason = dispatch_document(latest[2]["session"], prop["phone"], message, post=post)
     if state == "accepted":
@@ -401,9 +447,12 @@ async def _notify(db, case, *, action, reason, admin=False):
 
 def _confirmed(db, prop, now):
     record = db[AVAILABILITY].find_one({"_id": prop["key"]})
-    if not record or record.get("terms_key") != prop["terms_key"]:
+    if record and record.get("terms_key") != prop["terms_key"]:
         return None
-    return record if availability_state(record, key=prop["key"], operation=prop["operation"], now=now) == "available" else None
+    state = _commercial_availability(record, prop, now)
+    if state == "recent_listing":
+        return {"source": "prop360_recent_listing", "activated_at": recent_listing_evidence(prop["property"], prop["operation"], now)}
+    return record if state == "available" else None
 
 
 async def issue_order(db, case, current):
@@ -425,7 +474,7 @@ async def issue_order(db, case, current):
     data = await api_visitas._enrich_with_property_data({
         "property_code": prop["code"], "cliente_nombre": values["nombre"],
         "cliente_rut": values["rut"], "email": values["email"], "phone": values["phone"],
-        "origen": "CRM - Visita automática"})
+        "origen": "CRM - Visita automática"}, operation_override=prop["operation"])
     if (data.get("_property_found") is not True or data.get("operacion") != prop["operation"]
             or not all(data.get(k) for k in ("property_comuna", "property_tipo", "precio"))):
         await asyncio.to_thread(finish_action, db, key=key, status="failed")
@@ -502,7 +551,7 @@ async def process_due(db, *, limit=3):
                 await _notify(db, case, action="TERMS_REVIEW", reason="Cambió la propiedad o sus condiciones. Revisar disponibilidad.", admin=True)
                 await asyncio.to_thread(_finish_case, db, case, "manual_review", "terms_changed")
                 continue
-            state = availability_state(record, key=prop["key"], operation=prop["operation"], now=now)
+            state = _commercial_availability(record, prop, now)
             if state == "needs_confirmation" and now >= owner_deadline(case["opened_at"]):
                 await _notify(db, case, action="OWNER_QUEUE_TIMEOUT", reason="Consulta de disponibilidad pendiente de revisión.", admin=True)
                 await asyncio.to_thread(_finish_case, db, case, "manual_review", "owner_queue_timeout")
@@ -518,7 +567,11 @@ async def process_due(db, *, limit=3):
                     await _notify(db, case, action=action, reason="Propietario aún no confirma disponibilidad.",
                                   admin=action == "ALERT_ADMIN_OWNER_PENDING")
                 await asyncio.to_thread(_defer, db, case, "awaiting_owner")
-            elif state == "available":
+            elif state in ("available", "recent_listing"):
+                if state == "recent_listing":
+                    await asyncio.to_thread(db[CASES].update_one, {"_id": case["_id"], "lease": lease},
+                        {"$set": {"availability_basis": "prop360_recent_listing",
+                                  "operation_activated_at": recent_listing_evidence(prop["property"], prop["operation"], now)}})
                 if ctx["missing"]:
                     if now >= owner_deadline(case["opened_at"]):
                         await _notify(db, case, action="MISSING_CLIENT_DATA", reason="Cliente no completó antecedentes para la orden.")

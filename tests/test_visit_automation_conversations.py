@@ -332,3 +332,71 @@ async def test_commercial_queue_no_owner_response_ends_in_manual_review(monkeypa
     issue.assert_not_awaited()
     notify.assert_awaited_once()
     assert db[mod.CASES].find_one({"_id":key})["reason"]=="no_response"
+
+
+@pytest.mark.asyncio
+async def test_recent_rental_with_dual_listing_and_verified_executive_skips_owner(monkeypatch):
+    from unittest.mock import AsyncMock
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    lead, args = make_lead(source="executive")
+    db.leads.update_one({"_id": lead["_id"]}, {"$set": {"conversation_owner": "bot"}})
+    stamp = (now-timedelta(days=2)).astimezone(mod.CHILE).strftime("%d/%m/%Y %H:%M:%S")
+    db[mod.PROPERTY_COLLECTION_NAME].update_one({"codigo": "5544"}, {"$set": {
+        "tipo_operacion.venta": True, "tipo_operacion.precio_venta": {"precio_uf": 4000},
+        "bitacora": [{"valor": "Propiedad nueva en arriendo: $ 400.000", "fecha": stamp}]}})
+    key = mod.open_case(db, **args)
+    assert key
+    prop = mod.resolve_property(db, lead)
+    assert prop["operation"] == "Arriendo"
+    assert mod._confirmed(db, prop, now)["source"] == "prop360_recent_listing"
+    dispatch = []
+    monkeypatch.setattr(mod, "dispatch_document", lambda *a, **kw: dispatch.append(a))
+    issue = AsyncMock(return_value=("order_sent", "TEST"))
+    monkeypatch.setattr(mod, "issue_order", issue)
+    await mod.process_due(db, limit=1)
+    assert dispatch == []
+    issue.assert_awaited_once()
+    assert db[mod.CASES].find_one({"_id": key})["availability_basis"] == "prop360_recent_listing"
+
+
+def test_recent_listing_grace_expiry_and_negative_evidence(monkeypatch):
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    lead, _ = make_lead()
+    prop = mod.resolve_property(db, lead)
+    def event(label, days):
+        return {"valor": label, "fecha": (now-timedelta(days=days)).isoformat()}
+    prop["property"]["bitacora"] = [event("Propiedad nueva en venta: UF 4000", 1),
+        event("Baja el precio de arriendo", 1), event("Propiedad nueva en arriendo: $400000", 30)]
+    assert mod._commercial_availability(None, prop, now) == "needs_confirmation"
+    prop["property"]["bitacora"].append(event("Propiedad nueva en arriendo: $400000", 29))
+    assert mod._commercial_availability(None, prop, now) == "recent_listing"
+    assert mod._commercial_availability({"_id": prop["key"], "status": "unavailable"}, prop, now) == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_visit_enrichment_uses_requested_operation_and_published_currency(monkeypatch):
+    from unittest.mock import AsyncMock
+    import api_visitas
+    from chatbot import storage
+    prop = {"codigo": "5544", "ubicacion": {"comuna": "Puente Alto"},
+            "tipo_operacion": {"tipo": "Casa", "venta": True, "arriendo": True,
+                "precio_venta": {"precio_uf": 4057, "precio_clp": 167000000, "moneda_publicada": "UF"},
+                "precio_arriendo": {"precio_clp": 750000}}}
+    collection = type("Collection", (), {"find_one": AsyncMock(return_value=prop)})()
+    monkeypatch.setattr(storage, "get_async_db", lambda: {api_visitas.PROPERTY_COLLECTION_NAME: collection})
+    rental = await api_visitas._enrich_with_property_data({"property_code": "5544"}, operation_override="Arriendo")
+    sale = await api_visitas._enrich_with_property_data({"property_code": "5544"}, operation_override="Venta")
+    assert (rental["operacion"], rental["precio"]) == ("Arriendo", "$750.000")
+    assert (sale["operacion"], sale["precio"]) == ("Venta", "4.057 UF")
+
+
+def test_visit_reconciliation_does_not_mix_operations(monkeypatch):
+    mod, db, now, session, make_lead = commercial_fixture(monkeypatch)
+    lead, args = make_lead()
+    ctx = mod.visit_context(lead, session_id=args["session_id"], now=now)
+    base = {"property_code": "5544", "phone": lead["phone"], "created_at": now, "status": "created"}
+    db.visitas.insert_one({**base, "visita_code": "SALE", "property_data": {"operacion": "Venta"}})
+    assert mod.matching_visit(db, lead, ctx) is None
+    db.visitas.insert_one({**base, "visita_code": "RENTAL", "property_data": {"operacion": "Arriendo"}})
+    assert mod.matching_visit(db, lead, ctx)["code"] == "RENTAL"
+    assert mod.lead_operation({"operacion": "A", "prospecto": {"operacion": "venta"}}) is None

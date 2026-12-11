@@ -114,3 +114,75 @@ def test_visita_has_only_one_pdf_download_control():
     assert "Ver en pantalla completa" not in page
     assert "fullscreen-mode" not in page
     assert "Abrir o descargar orden" in page
+
+
+def test_visita_accessible_review_preserves_legal_text_and_brand():
+    from pathlib import Path
+    from jinja2 import Environment
+
+    page = (Path(__file__).parents[1] / "templates" / "visita_view.html").read_text("utf-8")
+    template = Environment(autoescape=True).from_string(page)
+    for pilot in (False, True):
+        html = template.render(
+            contract={"visita_code": "VIS-TEST-1234", "pilot_test": pilot},
+            token="test-token", token_expiry_iso="2026-12-16T13:58:28Z",
+            is_signed=False, document_finalized=False,
+        )
+        assert 'src="/static/logo.png?v=1.0.1"' in html
+        assert html.count('id="visit-pdf-viewer"') == 1
+        assert html.count('id="open-original-pdf"') == 1
+        assert html.count('id="pdf-container"') == 1
+        assert html.index('id="mobile-pdf-slot"') < html.index('id="check-titular"')
+        assert 'for="check-titular"' in html and 'for="check-intent"' in html
+        assert 'autocomplete="one-time-code"' in html
+        assert "Declaro ser el titular del número telefónico registrado para la firma de esta" in html
+        if pilot:
+            assert "PRUEBA TÉCNICA" in html
+            assert "Esta es una prueba técnica. No genera comisiones, obligaciones comerciales ni una visita real." in html
+            assert "Acepto realizar únicamente la prueba técnica" in html
+        else:
+            assert "Declaro haber revisado la orden de visita, acepto sus condiciones y reconozco que mi aceptación electrónica constituye mi firma conforme a la Ley 19.799." in html
+            assert "Esta es una prueba técnica." not in html
+    assert "timer-text" not in page
+    assert "pageBadge.style.display = totalPages > 1 ? 'block' : 'none';" in page
+    assert "const bothChecked = (pdfFullyRendered || externalPdfOpened) && checkTitular && checkTitular.checked && checkIntent.checked;" in page
+    assert "btnRequestOtp.disabled = !bothChecked;" in page
+
+
+def test_visita_moves_same_viewer_between_mobile_and_desktop():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to exercise the viewer placement JS")
+    page = (Path(__file__).parents[1] / "templates" / "visita_view.html").read_text("utf-8")
+    start = page.index('        const pdfViewer = document.getElementById("visit-pdf-viewer");')
+    end = page.index("        const isSigned =", start)
+    placement = page[start:end]
+    harness = """
+const assert = require('node:assert/strict');
+const desktop = { insertBefore: (node, sibling) => { node.parentNode = desktop; } };
+const mobile = { appendChild: (node) => { node.parentNode = mobile; } };
+const viewer = { parentNode: desktop, before: (anchor) => { anchor.parentNode = desktop; anchor.nextSibling = viewer; } };
+let listener;
+const mq = { matches: true, addEventListener: (event, fn) => { listener = fn; } };
+const document = {
+    getElementById: (id) => id === 'visit-pdf-viewer' ? viewer : mobile,
+    createComment: () => ({})
+};
+const window = { matchMedia: () => mq };
+"""
+    assertions = """
+assert.equal(viewer.parentNode, mobile);
+mq.matches = false;
+listener();
+assert.equal(viewer.parentNode, desktop);
+mq.matches = true;
+listener();
+assert.equal(viewer.parentNode, mobile);
+"""
+    subprocess.run([node, "-e", harness + placement + assertions], check=True)

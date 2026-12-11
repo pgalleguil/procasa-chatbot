@@ -17,7 +17,7 @@ def lead_operation(lead):
     return next(iter(known)) if len(known) == 1 else None
 
 
-def visit_context(lead, *, session_id=None, now=None):
+def visit_context(lead, *, session_id=None, now=None, scope_since=None):
     conversation = str(lead.get("conversation_id") or "")
     life = lead.get("lifecycle") or {}
     cycle = str(life.get("current_assignment_cycle_id") or "")
@@ -28,13 +28,14 @@ def visit_context(lead, *, session_id=None, now=None):
               "blocked": False, "property_code": code}
     if not conversation or not cycle or not owner or not re.fullmatch(r"[0-9]{1,15}", code) or lead.get("property_resolution_error"):
         return result
+    scope_boundary = utc(scope_since) if scope_since else None
     turns = []
     for m in lead.get("messages") or []:
         if not isinstance(m, dict) or str(m.get("conversation_id") or "") != conversation:
             continue
         ts = utc(m.get("timestamp"))
         ref = m.get("provider_message_id") or m.get("message_id")
-        if not ts or (now and ts > now) or not ref:
+        if not ts or (now and ts > now) or (scope_boundary and ts < scope_boundary) or not ref:
             continue
         channel = m.get("channel") or ""
         source = m.get("source") or ""

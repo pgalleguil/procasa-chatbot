@@ -98,3 +98,16 @@ def test_visita_review_not_blocked_by_timer_or_scroll():
     assert "/request-otp" in page
     assert "/verify-otp" in page
     assert "/accept" in page
+
+
+def test_visita_has_only_one_pdf_download_control():
+    import re
+    from pathlib import Path
+
+    page = (Path(__file__).parents[1] / "templates" / "visita_view.html").read_text("utf-8")
+    links = re.findall(r'<a\b[^>]*href="/visitas/api/download/[^"]+"[^>]*>', page)
+    assert len(links) == 1
+    assert 'id="open-original-pdf"' in links[0]
+    assert 'target="_blank"' in links[0]
+    assert "link.getAttribute('href') !== pdfUrl" in page
+    assert "externalPdfOpened = true;" in page

@@ -89,3 +89,100 @@ def test_manual_creation_uses_preference_for_both_new_assignment_paths():
 
     source = Path("chatbot/manual_entry.py").read_text(encoding="utf-8")
     assert source.count("assigned_at = _manual_assignment_at(") == 2
+
+
+import pytest
+
+from chatbot.lead_router import format_whatsapp_template
+
+
+@pytest.mark.parametrize(
+    "temperature,legacy,context,priority,expected",
+    [
+        ("COLD", "HOT", "initial", "HIGH", "Nuevo cliente asignado"),
+        ("COLD", "COLD", "", "HIGH", "Nuevo cliente asignado"),
+        ("HOT", "COLD", "", "LOW", "Nuevo cliente de atención prioritaria"),
+        ("HOT", "HOT", "initial", "HIGH", "Nuevo cliente de atención prioritaria"),
+        (None, "HOT", "initial", "HIGH", "Nuevo cliente asignado"),
+        ("WARM", "HOT", "initial", "HIGH", "Nuevo cliente asignado"),
+    ],
+)
+def test_assignment_heading_uses_effective_temperature_only(
+    temperature, legacy, context, priority, expected
+):
+    lead = {
+        "nombre": "Cliente de prueba",
+        "phone": "+56900000000",
+        "lead_temperature_effective": temperature,
+        "lead_temperature": legacy,
+        "hot_context": context,
+        "priority_bucket": priority,
+        "source_type": "prop360",
+        "operacion": "Arriendo",
+        "comuna": "Ñuñoa",
+    }
+    url = "https://crm.example.test/lead"
+    message = format_whatsapp_template(
+        lead, "Ejecutiva", "17252", management_url=url
+    )
+    assert expected in message.splitlines()[0]
+    assert ("atención prioritaria" in message.splitlines()[0]) == (temperature == "HOT")
+    assert url in message
+    assert lead["lead_temperature_effective"] == temperature
+
+
+def test_update_does_not_claim_new_hot_assignment():
+    message = format_whatsapp_template(
+        {"lead_temperature_effective": "HOT", "hot_context": "initial"},
+        "Ejecutiva",
+        "17252",
+        is_new_assignment=False,
+        management_url="https://crm.example.test/lead",
+    )
+    assert "Actualización de cliente asignado" in message.splitlines()[0]
+    assert "atención prioritaria" not in message.splitlines()[0]
+
+
+@pytest.mark.parametrize("temperature", ["COLD", None])
+def test_queued_hot_notice_is_suppressed_after_canonical_temperature_changes(
+    monkeypatch, temperature
+):
+    import mongomock
+    from chatbot import crm_hot_delivery as delivery
+    from config import Config
+
+    db = mongomock.MongoClient().test
+    db["leads"].insert_one({
+        "_id": "lead-1", "stage": "NEW",
+        "lead_temperature_effective": temperature,
+        "lead_temperature": "HOT",
+    })
+    db["crm_assignment_cycles"].insert_one({
+        "assignment_cycle_id": "cycle-1",
+        "notification_eligible": True,
+        "reason": "lead_created",
+        "cycle_origin": "inbound_message",
+        "cycle_status": "active",
+    })
+    notice = {
+        "_id": "notice-1", "lead_id": "lead-1",
+        "assignment_cycle_id": "cycle-1",
+        "message_domain": "commercial_notification",
+    }
+    monkeypatch.setattr(Config, "LEAD_HOT_NOTIFICATIONS_ENABLED", True)
+    monkeypatch.setattr(delivery, "claim_next", lambda *a, **kw: notice)
+    monkeypatch.setattr(delivery, "verified_commercial_source", lambda *a: True)
+    finalized = []
+    monkeypatch.setattr(
+        delivery, "finalize_attempt", lambda *a, **kw: finalized.append(kw)
+    )
+    def forbidden_sender(*a, **kw):
+        pytest.fail("A stale HOT notification reached the provider")
+
+    result = delivery.process_one_hot_sync(
+        db, worker_id="test-worker", sender=forbidden_sender
+    )
+    assert result == {"status": "suppressed", "reason": "lead_no_longer_hot"}
+    assert finalized[0]["state"] == "suppressed"
+    assert finalized[0]["error"] == "lead_no_longer_hot"
+    assert db["leads"].find_one({"_id": "lead-1"})["lead_temperature_effective"] == temperature

@@ -610,6 +610,7 @@ def test_pending_notice_assigns_unowned_lead_before_it_can_be_sent(monkeypatch):
 
     assert guarded["status"] == "ready"
     assert guarded["owner_user_id"] == "u1"
+    assert guarded["lead_temperature_effective"] == db["leads"].find_one({"_id": lead["_id"]}).get("lead_temperature_effective")
     assert db["crm_assignment_cycles"].count_documents({
         "lead_id": lead["_id"], "cycle_status": "active",
     }) == 1
@@ -644,3 +645,28 @@ def test_system_misassignment_cycle_is_excluded_from_sla_performance():
     assert records[0]["excluded_origin"] is True
     assert records[0]["is_current_policy_active"] is False
     assert current_policy_active(records) == []
+
+
+def test_pending_notice_returns_current_cold_temperature_not_legacy_hot():
+    db = mongomock.MongoClient().incident
+    lead = _lead(
+        db, ejecutivo_asignado="Hernán Castro",
+        lead_temperature_effective="COLD", lead_temperature="HOT",
+        prospecto={"codigo": "6732", "ejecutivo": "Hernán Castro"},
+        lifecycle={"current_assignment_cycle_id": "cycle-1",
+                   "assignment_cycle_id": "cycle-1", "assigned_to_user_id": "u1"},
+    )
+    db["usuarios"].insert_one({
+        "_id": "u1", "nombre": "Hernán Castro", "telefono": "+56911111111",
+        "rol": "agente", "is_active": True,
+    })
+    db["crm_assignment_cycles"].insert_one({
+        "assignment_cycle_id": "cycle-1", "lead_id": lead["_id"],
+        "assigned_to_user_id": "u1", "assigned_to_display_name": "Hernán Castro",
+        "property_code": "6732", "cycle_status": "active", "unassigned_at": None,
+    })
+    guarded = prepare_pending_assignment_notification(
+        db, lead_phone=lead["phone"], requested_owner_name="Hernán Castro",
+    )
+    assert guarded["status"] == "ready"
+    assert guarded["lead_temperature_effective"] == "COLD"

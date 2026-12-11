@@ -99,8 +99,10 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
             close(item, "property_scope_changed", scope_since or item.get("last_customer_at"))
         elif property_code and operation:
             # Existing records can only inherit scope if no change was observed.
-            item.setdefault("property_code", str(property_code))
-            item.setdefault("operation", operation)
+            if not item.get("property_code"):
+                item["property_code"] = str(property_code)
+            if not item.get("operation"):
+                item["operation"] = operation
     prior_agent = None
     # Defense in depth: never interpret office, private, old-owner, old-cycle
     # or other-session messages even if a caller supplies them accidentally.
@@ -268,4 +270,25 @@ def merge_opportunities(messages, existing, summary, *, cycle_id, session_id, ow
     ]
     active.sort(key=lambda x: (OPPORTUNITY_PRIORITY.get(x.get("intent"), 0),
                                _utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
+    return ledger, (active[-1] if active else None), len(active)
+
+
+def reconcile_visit_document(ledger, document, *, cycle_id, session_id, owner_id, property_code, operation):
+    """Project verified order progress; never assert that the visit took place."""
+    for item in ledger:
+        if (item.get("intent") == "ASK_VISIT" and item.get("status") in OPEN
+                and str(item.get("assignment_cycle_id")) == str(cycle_id)
+                and str(item.get("wasender_session_id")) == str(session_id)
+                and str(item.get("executive_id")) == str(owner_id)
+                and str(item.get("property_code")) == str(property_code)
+                and item.get("operation") == operation):
+            item["status"] = "EN_GESTION"
+            item["visit_milestone"] = document["milestone"]
+            item["next_step_hint"] = "COORDINAR_HORARIO_VISITA"
+    active = [x for x in ledger if isinstance(x, dict) and x.get("status") in OPEN
+              and str(x.get("assignment_cycle_id")) == str(cycle_id)
+              and str(x.get("wasender_session_id")) == str(session_id)
+              and str(x.get("executive_id")) == str(owner_id)]
+    active.sort(key=lambda x: (OPPORTUNITY_PRIORITY.get(x.get("intent"), 0),
+                              _utc(x.get("last_customer_at")) or 0, x.get("opportunity_id", "")))
     return ledger, (active[-1] if active else None), len(active)

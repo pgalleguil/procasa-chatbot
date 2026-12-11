@@ -297,11 +297,11 @@
                         <!-- Scroll-progress banner -->
                         <div id="read-banner">
                             <i class="fa-solid fa-arrow-down-long"></i>
-                            <span id="read-banner-text">Desplázate hasta el final de la orden de visita para habilitar
-                                la firma</span>
+                            <span id="read-banner-text">Revisa la orden en el visor o ábrela en otra pestaña antes de aceptar.</span>
                         </div>
 
                         <div id="page-badge">Página 1 de ?</div>
+                        <a id="open-original-pdf" href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" target="_blank" rel="noopener" class="block my-3 text-blue-700 underline font-semibold">Abrir o descargar orden de visita (PDF)</a>
 
                         <!-- Legal checkbox (PARTE 1: 2 checks obligatorios) -->
                         <div class="mt-5 bg-blue-50 border border-blue-100 rounded-lg p-4 space-y-3">
@@ -323,17 +323,17 @@
                                     disabled>
                                 <div class="ml-3">
                                     <label for="check-intent" class="text-sm font-medium text-gray-800 cursor-pointer">
-                                        {% if contract.pilot_test %}Acepto realizar únicamente la prueba técnica de firma de un documento sin obligaciones comerciales.{% else %}Acepto revisar el documento de forma electrónica y reconozco que mi aceptación constituye una firma válida conforme a la Ley 19.799.{% endif %}
+                                        {% if contract.pilot_test %}Acepto realizar únicamente la prueba técnica de firma de un documento sin obligaciones comerciales.{% else %}Declaro haber revisado la orden de visita, acepto sus condiciones y reconozco que mi aceptación electrónica constituye mi firma conforme a la Ley 19.799.{% endif %}
                                     </label>
                                 </div>
                             </div>
                             <p id="timer-text" class="text-xs text-blue-600 font-semibold">
-                                Obligatorio leer el documento (35s restantes)...
+                                Abre o revisa el documento y confirma ambas declaraciones para continuar.
                             </p>
                             <button id="btn-request-otp"
                                 class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                                 style="min-height:48px;font-size:16px;" disabled>
-                                Debe leer el documento completo primero
+                                Revisa el documento y marca ambas casillas
                             </button>
                         </div>
                     </div>
@@ -536,8 +536,11 @@
         }
 
         // â”€â”€ PDF.js â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        pdfjsLib.GlobalWorkerOptions.workerSrc =
-            'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+        // Si el CDN no está disponible, el enlace al PDF sigue siendo utilizable.
+        if (typeof pdfjsLib !== 'undefined') {
+            pdfjsLib.GlobalWorkerOptions.workerSrc =
+                'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+        }
 
         const pdfUrl = '/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}';
         const pdfContainer = document.getElementById('pdf-container');
@@ -562,6 +565,7 @@
         async function renderPDF() {
             console.time("PDF load");
             try {
+                if (typeof pdfjsLib === 'undefined') throw new Error('Visor PDF no disponible');
                 const loadingTask = pdfjsLib.getDocument(pdfUrl);
                 loadingTask.onProgress = function (progress) {
                     if (progress.total > 0) {
@@ -577,17 +581,7 @@
                 pageBadge.textContent = `Página 1 de ${totalPages}`;
                 pageBadge.style.display = 'block';
 
-                // Lazy-load remaining pages via IntersectionObserver (rootMargin=600px ahead)
-                const observer = new IntersectionObserver((entries) => {
-                    entries.forEach(entry => {
-                        if (entry.isIntersecting && !entry.target.dataset.rendered) {
-                            entry.target.dataset.rendered = 'true';
-                            observer.unobserve(entry.target);
-                            renderPage(pdf, +entry.target.dataset.page, entry.target.querySelector('canvas'));
-                        }
-                    });
-                }, { rootMargin: '600px 0px' });
-
+                // Renderizar todas las páginas antes de considerar listo el visor.
                 for (let p = 1; p <= pdf.numPages; p++) {
                     const wrapper = document.createElement('div');
                     wrapper.className = 'pdf-page-wrapper';
@@ -595,38 +589,31 @@
                     const canvas = document.createElement('canvas');
                     wrapper.appendChild(canvas);
                     pdfContainer.appendChild(wrapper);
-
+                    await renderPage(pdf, p, canvas);
+                    wrapper.dataset.rendered = 'true';
+                    if (p === 1 && !pageOpenTime) pageOpenTime = Date.now();
                     if (p < pdf.numPages) {
                         const sep = document.createElement('div');
                         sep.className = 'page-sep';
-                        sep.textContent = `— Página ${p} de ${totalPages} —`;
+                        sep.textContent = 'Página ' + p + ' de ' + totalPages;
                         pdfContainer.appendChild(sep);
                     }
-
-                    if (p === 1) {
-                        await renderPage(pdf, 1, canvas);
-                        wrapper.dataset.rendered = 'true';
-                        // Remove loading placeholder
-                        if (pdfLoading.parentNode) pdfLoading.parentNode.removeChild(pdfLoading);
-                        // â± Start reading timer ONLY when PDF is visible
-                        if (!pageOpenTime) pageOpenTime = Date.now();
-                    } else {
-                        observer.observe(wrapper);
-                    }
                 }
+                if (pdfLoading.parentNode) pdfLoading.parentNode.removeChild(pdfLoading);
                 updateBadge();
 
                 // Marcar PDF como completamente renderizado y verificar si se necesita scroll
                 pdfFullyRendered = true;
-                checkIfScrollIsNeeded();
+                checkEnableCheckbox();
                 console.timeEnd("PDF load");
             } catch (err) {
                 console.error('PDF error:', err);
+                if (!pdfLoading.parentNode) pdfContainer.prepend(pdfLoading);
                 pdfLoading.innerHTML = `
                 <div class="text-center p-6">
                     <i class="fa-solid fa-triangle-exclamation text-red-400 text-4xl mb-3"></i>
                     <p class="text-slate-700 font-semibold mb-4">No se pudo cargar la vista previa.</p>
-                    <a href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" class="bg-blue-600 text-white py-2 px-5 rounded-lg font-semibold text-sm">Descargar Documento</a>
+                    <a href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" target="_blank" rel="noopener" class="bg-blue-600 text-white py-2 px-5 rounded-lg font-semibold text-sm">Abrir o descargar documento</a>
                 </div>`;
             }
         }
@@ -641,7 +628,7 @@
             const viewport = page.getViewport({ scale });
 
             // High-DPI internal resolution - Use at least 2.5x for crisp text on desktop
-            const dpr = Math.max(window.devicePixelRatio || 1, 2.5);
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
             canvas.width = Math.floor(viewport.width * dpr);
             canvas.height = Math.floor(viewport.height * dpr);
 
@@ -669,102 +656,47 @@
         const btnRequestOtp = document.getElementById('btn-request-otp');
         const timerText = document.getElementById('timer-text');
 
-        let timeLeft = 35;
         let scrolledToBottom = false;
         let pdfFullyRendered = false;
-        let readRegistered = false;
-
-        // (legal_intent endpoint does not exist — removed to avoid 404)
-
-        function registerReadIfNeeded() {
-            if (readRegistered) return;
-            readRegistered = true;
-            checkEnableCheckbox();
-        }
-
-        function hasReachedBottom() {
-            if (!pdfFullyRendered) return false;
-            const pdfContainer = document.getElementById('pdf-container');
-            if (!pdfContainer) return false;
-
-            const scrollTop = pdfContainer.scrollTop;
-            const viewportHeight = pdfContainer.clientHeight;
-            const scrollHeight = pdfContainer.scrollHeight;
-
-            // Also check window scroll just in case (mobile might use body scroll depending on layout)
-            const winScrollTop = window.scrollY || document.documentElement.scrollTop;
-            const winHeight = window.innerHeight;
-            const docHeight = document.documentElement.scrollHeight;
-
-            const containerReached = (scrollTop + viewportHeight) >= (scrollHeight - 10);
-            const windowReached = (winScrollTop + winHeight) >= (docHeight - 10);
-
-            return containerReached || windowReached;
-        }
-
-        // Bind to both window and pdf-container
-        function onScrollCheck() {
-            if (scrolledToBottom) return;
-            if (!pdfFullyRendered) return;
-            if (hasReachedBottom()) {
-                scrolledToBottom = true;
-                registerReadIfNeeded();
-            }
-        }
-
-        window.addEventListener('scroll', onScrollCheck, { passive: true });
-        document.getElementById('pdf-container').addEventListener('scroll', onScrollCheck, { passive: true });
-
-        function checkIfScrollIsNeeded() {
-            if (!pdfFullyRendered) return;
-            if (scrolledToBottom) return;
-            const pdfContainer = document.getElementById('pdf-container');
-            if (!pdfContainer) return;
-
-            // If the entire PDF content fits within the visible container, mark as read
-            if (pdfContainer.scrollHeight <= pdfContainer.clientHeight + 10) {
-                scrolledToBottom = true;
-                registerReadIfNeeded();
-            }
-        }
-
-        const timerInterval = setInterval(() => {
-            timeLeft--;
-            checkEnableCheckbox();
-            if (timeLeft <= 0) clearInterval(timerInterval);
-        }, 1000);
-
-        const readBanner = document.getElementById('read-banner');
+        let externalPdfOpened = false;
         const readBannerText = document.getElementById('read-banner-text');
 
-        function checkEnableCheckbox() {
-            // Update banner
-            if (scrolledToBottom) {
-                readBanner.classList.add('done');
-                readBanner.querySelector('i').className = 'fa-solid fa-check-circle';
-                readBannerText.textContent = 'Orden de visita revisada correctamente.';
+        // El desplazamiento es evidencia auxiliar, nunca una condición de firma.
+        pdfContainer.addEventListener('scroll', () => {
+            if (!pdfFullyRendered || pdfContainer.scrollTop <= 0) return;
+            if (pdfContainer.scrollTop + pdfContainer.clientHeight >= pdfContainer.scrollHeight - 10) {
+                scrolledToBottom = true;
             }
+            updateBadge();
+        }, { passive: true });
 
-            if (timeLeft > 0) {
-                timerText.textContent = `Debes revisar la orden de visita completo (${timeLeft}s restantes)...`;
-                return;
-            }
-            if (!scrolledToBottom) {
-                timerText.textContent = 'Desplázate hasta el final del documento para continuar...';
-                return;
-            }
-            timerText.innerHTML = '<i class="fa-solid fa-check-circle mr-1"></i> Documento revisado. Ya puedes marcar las casillas.';
-            timerText.classList.replace('text-blue-600', 'text-green-600');
-            // Enable both checkboxes
+        // Registra la acción de abrir el enlace, no una descarga o lectura verificada.
+        document.addEventListener('click', (event) => {
+            const link = event.target.closest('a');
+            if (!link || link.getAttribute('href') !== pdfUrl) return;
+            externalPdfOpened = true;
+            if (!pageOpenTime) pageOpenTime = Date.now();
+            checkEnableCheckbox();
+        });
+
+        function checkEnableCheckbox() {
+            const documentAccessible = pdfFullyRendered || externalPdfOpened;
             const checkTitular = document.getElementById('check-titular');
-            if (checkTitular) checkTitular.disabled = false;
-            checkIntent.disabled = false;
+            checkTitular.disabled = !documentAccessible;
+            checkIntent.disabled = !documentAccessible;
+            readBannerText.textContent = documentAccessible
+                ? 'Después de revisar la orden, confirma ambas declaraciones.'
+                : 'Revisa el PDF en el visor o ábrelo con el enlace de descarga.';
+            timerText.textContent = documentAccessible
+                ? 'Confirma que revisaste y aceptas la orden para continuar.'
+                : 'Abre el documento para continuar.';
+            updateOtpButton();
         }
 
         // Both checkboxes must be ticked to enable the button
         function updateOtpButton() {
             const checkTitular = document.getElementById('check-titular');
-            const bothChecked = checkTitular && checkTitular.checked && checkIntent.checked;
+            const bothChecked = (pdfFullyRendered || externalPdfOpened) && checkTitular && checkTitular.checked && checkIntent.checked;
             btnRequestOtp.disabled = !bothChecked;
             if (bothChecked) {
                 btnRequestOtp.innerHTML = '<i class="fa-brands fa-whatsapp mr-2 text-white"></i> Solicitar código de verificación';
@@ -1008,7 +940,7 @@
                 }
                 btnVerify.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i> Generando Sellos Legales...';
                 const timeSpent = pageOpenTime ? Math.floor((Date.now() - pageOpenTime) / 1000) : 0;
-                const readMethod = scrolledToBottom ? "scroll" : "time";
+                const readMethod = externalPdfOpened ? "declaracion_explicita_pdf_externo" : "declaracion_explicita_visor";
                 const resAccept = await fetch(`/visitas/api/${TOKEN}/accept`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ read_time_seconds: timeSpent, scrolled_to_bottom: scrolledToBottom, read_method: readMethod })

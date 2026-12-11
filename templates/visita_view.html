@@ -190,13 +190,15 @@
                 overflow-y: visible;
             }
 
-            /* On mobile step-1: show PDF below the form */
+            /* Mobile step 1: the single PDF viewer is moved before the declarations. */
             body.pdf-step .pdf-viewer-section {
                 display: flex;
                 flex-direction: column;
                 position: relative;
                 height: auto;
-                padding: 10px;
+                padding: 0;
+                margin: 0 0 16px;
+                min-width: 0;
             }
 
             .contract-card {
@@ -213,7 +215,7 @@
 
             #pdf-container {
                 height: auto;
-                max-height: 60vh;
+                max-height: 65vh;
             }
         }
     </style>
@@ -243,7 +245,7 @@
                 <div id="expiry-countdown-banner"
                     class="bg-yellow-50 border border-yellow-200 rounded-lg p-3 mb-5 text-sm font-semibold text-yellow-800 text-center flex justify-center items-center gap-2"
                     style="display: none;">
-                    <i class="fa-regular fa-clock"></i> Este documento es válido por: <span
+                    <i class="fa-regular fa-clock"></i> Válido hasta: <span
                         id="document-countdown">Calculando...</span>
                 </div>
 
@@ -252,8 +254,7 @@
                     <!-- â”€â”€ PROGRESS BAR (3 steps) â”€â”€ -->
                     <div id="progress-bar-wrap" class="mb-6">
                         <div class="flex items-center justify-between mb-2">
-                            <h3 id="progress-label" class="text-sm font-bold text-gray-800">Paso 1 de 3 — Revisa tu
-                                Orden de Visita</h3>
+                            <h3 id="progress-label" class="text-sm font-bold text-gray-800">Paso 1 de 3 — Revisión</h3>
                             <span id="progress-fraction"
                                 class="text-xs font-bold text-blue-600 bg-blue-100 py-1 px-2 rounded-full">1 / 3</span>
                         </div>
@@ -267,35 +268,36 @@
                     <div id="step-1" class="step active py-2">
 
                         <div class="border-l-4 border-blue-600 pl-4 mb-4">
-                            <h2 class="text-lg font-bold text-gray-900">Revisa tu Orden de Visita</h2>
-                            <p class="text-xs text-gray-500 mt-0.5">Lee el documento completo antes de firmar</p>
+                            <h2 class="text-lg font-bold text-gray-900">Orden de visita</h2>
                         </div>
 
+                        {% if contract.pilot_test %}
                         <div class="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start mb-4">
                             <i class="fa-solid fa-circle-info text-amber-500 mt-0.5 mr-2 flex-shrink-0"></i>
                             <p class="text-amber-800 text-sm font-medium leading-relaxed">
-                                {% if contract.pilot_test %}Esta es una prueba técnica. No genera comisiones, obligaciones comerciales ni una visita real.{% else %}La aceptación electrónica tiene validez legal conforme a la Ley 19.799.{% endif %}
+                                Esta es una prueba técnica. No genera comisiones, obligaciones comerciales ni una visita real.
                             </p>
                         </div>
 
 
 
-                        <!-- Scroll-progress banner -->
-                        <div id="read-banner">
-                            <i class="fa-solid fa-arrow-down-long"></i>
-                            <span id="read-banner-text">Revisa la orden en el visor o utiliza el botón Abrir o descargar orden antes de aceptar.</span>
+                        {% endif %}
+                        <!-- Single instruction for review -->
+                        <div id="read-banner" role="status" aria-live="polite">
+                            <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+                            <span id="read-banner-text">Revisa el documento. Si no puedes verlo, utiliza «Abrir o descargar orden».</span>
                         </div>
 
-                        <div id="page-badge">Página 1 de ?</div>
+                        <div id="mobile-pdf-slot"></div>
 
                         <!-- Legal checkbox (PARTE 1: 2 checks obligatorios) -->
                         <div class="mt-5 bg-blue-50 border border-blue-100 rounded-lg p-4 space-y-3">
                             <div class="flex items-start">
                                 <input type="checkbox" id="check-titular"
-                                    class="w-5 h-5 mt-0.5 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-40 flex-shrink-0 cursor-pointer"
+                                    class="w-6 h-6 mt-0.5 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-40 flex-shrink-0 cursor-pointer"
                                     disabled>
                                 <div class="ml-3">
-                                    <label for="check-titular" class="text-sm font-medium text-gray-800 cursor-pointer">
+                                    <label for="check-titular" class="text-base leading-relaxed font-medium text-gray-800 cursor-pointer block py-1">
                                         Declaro ser el titular del número telefónico registrado para la firma de esta
                                         Orden de Visita.
 
@@ -304,21 +306,18 @@
                             </div>
                             <div class="flex items-start">
                                 <input type="checkbox" id="check-intent"
-                                    class="w-5 h-5 mt-0.5 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-40 flex-shrink-0 cursor-pointer"
+                                    class="w-6 h-6 mt-0.5 text-blue-600 rounded border-gray-300 focus:ring-blue-500 disabled:opacity-40 flex-shrink-0 cursor-pointer"
                                     disabled>
                                 <div class="ml-3">
-                                    <label for="check-intent" class="text-sm font-medium text-gray-800 cursor-pointer">
+                                    <label for="check-intent" class="text-base leading-relaxed font-medium text-gray-800 cursor-pointer block py-1">
                                         {% if contract.pilot_test %}Acepto realizar únicamente la prueba técnica de firma de un documento sin obligaciones comerciales.{% else %}Declaro haber revisado la orden de visita, acepto sus condiciones y reconozco que mi aceptación electrónica constituye mi firma conforme a la Ley 19.799.{% endif %}
                                     </label>
                                 </div>
                             </div>
-                            <p id="timer-text" class="text-xs text-blue-600 font-semibold">
-                                Abre o revisa el documento y confirma ambas declaraciones para continuar.
-                            </p>
                             <button id="btn-request-otp"
                                 class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                                 style="min-height:48px;font-size:16px;" disabled>
-                                Revisa el documento y marca ambas casillas
+                                Continuar
                             </button>
                         </div>
                     </div>
@@ -327,24 +326,22 @@
                     <div id="step-2" class="step">
                         <div class="border-l-4 border-blue-600 pl-4 mb-5">
                             <h2 class="text-lg font-bold text-gray-900">Verifica tu Identidad</h2>
-                            <p class="text-xs text-gray-500 mt-0.5">Ingresa tu RUT para confirmar tu identidad</p>
                         </div>
                         <p class="text-gray-600 mb-4 text-sm bg-gray-50 p-3 rounded-lg border border-gray-200">
-                            Para continuar, validaremos tu identidad mediante tu RUT y enviaremos un código de
-                            verificación a tu WhatsApp para completar la firma electrónica de la Orden de Visita.
+                            Ingresa tu RUT para recibir un código de seguridad por WhatsApp.
                         </p>
                         <div class="mb-5">
-                            <label class="block text-sm font-bold text-gray-700 mb-2">Tu RUT (con guion)</label>
+                            <label for="input-rut-request" class="block text-base font-bold text-gray-700 mb-2">Tu RUT</label>
                             <input type="text" id="input-rut-request" inputmode="text"
                                 class="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 text-lg"
                                 placeholder="Ej: 12345678-9" oninput="formatRut(this)">
-                            <p id="rut-error" class="text-red-500 text-sm mt-2 font-medium hidden"></p>
+                            <p id="rut-error" role="alert" class="text-red-500 text-sm mt-2 font-medium hidden"></p>
                         </div>
                         <div class="space-y-3">
                             <button id="btn-validate-rut"
                                 class="w-full bg-[#25D366] hover:bg-[#1EBE5D] text-white font-bold py-3 px-4 rounded-lg transition-colors shadow"
                                 style="min-height:48px;font-size:16px;">
-                                <i class="fa-brands fa-whatsapp mr-2"></i> Continuar y recibir código
+                                <i class="fa-brands fa-whatsapp mr-2"></i> Recibir código por WhatsApp
                             </button>
                             <button id="btn-back-1"
                                 class="w-full bg-white border-2 border-gray-200 hover:bg-gray-50 text-gray-700 font-bold py-2.5 px-4 rounded-lg transition-colors"
@@ -358,12 +355,10 @@
                     <div id="step-4" class="step">
                         <div class="border-l-4 border-blue-600 pl-4 mb-5">
                             <h2 class="text-lg font-bold text-gray-900">Confirma y Firma</h2>
-                            <p class="text-xs text-gray-500 mt-0.5">Ingresa el código enviado a tu WhatsApp</p>
                         </div>
                         <div class="bg-green-50 border border-green-200 rounded-lg p-3 mb-5 flex items-center">
                             <i class="fa-solid fa-check-circle text-green-500 mr-2.5"></i>
-                            <p class="text-green-800 text-sm font-medium">Hemos enviado un código de 4 dígitos a tu
-                                WhatsApp.</p>
+                            <p class="text-green-800 text-sm font-medium">Ingresa el código de 4 dígitos enviado a tu WhatsApp.</p>
                         </div>
 
                         <div id="block-banner" class="bg-red-50 border border-red-200 rounded-lg p-4 mb-5 hidden">
@@ -376,20 +371,19 @@
                         </div>
 
                         <div class="mb-6">
-                            <label class="block text-sm font-bold text-gray-700 mb-2 text-center">Código de Firma
-                                (OTP)</label>
-                            <input type="text" id="input-otp" inputmode="numeric" pattern="[0-9]*"
+                            <label for="input-otp" class="block text-base font-bold text-gray-700 mb-2 text-center">Código de seguridad</label>
+                            <input type="text" id="input-otp" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]*"
                                 class="w-full p-4 border-2 border-gray-300 text-center text-4xl font-mono tracking-[0.5em] rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-gray-100 disabled:opacity-50 transition-colors"
                                 maxlength="4" placeholder="----">
                         </div>
                         <button id="btn-verify-otp"
                             class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3.5 px-4 rounded-lg transition-colors shadow text-base"
                             style="min-height:52px;font-size:16px;">
-                            <i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente
+                            <i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita
                         </button>
-                        <div id="otp-error" class="text-red-500 text-sm mt-3 text-center font-medium hidden"></div>
+                        <div id="otp-error" role="alert" class="text-red-500 text-sm mt-3 text-center font-medium hidden"></div>
                         <p class="text-sm text-gray-500 text-center mt-5">
-                            ¿El código expiró? <a href="#" onclick="requestNewOTP(); return false;"
+                            ¿No recibiste el código o venció? <a href="#" onclick="requestNewOTP(); return false;"
                                 class="text-blue-600 hover:underline font-semibold">Solicitar uno nuevo</a>
                         </p>
                     </div>
@@ -413,14 +407,15 @@
         </div> <!-- form-section -->
 
         <!-- LADO DERECHO: Visor PDF -->
-        <div class="pdf-viewer-section flex-col relative">
+        <div id="visit-pdf-viewer" class="pdf-viewer-section flex-col relative">
             <div class="sticky top-0 z-50 bg-[#f1f5f9] pb-3 mb-1 flex gap-2 w-full max-w-[900px] mx-auto">
                 <a id="open-original-pdf" href="/visitas/api/download/{{ contract.visita_code }}{% if contract.pilot_test %}?token={{ token }}{% endif %}" target="_blank" rel="noopener"
                     class="flex-1 bg-slate-800 hover:bg-slate-700 text-white font-bold py-2.5 px-4 rounded-lg flex items-center justify-center transition-colors shadow-sm text-sm">
                     <i class="fa-solid fa-download mr-2"></i> Abrir o descargar orden
                 </a>
             </div>
-            <div id="pdf-container">
+            <div id="page-badge" aria-live="off">Página 1 de ?</div>
+            <div id="pdf-container" aria-label="Documento original de la orden de visita">
                 <div id="pdf-loading">
                     <span class="loader mb-3"></span>
                     <p id="pdf-progress-text" class="text-slate-700 font-semibold mt-1">Cargando documento...</p>
@@ -437,6 +432,22 @@
     <script>
         const TOKEN = "{{ token }}";
         const tokenExpiryIso = "{{ token_expiry_iso }}";
+
+        const pdfViewer = document.getElementById("visit-pdf-viewer");
+        const desktopPdfAnchor = document.createComment("desktop PDF viewer");
+        pdfViewer.before(desktopPdfAnchor);
+        const mobilePdfSlot = document.getElementById("mobile-pdf-slot");
+        const mobilePdfLayout = window.matchMedia("(max-width: 768px)");
+        function placePdfViewer() {
+            if (mobilePdfLayout.matches) {
+                if (pdfViewer.parentNode !== mobilePdfSlot) mobilePdfSlot.appendChild(pdfViewer);
+            } else if (pdfViewer.parentNode !== desktopPdfAnchor.parentNode) {
+                desktopPdfAnchor.parentNode.insertBefore(pdfViewer, desktopPdfAnchor.nextSibling);
+            }
+        }
+        placePdfViewer();
+        if (mobilePdfLayout.addEventListener) mobilePdfLayout.addEventListener("change", placePdfViewer);
+        else if (mobilePdfLayout.addListener) mobilePdfLayout.addListener(placePdfViewer);
 
         const isSigned = {{ 'true' if is_signed else 'false' }};
         const documentFinalized = {{ 'true' if document_finalized else 'false' }};
@@ -484,12 +495,14 @@
                     return;
                 }
 
-                const h = Math.floor(diff / (1000 * 60 * 60));
-                const m = Math.floor((diff / 1000 / 60) % 60);
-                const s = Math.floor((diff / 1000) % 60);
-
-                countdownEl.textContent =
-                    `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+                try {
+                    countdownEl.textContent = new Intl.DateTimeFormat('es-CL', {
+                        timeZone: 'America/Santiago', day: 'numeric', month: 'long',
+                        year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+                    }).format(expiryDate) + ' (hora de Chile continental)';
+                } catch (err) {
+                    countdownEl.textContent = expiryDate.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+                }
             }
 
             updateCountdown();
@@ -560,7 +573,7 @@
                 const pdf = await loadingTask.promise;
                 totalPages = pdf.numPages;
                 pageBadge.textContent = `Página 1 de ${totalPages}`;
-                pageBadge.style.display = 'block';
+                pageBadge.style.display = totalPages > 1 ? 'block' : 'none';
 
                 // Renderizar todas las páginas antes de considerar listo el visor.
                 for (let p = 1; p <= pdf.numPages; p++) {
@@ -635,7 +648,6 @@
         // â”€â”€ Timer & reading check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const checkIntent = document.getElementById('check-intent');
         const btnRequestOtp = document.getElementById('btn-request-otp');
-        const timerText = document.getElementById('timer-text');
 
         let scrolledToBottom = false;
         let pdfFullyRendered = false;
@@ -666,11 +678,8 @@
             checkTitular.disabled = !documentAccessible;
             checkIntent.disabled = !documentAccessible;
             readBannerText.textContent = documentAccessible
-                ? 'Después de revisar la orden, confirma ambas declaraciones.'
-                : 'Revisa el PDF en el visor o utiliza el botón Abrir o descargar orden.';
-            timerText.textContent = documentAccessible
-                ? 'Confirma que revisaste y aceptas la orden para continuar.'
-                : 'Abre el documento para continuar.';
+                ? 'Revisa el documento y marca ambas casillas para continuar.'
+                : 'Revisa el documento. Si no puedes verlo, utiliza «Abrir o descargar orden».';
             updateOtpButton();
         }
 
@@ -679,15 +688,7 @@
             const checkTitular = document.getElementById('check-titular');
             const bothChecked = (pdfFullyRendered || externalPdfOpened) && checkTitular && checkTitular.checked && checkIntent.checked;
             btnRequestOtp.disabled = !bothChecked;
-            if (bothChecked) {
-                btnRequestOtp.innerHTML = '<i class="fa-brands fa-whatsapp mr-2 text-white"></i> Solicitar código de verificación';
-                btnRequestOtp.classList.remove('bg-blue-600', 'hover:bg-blue-700');
-                btnRequestOtp.classList.add('bg-[#25D366]', 'hover:bg-[#1EBE5D]');
-            } else {
-                btnRequestOtp.textContent = 'Debe leer el documento y marcar ambas casillas';
-                btnRequestOtp.classList.remove('bg-[#25D366]', 'hover:bg-[#1EBE5D]');
-                btnRequestOtp.classList.add('bg-blue-600', 'hover:bg-blue-700');
-            }
+            btnRequestOtp.textContent = 'Continuar';
         }
 
         document.getElementById('check-titular')?.addEventListener('change', updateOtpButton);
@@ -695,9 +696,9 @@
 
         // â”€â”€ Progress bar â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const STEP_PROGRESS = {
-            'step-1': { n: 1, label: 'Paso 1 de 3 — Revisa tu Orden de Visita', pct: '33%' },
-            'step-2': { n: 2, label: 'Paso 2 de 3 — Verifica tu identidad', pct: '66%' },
-            'step-4': { n: 3, label: 'Paso 3 de 3 — Confirma y firma', pct: '100%' },
+            'step-1': { n: 1, label: 'Paso 1 de 3 — Revisión', pct: '33%' },
+            'step-2': { n: 2, label: 'Paso 2 de 3 — Identificación', pct: '66%' },
+            'step-4': { n: 3, label: 'Paso 3 de 3 — Firma', pct: '100%' },
             'step-5': { n: 3, label: '¡Proceso completado!', pct: '100%' },
         };
 
@@ -798,11 +799,11 @@
                     showStep('step-4');
                     const otpInput = document.getElementById('input-otp');
                     if (otpInput) { otpInput.value = ''; otpInput.focus(); }
-                    document.getElementById('btn-verify-otp').innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                    document.getElementById('btn-verify-otp').innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                 } else {
                     const data = await res.json().catch(() => ({}));
                     if (data.detail === 'DOCUMENT_EXPIRED') {
-                        alert('Este documento ha expirado. Solicita un nuevo convenio.');
+                        alert('Este documento ha expirado. Solicita una nueva orden de visita.');
                         location.reload();
                         return;
                     }
@@ -816,7 +817,7 @@
                     goToStep2('Error de conexión.');
                 }
             } finally {
-                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-brands fa-whatsapp mr-2"></i> Continuar y recibir código'; }
+                if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-brands fa-whatsapp mr-2"></i> Recibir código por WhatsApp'; }
             }
         }
 
@@ -853,7 +854,7 @@
                     blockBanner.classList.add('hidden');
                     inputOtp.disabled = false;
                     btnVerify.disabled = false;
-                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                     inputOtp.value = '';
                     inputOtp.focus();
                 } else {
@@ -895,7 +896,7 @@
                             errorDiv.textContent = `El código ingresado no es válido. Te quedan ${remaining} intentos.`;
                         }
                     } else if (detail === 'DOCUMENT_EXPIRED') {
-                        alert('Este documento ha expirado. Solicita un nuevo convenio.');
+                        alert('Este documento ha expirado. Solicita una nueva orden de visita.');
                         location.reload();
                         return;
                     } else if (detail === 'OTP_EXPIRED') {
@@ -908,7 +909,7 @@
                     } else if (detail === 'SIGNATURE_SESSION_EXPIRED') {
                         goToStep2('â± La sesión expiró. Solicita un nuevo código para continuar.');
                         btnVerify.disabled = false;
-                        btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                        btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                         return;
                     } else {
                         errorDiv.textContent = detail || 'No se pudo validar el código. Intenta nuevamente.';
@@ -916,7 +917,7 @@
 
                     errorDiv.classList.remove('hidden');
                     btnVerify.disabled = false;
-                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                     return;
                 }
                 btnVerify.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i> Generando Sellos Legales...';
@@ -946,13 +947,13 @@
                     const detail = data.detail || '';
 
                     if (detail === 'DOCUMENT_EXPIRED') {
-                        alert('Este documento ha expirado. Solicita un nuevo convenio.');
+                        alert('Este documento ha expirado. Solicita una nueva orden de visita.');
                         location.reload();
                         return;
                     } else if (detail === 'SIGNATURE_SESSION_EXPIRED') {
                         goToStep2('La sesión expiró. Solicita un nuevo código para continuar.');
                         btnVerify.disabled = false;
-                        btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                        btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                         return;
                     }
 
@@ -964,7 +965,7 @@
                     errorDiv.textContent = 'No fue posible completar el proceso. Contacta a administración antes de volver a intentar.';
                     errorDiv.classList.remove('hidden');
                     btnVerify.disabled = false;
-                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                    btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
                 }
             } catch (err) {
                 if (err.message === 'TIMEOUT') {
@@ -973,7 +974,7 @@
                     alert('Error de conexión');
                 }
                 btnVerify.disabled = false;
-                btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar Orden de Visita Definitivamente';
+                btnVerify.innerHTML = '<i class="fa-solid fa-file-signature mr-2"></i> Firmar orden de visita';
             }
         });
     </script>

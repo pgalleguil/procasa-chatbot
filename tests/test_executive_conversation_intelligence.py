@@ -548,3 +548,24 @@ def test_temporary_rejection_not_overridden_by_stale_property_decline():
     customer = turn("customer", "Hola, por el momento no", "reply")
     result = commercial_funnel_snapshot([turn("human_agent", "Hola", "hello"), customer], [], [], {"intent": "PROPERTY_DECLINED"})
     assert result["commercial_situation"] == "CONTACTO_RECHAZADO"
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Me interesa visitar la casa", "ASK_VISIT"),
+    ("Me interesa visitarla", "ASK_VISIT"),
+    ("Me interesa coordinar una visita", "ASK_VISIT"),
+    ("Me interesa", "INTERESTED"),
+    ("No me interesa visitar la casa", "NO_SIGNAL"),
+])
+def test_visit_interest_explicit_vs_generic(message, expected):
+    assert rule_intent(message) == expected
+
+
+def test_model_generic_interest_does_not_override_explicit_visit_rule():
+    result = classify_hybrid([turn("customer", "Me interesa visitar la casa")],
+        llm_enabled=True,
+        propose=lambda *_: {"intent": "INTERESTED", "confidence": .98,
+                            "needs_review": False, "search": {}},
+        verify=lambda *_: {"supported": True})
+    assert result["intent"] == "ASK_VISIT"
+    assert result["latest_important_request"]["intent"] == "ASK_VISIT"

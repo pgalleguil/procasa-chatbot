@@ -1,0 +1,50 @@
+.yapo-classification-indicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+    padding: 0.24rem 0.58rem;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
+}
+
+.yapo-classification-indicator--owner-safe {
+    color: #fff;
+    background: #15803d;
+    border-color: #166534;
+}
+
+.yapo-classification-indicator--owner-probable {
+    color: #14532d;
+    background: #86efac;
+    border-color: #4ade80;
+}
+
+.yapo-classification-indicator--uncertain {
+    color: #422006;
+    background: #facc15;
+    border-color: #eab308;
+}
+
+.yapo-classification-indicator--broker-probable {
+    color: #431407;
+    background: #f97316;
+    border-color: #ea580c;
+}
+
+.yapo-classification-indicator--broker-safe {
+    color: #fff;
+    background: #dc2626;
+    border-color: #b91c1c;
+}
+
+.yapo-classification-indicator--unclassified {
+    color: #f8fafc;
+    background: #475569;
+    border-color: #64748b;
+}

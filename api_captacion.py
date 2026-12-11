@@ -177,6 +177,7 @@ def normalize_captacion_document(doc):
         "classification_state": classification_state,
         "classification_source": classification.get("decision_source") or classification.get("source") or "",
         "classification_evidence": classification.get("evidence") or classification.get("reason") or "",
+        "yapo_classification_indicator": build_yapo_classification_indicator(doc),
         "origen": origen,
         "portal_label": portal_label,
         "gestion": gestion,
@@ -217,6 +218,112 @@ def format_captacion_classification_label(value):
     }
     state = str(value or "").strip().upper()
     return labels.get(state, "Sin información")
+
+
+_YAPO_CLASSIFICATION_STATE_ALIASES = {
+    "OWNER_CONFIRMED": "DUEÑO_SEGURO",
+    "OWNER_PROBABLE": "DUEÑO_PROBABLE",
+    "BROKER_CONFIRMED": "CORREDOR_SEGURO",
+    "BROKER_PROBABLE": "CORREDOR_PROBABLE",
+    "UNCERTAIN": "INCIERTO",
+    "INCONCLUSIVE": "INCIERTO",
+    "CORREDOR_CONFIRMED": "CORREDOR_SEGURO",
+}
+_YAPO_CLASSIFICATION_INDICATOR_CLASSES = {
+    "DUEÑO_SEGURO": "yapo-classification-indicator--owner-safe",
+    "DUEÑO_PROBABLE": "yapo-classification-indicator--owner-probable",
+    "INCIERTO": "yapo-classification-indicator--uncertain",
+    "CORREDOR_PROBABLE": "yapo-classification-indicator--broker-probable",
+    "CORREDOR_SEGURO": "yapo-classification-indicator--broker-safe",
+}
+_EMPTY_CLASSIFICATION_STATES = {"", "N/A", "S/I", "NO DISPONIBLE", "NULL", "NONE"}
+
+
+def _classification_state_for_indicator(value):
+    state = str(value or "").strip().upper().replace("DUENO", "DUEÑO")
+    state = re.sub(r"[\s-]+", "_", state)
+    return _YAPO_CLASSIFICATION_STATE_ALIASES.get(state, state)
+
+
+def build_yapo_classification_indicator(document):
+    """Return display-only YAPO classification data without changing eligibility.
+
+    The effective CRM classification is authoritative. The batch decision is
+    used only as a fallback when the effective field is absent and is exposed
+    as a comparison when both are present. Cohort/quality checks remain in
+    ``captacion_visibility`` and are intentionally not consulted here.
+    """
+    document = document if isinstance(document, dict) else {}
+    origin = str(document.get("origen") or document.get("source_portal") or "").strip().casefold()
+    visible = origin in {"yapo", "yapo.cl", "www.yapo.cl"}
+    if not visible:
+        return {"visible": False, "state": "", "label": "", "css_class": "", "title": ""}
+
+    classification = document.get("classification") if isinstance(document.get("classification"), dict) else {}
+    batch_classification = (
+        document.get("yapo_batch_classification")
+        if isinstance(document.get("yapo_batch_classification"), dict) else {}
+    )
+    details = document.get("details") if isinstance(document.get("details"), dict) else {}
+
+    effective_state = ""
+    effective_values = (
+        classification.get("final_state"),
+        classification.get("final"),
+        classification.get("canonical_final"),
+        classification.get("state"),
+        document.get("classification_state"),
+        details.get("classification_state"),
+    )
+    for value in effective_values:
+        state = _classification_state_for_indicator(value)
+        if state not in _EMPTY_CLASSIFICATION_STATES:
+            effective_state = state
+            break
+
+    batch_state = _classification_state_for_indicator(batch_classification.get("state"))
+    if batch_state in _EMPTY_CLASSIFICATION_STATES:
+        batch_state = ""
+    state = effective_state or batch_state
+    conflict = bool(effective_state and batch_state and effective_state != batch_state)
+    label = (
+        format_captacion_classification_label(state)
+        if state in _YAPO_CLASSIFICATION_INDICATOR_CLASSES
+        else (state.replace("_", " ").title() if state else "Sin clasificación")
+    )
+    comparison_label = ""
+    if conflict:
+        comparison_label = f"Lote YAPO: {batch_state}"
+    elif not effective_state and batch_state:
+        comparison_label = "Fuente: clasificación del lote YAPO"
+
+    if effective_state and batch_state:
+        comparison = (
+            f"coincide con yapo_batch_classification ({batch_state})"
+            if not conflict else
+            f"difiere de yapo_batch_classification ({batch_state}); se muestra la clasificación efectiva"
+        )
+        title = f"Clasificación efectiva: {effective_state}; {comparison}."
+    elif effective_state:
+        title = f"Clasificación efectiva: {effective_state}."
+    elif batch_state:
+        title = f"Clasificación efectiva no informada; clasificación del lote YAPO: {batch_state}."
+    else:
+        title = "No hay una clasificación almacenada para mostrar."
+
+    return {
+        "visible": True,
+        "state": state,
+        "effective_state": effective_state,
+        "batch_state": batch_state,
+        "label": label,
+        "css_class": _YAPO_CLASSIFICATION_INDICATOR_CLASSES.get(
+            state, "yapo-classification-indicator--unclassified",
+        ),
+        "conflict": conflict,
+        "comparison_label": comparison_label,
+        "title": title,
+    }
 
 
 def normalize_captacion_property_type(value):
@@ -1075,7 +1182,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "gestion.intent_count": 1,
         "gestion.fecha_ultima_gestion": 1,
         "classification.state": 1,
+        "classification.final": 1,
         "classification.final_state": 1,
+        "classification.canonical_final": 1,
         "classification.owner_probability": 1,
         "classification.owner_probability_signals": 1,
         "classification.owner_probability_heuristic_score": 1,
@@ -1083,6 +1192,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "classification.owner_probability_heuristic_kind": 1,
         "classification.owner_probability_heuristic_calibrated": 1,
         "batch_id": 1,
+        "classification_state": 1,
+        "details.classification_state": 1,
+        "yapo_batch_classification.state": 1,
         "yapo_ingestion.source_batch_id": 1,
         "availability_status": 1,
         "html_validation_status": 1,
@@ -1228,6 +1340,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "owner_probability_sort": norm["owner_probability_sort"],
             "owner_probability_title": norm["owner_probability_title"],
             "classification_state_label": format_captacion_classification_label(norm["classification_state"]),
+            "yapo_classification_indicator": norm["yapo_classification_indicator"],
             "availability_display": availability_display,
             "is_new_yapo_cohort": is_new_yapo,
             "uf_m2": uf_m2_val,

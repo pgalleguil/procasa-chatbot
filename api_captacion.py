@@ -178,6 +178,7 @@ def normalize_captacion_document(doc):
         "classification_source": classification.get("decision_source") or classification.get("source") or "",
         "classification_evidence": classification.get("evidence") or classification.get("reason") or "",
         "yapo_classification_indicator": build_yapo_classification_indicator(doc),
+        "extraction_generation": captacion_extraction_generation(doc),
         "origen": origen,
         "portal_label": portal_label,
         "gestion": gestion,
@@ -243,6 +244,35 @@ def _classification_state_for_indicator(value):
     state = str(value or "").strip().upper().replace("DUENO", "DUEÑO")
     state = re.sub(r"[\s-]+", "_", state)
     return _YAPO_CLASSIFICATION_STATE_ALIASES.get(state, state)
+
+
+# Presentation provenance, independent of commercial visibility and eligibility.
+# Register a portal's next methodology here only when its persisted contract is known.
+_CURRENT_EXTRACTION_VERSIONS = {
+    "yapo": ("yapo-operational-v18.1-distinct-property-identity",),
+}
+_CURRENT_EXTRACTION_STATES = ("CLASSIFIED", "AD_REMOVED")
+
+
+def captacion_new_extraction_query():
+    return {
+        "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
+        "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
+        "processing_state": {"$in": list(_CURRENT_EXTRACTION_STATES)},
+    }
+
+
+def captacion_extraction_generation(document):
+    origin = str(document.get("origen") or "").lower()
+    if origin == "yapo.cl":
+        origin = "yapo"
+    batch = document.get("yapo_batch_classification")
+    version = batch.get("classifier_version") if isinstance(batch, dict) else None
+    current = (
+        version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ())
+        and document.get("processing_state") in _CURRENT_EXTRACTION_STATES
+    )
+    return "nueva" if current else "anterior"
 
 
 def build_yapo_classification_indicator(document):
@@ -768,7 +798,7 @@ def resolve_operacion(details: dict) -> str:
     return "VENTA"
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False):
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -1047,6 +1077,11 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
 
     if portal_filter in available_portal_values:
         query["origen"] = portal_filter
+
+    if extraction_filter == "nueva":
+        add_condition(captacion_new_extraction_query())
+    elif extraction_filter == "anterior":
+        add_condition({"$nor": [captacion_new_extraction_query()]})
     
     # El listado no se cachea: sus estados cambian desde la vista de detalle
     # y debe reflejar la actualización inmediatamente al volver a la tabla.
@@ -1197,6 +1232,8 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "classification_state": 1,
         "details.classification_state": 1,
         "yapo_batch_classification.state": 1,
+        "yapo_batch_classification.classifier_version": 1,
+        "processing_state": 1,
         "yapo_ingestion.source_batch_id": 1,
         "availability_status": 1,
         "html_validation_status": 1,
@@ -1343,6 +1380,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "owner_probability_title": norm["owner_probability_title"],
             "classification_state_label": format_captacion_classification_label(norm["classification_state"]),
             "yapo_classification_indicator": norm["yapo_classification_indicator"],
+            "extraction_generation": norm["extraction_generation"],
             "availability_display": availability_display,
             "is_new_yapo_cohort": is_new_yapo,
             "uf_m2": uf_m2_val,

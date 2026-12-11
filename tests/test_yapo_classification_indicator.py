@@ -185,3 +185,34 @@ def test_list_hides_missing_yapo_probability_but_keeps_a_valid_zero_value():
         "availability_display": "",
     })
     assert "0%" in rendered_zero
+
+
+
+def test_extraction_generation_is_provenance_not_capture_date():
+    from api_captacion import captacion_extraction_generation, captacion_new_extraction_query
+    version = "yapo-operational-v18.1-distinct-property-identity"
+    current = {"origen": "yapo", "processing_state": "CLASSIFIED",
+               "yapo_batch_classification": {"classifier_version": version}}
+    assert captacion_extraction_generation(current) == "nueva"
+    assert captacion_extraction_generation({**current, "origen": "toctoc"}) == "anterior"
+    assert captacion_extraction_generation({**current, "processing_state": "DISCOVERED_PENDING"}) == "anterior"
+    assert captacion_extraction_generation({"origen": "yapo", "created_at": "2026-12-11"}) == "anterior"
+    assert captacion_extraction_generation({**current, "yapo_batch_classification": {"classifier_version": "yapo-operational-v18-distinct-property-activity"}}) == "anterior"
+    selector = captacion_new_extraction_query()
+    assert selector["yapo_batch_classification.classifier_version"]["$in"] == [version]
+    assert "CLASSIFIED" in selector["processing_state"]["$in"]
+    import re
+    assert re.fullmatch(selector["origen"]["$regex"], "YAPO.CL", re.I)
+    assert not re.fullmatch(selector["origen"]["$regex"], "YAPOXCL", re.I)
+
+
+def test_extraction_indicator_and_filter_render():
+    source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    Environment().from_string(source)
+    start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
+    end = source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(source[start:end])
+    assert "Nueva extracción" in template.render(item={"portal_label": "Yapo", "extraction_generation": "nueva"})
+    assert "Extracción anterior" in template.render(item={"portal_label": "Toctoc", "extraction_generation": "anterior"})
+    assert 'name="extraccion"' in source
+    assert 'data-filter-param="extraccion"' in source

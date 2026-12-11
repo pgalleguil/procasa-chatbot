@@ -142,3 +142,68 @@ def test_fallback_rejects_uncertain_attempt(monkeypatch):
     with pytest.raises(wa.Blocked, match="contingencia_no_autorizada"):
         wa.manual_fallback(db, owner, doc["_id"], "mensaje", "request-1")
     db[wa.DISPATCHES].update_one.assert_not_called()
+
+
+def test_initial_echo_at_whole_second_requires_matching_dispatch(monkeypatch):
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    owner = str(ObjectId())
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
+    phone = "+56912345678"
+    session = {"session_id": "123", "user_id": owner}
+    linked_at = (datetime.now(timezone.utc) - timedelta(seconds=5)).replace(microsecond=500000)
+    row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1", "linked_at": linked_at}
+    db = {wa.THREADS: MagicMock(), wa.MESSAGES: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    from chatbot import executive_pilot_webhook as parser
+    event = {"timestamp": linked_at.replace(microsecond=0).isoformat(),
+             "timestamp_source": "provider", "provider_message_id": "first-echo",
+             "from_me": True, "content": "Mensaje inicial"}
+    monkeypatch.setattr(parser, "_parse_message", lambda *_: event)
+    db[wa.DISPATCHES].find_one.return_value = None
+    assert wa.capture_signed(db, session, phone, {}) is None
+    db[wa.DISPATCHES].find_one.return_value = {"_id": "dispatch"}
+    assert wa.capture_signed(db, session, phone, {}) == "captacion_stored"
+    event["from_me"] = False
+    assert wa.capture_signed(db, session, phone, {}) is None
+
+
+@pytest.mark.parametrize("status,expected,provider_calls", [
+    ("disconnected", "manual_fallback", 0),
+    ("unavailable", "retry", 0),
+    ("connected", "accepted", 1),
+])
+def test_send_channel_decision(monkeypatch, status, expected, provider_calls):
+    from chatbot import crm_executive_outbound as outgoing, crm_executive_outbound_api as api
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_SEND_ENABLED", "1")
+    owner = str(ObjectId())
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
+    phone = "+56912345678"
+    user = {"telefono": "56999999999"}
+    session = {"session_id": "123", "user_id": owner, "token": "fake-token"}
+    row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1",
+           "linked_at": datetime.now(timezone.utc)}
+    db = {wa.THREADS: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    db[wa.THREADS].update_one.return_value = SimpleNamespace(modified_count=1)
+    db[wa.DISPATCHES].find_one.return_value = None
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: (user, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    monkeypatch.setattr(wa, "link", lambda *_: {"status": "linked"})
+    monkeypatch.setattr(outgoing, "_enabled_session_ids", lambda: {"123"})
+    monkeypatch.setattr(api, "_session_status", lambda *_: status)
+    monkeypatch.setattr(outgoing, "verify_provider_sender_identity", lambda *a, **k: None)
+    monkeypatch.setattr(wa, "_provider_message_id", lambda _: "receipt")
+    response = SimpleNamespace(status_code=200, json=lambda: {"success": True})
+    provider = MagicMock(return_value=response)
+    assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": expected}
+    assert provider.call_count == provider_calls
+    if provider_calls:
+        assert provider.call_args.kwargs["json"]["text"] == "mensaje"
+        assert provider.call_args.kwargs["headers"]["Authorization"] == "Bearer fake-token"

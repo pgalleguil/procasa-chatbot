@@ -28,3 +28,5 @@
   Multi-property contacts, LID-only recovery not already resolved by the shared
   webhook, media, opt-out semantics beyond explicit literal phrases, and
   cross-cycle historical reconciliation require separate review.
+
+- Whole-second initial outgoing echoes require an exact matching commercial dispatch; inbound time gates remain strict. Manual fallback acquires a thread lock while consuming its one-time authorization.

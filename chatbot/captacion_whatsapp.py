@@ -187,8 +187,21 @@ def capture_signed(db, session, phone, payload, lid=None):
         linked = row["linked_at"]
         if linked.tzinfo is None:
             linked = linked.replace(tzinfo=timezone.utc)
-        if stamp.tzinfo is None or stamp < linked or stamp > _now():
+        if stamp.tzinfo is None or stamp > _now():
             return None
+        # WaSender timestamps can have whole-second precision. Permit the
+        # initial outgoing echo in the link's second only if it matches the
+        # explicitly initiated dispatch; never widen the inbound time gate.
+        if stamp < linked:
+            if (not parsed["from_me"] or stamp < linked.replace(microsecond=0)
+                    or not db[DISPATCHES].find_one({
+                        "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
+                        "content_sha256": _hash(parsed["content"]),
+                        "state": {"$in": ["provider_attempt", "accepted", "accepted_without_provider_id",
+                                          "delivery_unknown", "manual_opened"]},
+                        "created_at": {"$gte": linked.replace(microsecond=0)},
+                    }, {"_id": 1})):
+                return None
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
     # Recheck the active link immediately before storing. Deterministic unique
@@ -220,8 +233,8 @@ def history(db, owner_id, property_id):
     row = db[THREADS].find_one({"_id": _thread_key(session, phone)})
     if not _same_thread(row, doc, session, phone):
         return {"enabled": True, "linked": False, "can_send": False, "messages": []}
-    # No new index required: per-thread timestamp ordering is installed as a
-    # release prerequisite. Never return raw provider payloads or credentials.
+    # Per-thread timestamp ordering is installed as a release prerequisite.
+    # Never return raw provider payloads or credentials.
     rows = list(db[MESSAGES].find({"thread_id": row["_id"], "property_id": doc["_id"],
                                  "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)},
                                  {"_id": 0, "timestamp": 1, "from_me": 1, "content": 1})
@@ -351,11 +364,27 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
         raise Blocked("contingencia_no_autorizada")
     if _session_status(session) not in _DISCONNECTED_STATES:
         return {"status": "retry"}
-    consumed = db[DISPATCHES].update_one({"_id": attempt["_id"], "state": "manual_fallback"},
-                                       {"$set": {"state": "manual_opened", "manual_opened_at": _now()}})
-    if consumed.modified_count != 1:
-        raise Blocked("contingencia_ya_utilizada")
-    return {"status": "manual_opened", "url": "https://wa.me/" + phone.lstrip("+") + "?" + urlencode({"text": message})}
+    # Prevent another API send from overlapping the authorization of this
+    # manual composer; a single grant is consumed atomically.
+    lock = "manual_" + attempt["_id"]
+    reserved = db[THREADS].update_one({
+        "_id": key, "active": True, "assignment_cycle_id": _assignment_cycle(doc),
+        "opt_out": {"$ne": True}, "send_lock": {"$exists": False},
+    }, {"$set": {"send_lock": lock}})
+    if reserved.modified_count != 1:
+        raise Blocked("contingencia_no_autorizada")
+    try:
+        current_doc, current_phone = _property(db, property_id, owner_id)
+        if (current_phone != phone or not _same_thread(row, current_doc, session, phone)
+                or _conflict(db, session, phone)):
+            raise Blocked("contingencia_no_autorizada")
+        consumed = db[DISPATCHES].update_one({"_id": attempt["_id"], "state": "manual_fallback"},
+                                           {"$set": {"state": "manual_opened", "manual_opened_at": _now()}})
+        if consumed.modified_count != 1:
+            raise Blocked("contingencia_ya_utilizada")
+        return {"status": "manual_opened", "url": "https://wa.me/" + phone.lstrip("+") + "?" + urlencode({"text": message})}
+    finally:
+        db[THREADS].update_one({"_id": key, "send_lock": lock}, {"$unset": {"send_lock": ""}})
 
 
 def ensure_indexes(db):

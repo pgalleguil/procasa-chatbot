@@ -186,3 +186,17 @@ listener();
 assert.equal(viewer.parentNode, mobile);
 """
     subprocess.run([node, "-e", harness + placement + assertions], check=True)
+
+
+def test_visita_progress_has_one_label_and_retains_timezone():
+    from pathlib import Path
+
+    page = (Path(__file__).parents[1] / "templates" / "visita_view.html").read_text("utf-8")
+    assert 'id="progress-label"' in page
+    assert 'progress-fraction' not in page
+    assert "Paso 1 de 3 — Revisión" in page
+    assert "Paso 2 de 3 — Identificación" in page
+    assert "Paso 3 de 3 — Firma" in page
+    assert "timeZone: 'America/Santiago'" in page
+    assert "(hora de Santiago)" in page
+    assert 'src="/static/logo.png?v=1.0.1"' in page

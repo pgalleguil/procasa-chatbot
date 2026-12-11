@@ -124,7 +124,10 @@ def signature_otp_message(otp):
 
 def signature_completion_message(*, email_sent=False):
     """A completed signature is not a confirmed appointment or email delivery."""
-    message = "Muchas gracias. Su Orden de Visita ha sido firmada correctamente.\n\n"
+    message = (
+        "Gracias. Su Orden de Visita quedó firmada electrónicamente y registrada "
+        "conforme a la Ley N° 19.799.\n\n"
+    )
     if email_sent:
         message += "Ya se envió una copia del documento firmado a su correo registrado.\n\n"
-    return message + "Si tiene alguna consulta, quedo a su disposición."
+    return message + "Seguimos con la coordinación de su visita."

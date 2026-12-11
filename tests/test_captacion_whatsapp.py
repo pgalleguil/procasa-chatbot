@@ -23,9 +23,9 @@ def test_phone_mismatch_fails_closed():
 
 
 def test_same_thread_is_exact():
-    doc = {"_id": ObjectId()}
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
     session = {"session_id": "123", "user_id": "owner"}
-    row = {"property_id": doc["_id"], "executive_id": "owner", "session_id": "123", "phone": "+56912345678"}
+    row = {"property_id": doc["_id"], "executive_id": "owner", "session_id": "123", "phone": "+56912345678", "assignment_cycle_id": "cycle-1"}
     assert wa._same_thread(row, doc, session, row["phone"])
     assert not wa._same_thread(row, {"_id": ObjectId()}, session, row["phone"])
     assert not wa._same_thread(row, doc, {**session, "user_id": "other"}, row["phone"])
@@ -34,11 +34,11 @@ def test_same_thread_is_exact():
 def test_signed_capture_requires_active_link_and_deduplicates(monkeypatch):
     monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
     owner = str(ObjectId())
-    doc = {"_id": ObjectId()}
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
     phone = "+56912345678"
     session = {"session_id": "123", "user_id": owner}
     row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
-           "executive_id": owner, "session_id": "123", "linked_at": datetime.now(timezone.utc) - timedelta(minutes=1)}
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1", "linked_at": datetime.now(timezone.utc) - timedelta(minutes=1)}
     db = {wa.THREADS: MagicMock(), wa.MESSAGES: MagicMock()}
     db[wa.THREADS].find_one.return_value = None
     assert wa.capture_signed(db, session, phone, {}) is None
@@ -68,3 +68,48 @@ def test_send_disabled_never_calls_provider(monkeypatch):
     with pytest.raises(wa.Blocked):
         wa.send({}, "owner", "prop", "hello", "request-1", post=provider)
     provider.assert_not_called()
+
+
+def test_reassignment_cycle_rejects_old_thread():
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "new-cycle"}}
+    session = {"session_id": "123", "user_id": "owner"}
+    row = {"property_id": doc["_id"], "executive_id": "owner", "session_id": "123",
+           "phone": "+56912345678", "assignment_cycle_id": "old-cycle"}
+    assert not wa._same_thread(row, doc, session, row["phone"])
+
+
+def test_supervisor_history_never_enables_send(monkeypatch):
+    owner = str(ObjectId())
+    monkeypatch.setattr(wa, "_lookup_property", lambda *_: {"gestion": {"ejecutivo_id": owner}})
+    monkeypatch.setattr(wa, "history", lambda *_: {"enabled": True, "can_send": True, "messages": []})
+    result = wa.supervisor_history({}, "property")
+    assert result["read_only"] and not result["can_send"]
+
+
+def test_send_uncertainty_locks_and_never_retries(monkeypatch):
+    from chatbot import crm_executive_outbound as outgoing
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_SEND_ENABLED", "1")
+    owner = str(ObjectId())
+    doc = {"_id": ObjectId(), "gestion": {"assignment_cycle_id": "cycle-1"}}
+    phone = "+56912345678"
+    user = {"telefono": "56999999999"}
+    session = {"session_id": "123", "user_id": owner, "token": "fake-token"}
+    row = {"_id": wa._thread_key(session, phone), "property_id": doc["_id"], "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle-1",
+           "linked_at": datetime.now(timezone.utc)}
+    db = {wa.THREADS: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    db[wa.THREADS].update_one.return_value = SimpleNamespace(modified_count=1)
+    db[wa.DISPATCHES].find_one.return_value = None
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: (user, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    monkeypatch.setattr(outgoing, "_enabled_session_ids", lambda: {"123"})
+    monkeypatch.setattr(outgoing, "verify_provider_sender_identity", lambda *a, **k: None)
+    provider = MagicMock(side_effect=TimeoutError)
+    assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": "delivery_unknown"}
+    assert db[wa.THREADS].update_one.call_count == 1
+    db[wa.DISPATCHES].find_one.return_value = {"state": "delivery_unknown"}
+    assert wa.send(db, owner, doc["_id"], "mensaje", "request-1", post=provider) == {"status": "delivery_unknown"}
+    assert provider.call_count == 1

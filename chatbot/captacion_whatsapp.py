@@ -58,9 +58,7 @@ def _phone(doc):
     return phones.pop()
 
 
-def _property(db, property_id, owner_id, *, active=True):
-    if not ObjectId.is_valid(str(owner_id)):
-        raise Blocked("ejecutivo_no_autorizado")
+def _lookup_property(db, property_id):
     ids = [str(property_id)]
     if ObjectId.is_valid(str(property_id)):
         ids.append(ObjectId(str(property_id)))
@@ -68,10 +66,23 @@ def _property(db, property_id, owner_id, *, active=True):
     rows = list(collection.find({"_id": {"$in": ids}}).limit(2))
     if len(rows) != 1:
         raise Blocked("captacion_no_disponible")
-    doc = rows[0]
+    return rows[0]
+
+
+def _assignment_cycle(doc):
+    return str((doc.get("gestion") or {}).get("assignment_cycle_id") or "")
+
+
+def _property(db, property_id, owner_id, *, active=True):
+    if not ObjectId.is_valid(str(owner_id)):
+        raise Blocked("ejecutivo_no_autorizado")
+    doc = _lookup_property(db, property_id)
+    collection = Config.get_captacion_collection(db)
     gestion = doc.get("gestion") or {}
     if str(gestion.get("ejecutivo_id") or "") != str(owner_id):
         raise Blocked("captacion_no_asignada")
+    if not _assignment_cycle(doc):
+        raise Blocked("ciclo_asignacion_no_verificado")
     if active:
         state = (doc.get("classification") or {}).get("final_state") or (doc.get("classification") or {}).get("state") or doc.get("classification_state") or (doc.get("details") or {}).get("classification_state")
         if (state not in VISIBLE_CLASSIFICATION_STATES or gestion.get("known_broker_auto_match")
@@ -113,7 +124,9 @@ def _thread_key(session, phone):
 def _same_thread(row, doc, session, phone):
     return bool(row and row.get("property_id") == doc["_id"] and
                 row.get("executive_id") == session["user_id"] and row.get("phone") == phone
-                and row.get("session_id") == str(session["session_id"]))
+                and row.get("session_id") == str(session["session_id"])
+                and bool(_assignment_cycle(doc))
+                and row.get("assignment_cycle_id") == _assignment_cycle(doc))
 
 
 def link(db, owner_id, property_id):
@@ -124,6 +137,7 @@ def link(db, owner_id, property_id):
     key = _thread_key(session, phone)
     row = {"_id": key, "property_id": doc["_id"], "executive_id": str(owner_id),
            "session_id": str(session["session_id"]), "phone": phone, "active": True,
+           "assignment_cycle_id": _assignment_cycle(doc),
            "linked_at": _now()}
     try:
         db[THREADS].insert_one(row)
@@ -142,7 +156,8 @@ def unlink(db, owner_id, property_id):
     _, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id, active=False)
     db[THREADS].update_one({"_id": _thread_key(session, phone), "property_id": doc["_id"],
-                            "executive_id": str(owner_id)}, {"$set": {"active": False}})
+                            "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)},
+                           {"$set": {"active": False}})
     return {"status": "unlinked"}
 
 
@@ -178,10 +193,17 @@ def capture_signed(db, session, phone, payload, lid=None):
         return None
     # Recheck the active link immediately before storing. Deterministic unique
     # _id deduplicates provider retries without growing the property document.
+    try:
+        latest, latest_phone = _property(db, row["property_id"], session["user_id"])
+        if latest_phone != phone or not _same_thread(row, latest, session, phone):
+            return None
+    except Blocked:
+        return None
     if not db[THREADS].find_one({"_id": row["_id"], "active": True, "linked_at": row["linked_at"]}):
         return None
     message = {"_id": _hash(session["session_id"], parsed["provider_message_id"]),
                "thread_id": row["_id"], "property_id": doc["_id"], "executive_id": session["user_id"],
+               "assignment_cycle_id": _assignment_cycle(doc),
                "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"]}
     try:
         db[MESSAGES].insert_one(message)
@@ -201,7 +223,7 @@ def history(db, owner_id, property_id):
     # No new index required: per-thread timestamp ordering is installed as a
     # release prerequisite. Never return raw provider payloads or credentials.
     rows = list(db[MESSAGES].find({"thread_id": row["_id"], "property_id": doc["_id"],
-                                 "executive_id": str(owner_id)},
+                                 "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)},
                                  {"_id": 0, "timestamp": 1, "from_me": 1, "content": 1})
                 .sort("timestamp", -1).limit(100))
     from .crm_executive_outbound import _enabled_session_ids
@@ -211,6 +233,13 @@ def history(db, owner_id, property_id):
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
             "messages": [{"timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
                           "content": m["content"]} for m in reversed(rows)]}
+
+
+def supervisor_history(db, property_id):
+    doc = _lookup_property(db, property_id)
+    owner = str((doc.get("gestion") or {}).get("ejecutivo_id") or "")
+    result = history(db, owner, property_id)
+    return {**result, "can_send": False, "read_only": True}
 
 
 def send(db, owner_id, property_id, message, request_id, *, post=None):
@@ -252,6 +281,7 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
         current_user, current_session = _session_for_user(db, owner_id)
         fresh_doc, fresh_phone = _property(db, property_id, owner_id)
         if (fresh_phone != phone or fresh_doc["_id"] != doc["_id"]
+                or _assignment_cycle(fresh_doc) != _assignment_cycle(doc)
                 or current_session["session_id"] != session["session_id"]
                 or current_session["token"] != session["token"]
                 or current_user.get("telefono") != user.get("telefono")

@@ -2684,11 +2684,12 @@
                                 list.append(bubble);
                             }
                             list.scrollTop = list.scrollHeight;
-                            link.hidden = !!data.linked || !!data.opt_out;
-                            unlink.hidden = !data.linked;
+                            link.hidden = !!data.read_only || !!data.linked || !!data.opt_out;
+                            unlink.hidden = !!data.read_only || !data.linked;
                             canSend = !!data.can_send;
                             send.hidden = !canSend;
-                            status.textContent = data.opt_out ? 'Contacto solicitó detener mensajes.' :
+                            status.textContent = data.read_only ? 'Vista de supervisión (solo lectura).' :
+                                data.opt_out ? 'Contacto solicitó detener mensajes.' :
                                 data.send_locked ? 'Envío pendiente de verificación; no reenviar.' :
                                 data.linked ? 'Captura activa desde la vinculación. Últimos 100 mensajes de texto.' :
                                 'Vincule únicamente si este contacto corresponde a una conversación comercial de esta captación.';
@@ -2732,10 +2733,20 @@
                     }
                     modal.addEventListener('shown.bs.modal', load);
                     document.getElementById('capWaRefresh').addEventListener('click', load);
-                    link.addEventListener('click', () => action({action: 'link'}));
+                    link.addEventListener('click', () => {
+                        if ((document.getElementById('wa-telefono')?.value || '').trim() !== lastSavedPhone) {
+                            status.textContent = 'Guarde el teléfono antes de vincular.';
+                            return;
+                        }
+                        action({action: 'link'});
+                    });
                     unlink.addEventListener('click', () => action({action: 'unlink'}));
                     send.addEventListener('click', () => {
                         if (!canSend || phoneLearningLockApplies()) return;
+                        if ((document.getElementById('wa-telefono')?.value || '').trim() !== lastSavedPhone) {
+                            status.textContent = 'Guarde el teléfono antes de enviar.';
+                            return;
+                        }
                         const text = document.getElementById('commMessage').value.trim();
                         if (!text || text.length > 2000) {
                             status.textContent = 'Escriba un mensaje de hasta 2.000 caracteres.';

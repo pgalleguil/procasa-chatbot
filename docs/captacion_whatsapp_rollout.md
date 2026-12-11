@@ -8,7 +8,7 @@
   pending owner visit inquiries, and QA pilot keep precedence. No historical import,
   media, AI, automated follow-up, KPI changes or management credit.
 - Current immutable assignment and consistent contact phone are mandatory.
-  Legacy name-only assignment, lead overlap and second property on the same
+  Legacy name-only assignment, missing assignment cycle, lead overlap and second property on the same
   session/phone are blocked. No cross-property reassignment of historical chats.
 - Enable receive first; use the existing manual WhatsApp path and verify outgoing
   and incoming events. Disable capture through the feature flag or per thread.
@@ -21,7 +21,8 @@
   captacion_whatsapp_dispatches. No write to leads. History limited to 100 recent
   text events, refreshed on modal open or user action; no background polling.
 - Pilot exclusions: history is only visible to the current assigned active agent
-  with the same linked session/phone. Admin read-only cross-agent visibility,
-  multi-property contacts, LID-only recovery not already resolved by the shared
+  with the same linked session/phone and assignment cycle; existing privileged CRM roles
+  have read-only access to the current assignment, not send/link privileges.
+  Multi-property contacts, LID-only recovery not already resolved by the shared
   webhook, media, opt-out semantics beyond explicit literal phrases, and
-  reassignment lifecycle reconciliation require separate review.
+  cross-cycle historical reconciliation require separate review.

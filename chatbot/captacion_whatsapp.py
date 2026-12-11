@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import os
 import re
+import logging
+
+logger = logging.getLogger(__name__)
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
@@ -218,9 +221,27 @@ def capture_signed(db, session, phone, payload, lid=None):
                "thread_id": row["_id"], "property_id": doc["_id"], "executive_id": session["user_id"],
                "assignment_cycle_id": _assignment_cycle(doc),
                "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"]}
+    duplicate = False
     try:
         db[MESSAGES].insert_one(message)
     except DuplicateKeyError:
+        duplicate = True
+    if parsed["from_me"]:
+        # A signed outgoing echo may confirm a manual Web send or repair an
+        # accepted API dispatch whose management projection failed.
+        from datetime import timedelta
+        candidates = list(db[DISPATCHES].find({
+            "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
+            "content_sha256": _hash(parsed["content"]),
+            "state": {"$in": ["accepted", "manual_opened", "accepted_without_provider_id", "delivery_unknown"]},
+            "created_at": {"$gte": stamp - timedelta(minutes=30), "$lte": stamp + timedelta(seconds=1)},
+        }).limit(2))
+        if len(candidates) == 1:
+            attempt = candidates[0]
+            if attempt.get("state") != "accepted" or not attempt.get("management_registered"):
+                _register_management(db, session["user_id"], doc["_id"], attempt["_id"],
+                                     _assignment_cycle(doc), attempt.get("result_at") or stamp)
+    if duplicate:
         return "captacion_duplicate"
     if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
         db[THREADS].update_one({"_id": row["_id"]}, {"$set": {"opt_out": True, "active": False}})
@@ -255,6 +276,27 @@ def supervisor_history(db, property_id):
     return {**result, "can_send": False, "read_only": True}
 
 
+def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occurred_at):
+    """Failure to project a KPI never changes a provider acceptance into a failed send."""
+    try:
+        from captacion_management import record_confirmed_whatsapp_management
+        doc, _ = _property(db, property_id, owner_id)
+        if _assignment_cycle(doc) != cycle_id:
+            raise Blocked("ciclo_asignacion_modificado")
+        user, _ = _session_for_user(db, owner_id)
+        result = record_confirmed_whatsapp_management(
+            db, property_doc=doc, actor_user=user, dispatch_id=dispatch_id,
+            cycle_id=cycle_id, occurred_at=occurred_at,
+        )
+        db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {
+            "management_registered": True, "management_credited": bool(result["credited"]),
+        }})
+        return result
+    except Exception:
+        logger.exception("CAPTACION_WA_MANAGEMENT_REGISTRATION_FAILED dispatch=%s", dispatch_id)
+        return {"registered": False, "credited": False}
+
+
 def send(db, owner_id, property_id, message, request_id, *, post=None):
     from .crm_executive_outbound import (_enabled_session_ids, verify_provider_sender_identity,
                                         OutboundBlocked, _provider_rejection_reason)
@@ -280,6 +322,13 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
     if existing:
         if existing.get("content_sha256") != _hash(message):
             raise Blocked("solicitud_invalida")
+        if existing.get("state") == "accepted":
+            result = ({"registered": True, "credited": bool(existing.get("management_credited"))}
+                      if existing.get("management_registered") else
+                      _register_management(db, owner_id, doc["_id"], dispatch_id, _assignment_cycle(doc),
+                                           existing.get("result_at") or existing["created_at"]))
+            return {"status": "accepted", "management_registered": result["registered"],
+                    "management_credited": result["credited"]}
         return {"status": existing.get("state", "delivery_unknown")}
     try:
         recipient = normalize_whatsapp_recipient(phone)
@@ -333,12 +382,16 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
         state = "blocked"
     except Exception:
         state = "delivery_unknown"
+    result_at = _now()
     db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {"state": state, "provider_message_id": pid,
-                                                              "result_at": _now()}})
+                                                              "result_at": result_at}})
     if state in ("accepted", "rejected", "blocked", "retry", "manual_fallback", "recipient_not_registered"):
         db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
-    # Only a signed echo enters history (one source of truth). Acceptance is
-    # not a delivery/read receipt. Never retry automatically.
+    # Acceptance confirms an attempted management, not delivery/read/contact.
+    if state == "accepted":
+        result = _register_management(db, owner_id, doc["_id"], dispatch_id, _assignment_cycle(doc), result_at)
+        return {"status": state, "management_registered": result["registered"],
+                "management_credited": result["credited"]}
     return {"status": state}
 
 
@@ -389,3 +442,4 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
 
 def ensure_indexes(db):
     db[MESSAGES].create_index([("thread_id", 1), ("timestamp", -1)], name="captacion_wa_thread_time")
+    db[DISPATCHES].create_index([("thread_id", 1), ("content_sha256", 1), ("created_at", -1)], name="captacion_wa_dispatch_match")

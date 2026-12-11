@@ -6,6 +6,7 @@ Do not infer identity from agent text or an ambiguous third-party reference.
 import re
 
 from .executive_semantics import intent, plain, ambiguous
+from .executive_opportunities import CANCEL_VISIT
 from .visit_automation_evidence import client_reply
 from .visit_automation_policy import client_fields, utc
 
@@ -94,18 +95,20 @@ def visit_context(lead, *, session_id=None, now=None, scope_since=None):
         parsed = client_reply(body, evidence_id=ref, search_id=conversation, now=ts,
                               authenticated=True, requested_fields=requested, schedule_requested=schedule_pending)
         flags = parsed["flags"]
+        terminal = signal in ("OPT_OUT", "PROPERTY_DECLINED", "SEARCH_COMPLETED") or flags.get("contact_allowed") is False
+        cancelled = flags.get("status") == "cancelled" or ("?" not in body and CANCEL_VISIT.fullmatch(t.strip(" ¿?¡!.,:")))
         if signal == "OPT_OUT" or flags.get("contact_allowed") is False:
             result["blocked"] = True
+        if terminal or cancelled:
             result["active"] = False
-        from .executive_opportunities import CANCEL_VISIT
-        if (flags.get("status") == "cancelled" or signal in ("PROPERTY_DECLINED", "SEARCH_COMPLETED")
-                or ("?" not in body and CANCEL_VISIT.fullmatch(t.strip(" ¿?¡!.,:")))):
-            result["active"] = False
+            result.update(closed_at=ts.isoformat(), closed_evidence_id=ref,
+                          closed_reason=signal.lower() if terminal else "explicit_customer_withdrawal")
         if flags.get("data_collection_declined") or flags.get("signature_mode") or flags.get("human_takeover"):
             result["blocked"] = True
         if signal == "ASK_VISIT" and not result["blocked"]:
             if not result["active"]:
                 result["first_evidence_at"] = ts.isoformat()
+                result["first_evidence_id"] = ref
             result.update(active=True, evidence_id=ref, source=scope, evidence_at=ts.isoformat())
         if parsed.get("preference_invalidated"):
             result["schedule_known"] = False

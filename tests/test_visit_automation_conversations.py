@@ -400,3 +400,76 @@ def test_visit_reconciliation_does_not_mix_operations(monkeypatch):
     db.visitas.insert_one({**base, "visita_code": "RENTAL", "property_data": {"operacion": "Arriendo"}})
     assert mod.matching_visit(db, lead, ctx)["code"] == "RENTAL"
     assert mod.lead_operation({"operacion": "A", "prospecto": {"operacion": "venta"}}) is None
+
+
+@pytest.mark.parametrize("terms, expected", [
+    ({"moneda_publicada": "UF", "precio_publicado": 23700,
+      "precio_uf": 23700, "precio_clp": 973249506}, "23.700 UF"),
+    ({"moneda_publicada": "CLP", "precio_publicado_original": 85000000,
+      "precio_uf": 2069.9, "precio_clp": 85000000}, "$85.000.000"),
+    ({"moneda_publicacion": "UF", "precio_publicado": "118,03",
+      "precio_clp": 4846947}, "118,03 UF"),
+    ({"moneda_publicada": "UF", "precio_publicado": 1234.567,
+      "precio_clp": 50000000}, "1.234,567 UF"),
+    ({"moneda_publicada": "CLP", "precio_publicado": 850000,
+      "precio_uf": 20.7}, "$850.000"),
+    ({"precio_uf": 55}, "55 UF"),
+    ({"precio_clp": 750000}, "$750.000"),
+    ({"precio_uf": 175, "precio_clp": 7147838}, ""),
+    ({"moneda_publicada": "UF", "moneda_publicacion": "CLP", "precio_uf": 100}, ""),
+    ({"moneda_publicada": "UF", "precio_publicado": 100, "precio_publicado_original": 200}, ""),
+    ({"revision_precio": {"status": "needs_review"}, "precio_uf": 100}, ""),
+    ({"moneda_publicada": "UF", "precio_clp": 500000}, ""),
+    ({"precio_clp": 0}, ""),
+])
+def test_original_visit_price(terms, expected):
+    from api_visitas import _published_visit_price
+    assert _published_visit_price(terms) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,currency,amount,expected", [
+    ("Venta", "UF", 23700, "23.700 UF"),
+    ("Venta", "CLP", 85000000, "$85.000.000"),
+    ("Arriendo", "UF", 118.03, "118,03 UF"),
+    ("Arriendo", "CLP", 850000, "$850.000"),
+])
+async def test_manual_and_automatic_visit_use_same_price(monkeypatch, operation, currency, amount, expected):
+    from unittest.mock import AsyncMock
+    import api_visitas
+    from chatbot import storage
+    terms = {"moneda_publicada": currency, "precio_publicado": amount,
+             "precio_uf": 123, "precio_clp": 12345678}
+    prop = {"codigo": "5544", "ubicacion": {"comuna": "Puente Alto"},
+            "tipo_operacion": {"tipo": "Casa", "venta": operation == "Venta",
+                               "arriendo": operation == "Arriendo",
+                               "precio_" + operation.lower(): terms},
+            "resumen": {"precio_clp": 99999999}}
+    collection = type("Collection", (), {"find_one": AsyncMock(return_value=prop)})()
+    monkeypatch.setattr(storage, "get_async_db", lambda: {api_visitas.PROPERTY_COLLECTION_NAME: collection})
+    for override in (None, operation):
+        result = await api_visitas._enrich_with_property_data(
+            {"property_code": "5544", "precio": "$1"}, operation_override=override)
+        assert result["_property_found"] is True
+        assert result["precio"] == expected
+        assert result["operacion"] == operation
+        assert not result.get("_property_price_error")
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_visit_price_cannot_fall_back_to_client_or_other_operation(monkeypatch):
+    from unittest.mock import AsyncMock
+    import api_visitas
+    from chatbot import storage
+    from fastapi import HTTPException
+    prop = {"codigo": "5544", "tipo_operacion": {"tipo": "Casa", "venta": True,
+            "arriendo": True, "precio_venta": {"precio_uf": 4500},
+            "precio_arriendo": {"precio_uf": 175, "precio_clp": 7147838}}}
+    collection = type("Collection", (), {"find_one": AsyncMock(return_value=prop)})()
+    monkeypatch.setattr(storage, "get_async_db", lambda: {api_visitas.PROPERTY_COLLECTION_NAME: collection})
+    result = await api_visitas._enrich_with_property_data(
+        {"property_code": "5544", "precio": "$1"}, operation_override="Arriendo")
+    assert result["precio"] == ""
+    with pytest.raises(HTTPException) as exc:
+        api_visitas._require_published_visit_price(result)
+    assert exc.value.status_code == 422

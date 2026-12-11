@@ -77,3 +77,24 @@ def test_verification_template_is_fail_closed():
     assert "{% if verification_valid %}" in page
     assert "Integridad documental no confirmada" in page
     assert "contract.status in" not in page
+
+
+def test_visita_review_not_blocked_by_timer_or_scroll():
+    from pathlib import Path
+
+    page = (Path(__file__).parents[1] / "templates" / "visita_view.html").read_text("utf-8")
+    assert "let timeLeft = 35" not in page
+    assert "if (!scrolledToBottom)" not in page
+    assert "const documentAccessible = pdfFullyRendered || externalPdfOpened;" in page
+    assert 'id="open-original-pdf"' in page
+    assert "typeof pdfjsLib === 'undefined'" in page
+    assert "externalPdfOpened = true;" in page
+    assert "checkIntent.disabled = !documentAccessible;" in page
+    assert "checkTitular.disabled = !documentAccessible;" in page
+    assert "checkTitular.checked && checkIntent.checked" in page
+    assert "declaracion_explicita_pdf_externo" in page
+    assert "declaracion_explicita_visor" in page
+    assert "scrolled_to_bottom: scrolledToBottom" in page
+    assert "/request-otp" in page
+    assert "/verify-otp" in page
+    assert "/accept" in page

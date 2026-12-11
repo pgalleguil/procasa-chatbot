@@ -395,10 +395,39 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         turns, prior, llm_enabled=llm_enabled, propose=propose,
     )
     _merge_search_into_summary(db, doc, turns, summary)
+    from .visit_handoff_context import visit_context, matching_visit, lead_operation
+    canonical = db["leads"].find_one({"_id": doc["_id"],
+        "lifecycle.current_assignment_cycle_id": cycle_id,
+        "lifecycle.assigned_to_user_id": doc["lifecycle"]["assigned_to_user_id"]},
+        {"messages": 1, "conversation_id": 1, "lifecycle": 1, "codigo_propiedad": 1,
+         "codigo": 1, "phone": 1, "prospecto": 1, "operacion": 1, "property_resolution_error": 1}) or {}
+    property_code = str(canonical.get("codigo_propiedad") or canonical.get("codigo") or "")
+    operation = lead_operation(canonical)
+    previous_scope = (prior.get("summary") or {}).get("opportunity_scope") or {}
+    scope_since = previous_scope.get("since")
+    if previous_scope.get("property_code") and (
+        previous_scope.get("property_code") != property_code or previous_scope.get("operation") != operation):
+        # Do not reattribute earlier chat to the new property. A fresh,
+        # explicit request after this observed scope transition is required.
+        scope_since = datetime.now(timezone.utc).isoformat()
+    summary["opportunity_scope"] = {"property_code": property_code, "operation": operation, "since": scope_since}
+    context = visit_context(canonical, session_id=session_id, now=datetime.now(timezone.utc), scope_since=scope_since)
+    document = matching_visit(db, canonical, context)
+    if document:
+        context["document"] = document
     ledger, active, open_count = merge_opportunities(
         turns, marker.get("opportunities"), summary,
         cycle_id=cycle_id, session_id=session_id, owner_id=owner,
+        property_code=property_code, operation=operation, scope_since=scope_since,
+        previous_scope=previous_scope,
     )
+    # An issued order is progress, not a completed visit. Preserve its
+    # milestone and prevent the same request from triggering another order.
+    if document:
+        from .executive_opportunities import reconcile_visit_document
+        ledger, active, open_count = reconcile_visit_document(
+            ledger, document, cycle_id=cycle_id, session_id=session_id, owner_id=owner,
+            property_code=property_code, operation=operation)
     doc["_opportunities"] = ledger
     management = summary["executive_management"]
     management["open_opportunities_count"] = open_count
@@ -414,7 +443,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         management["next_step_hint"] = active["next_step_hint"]
     if active and active["status"] == "PENDIENTE_GESTION":
         management["pending_customer_request"] = True
-    if summary.get("followup_search_required"):
+    if summary.get("followup_search_required") and not (active and active.get("intent") in ("GIVE_OFFER", "ASK_VISIT", "ASK_CONTACT")):
         # Do not confuse "last message = gracias" with "buyer is done".
         management["case_type"] = "BUSQUEDA_ACTIVA_ALTERNATIVAS"
         management["next_step_hint"] = (
@@ -437,16 +466,6 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
         summary["funnel"] = snapshot
     # Durable primary intent is projected from the full canonical conversation,
     # independently of the latest executive message classification.
-    from .visit_handoff_context import visit_context, matching_visit
-    canonical = db["leads"].find_one({"_id": doc["_id"],
-        "lifecycle.current_assignment_cycle_id": cycle_id,
-        "lifecycle.assigned_to_user_id": doc["lifecycle"]["assigned_to_user_id"]},
-        {"messages": 1, "conversation_id": 1, "lifecycle": 1, "codigo_propiedad": 1,
-         "codigo": 1, "phone": 1, "prospecto": 1, "operacion": 1, "property_resolution_error": 1}) or {}
-    context = visit_context(canonical, session_id=session_id, now=datetime.now(timezone.utc))
-    document = matching_visit(db, canonical, context)
-    if document:
-        context["document"] = document
     summary["primary_intent"] = (active["intent"] if active and summary.get("intent") not in ("OPT_OUT", "SEARCH_COMPLETED", "PROPERTY_DECLINED") and summary.get("contact_permission") != "OPTED_OUT" else summary.get("intent"))
     summary["visit_context"] = {k: v for k, v in context.items() if k != "values"}
     # Only authenticated, unambiguous customer evidence from an active visit.
@@ -484,7 +503,7 @@ def process_claimed(db, doc: dict, *, llm_enabled: bool = True, propose=None) ->
             snapshot["need_signal"] = "ASK_VISIT"
             snapshot["commercial_situation"] = "VISITA_SOLICITADA"
     outcome = _finish(db, doc, summary=summary, status="ready")
-    if outcome == "ready" and context.get("active") and not document:
+    if outcome == "ready" and context.get("active") and not context.get("blocked") and not context.get("review") and not document:
         try:
             from .commercial_visit_orchestration import open_case
             open_case(db, lead_id=doc["_id"], cycle_id=cycle_id, owner_id=owner,

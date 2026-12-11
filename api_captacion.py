@@ -254,11 +254,28 @@ _CURRENT_EXTRACTION_VERSIONS = {
 _CURRENT_EXTRACTION_STATES = ("CLASSIFIED", "AD_REMOVED")
 
 
+_RECOVERED_EXTRACTION_VERSION = "yapo-operational-v18-distinct-property-activity"
+_RECOVERY_VALIDATION = "local_html_ok_filter_passed_identity_confirmed"
+
+
 def captacion_new_extraction_query():
     return {
         "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
-        "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
-        "processing_state": {"$in": list(_CURRENT_EXTRACTION_STATES)},
+        "$or": [
+            {
+                "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
+                "processing_state": {"$in": list(_CURRENT_EXTRACTION_STATES)},
+            },
+            {
+                "yapo_batch_classification.classifier_version": _RECOVERED_EXTRACTION_VERSION,
+                "processing_state": "CLASSIFIED",
+                "yapo_operational_item_verified": True,
+                "html_validation_status": "OK",
+                "filter_status": "PASA",
+                "yapo_local_processing_recovery.version": "commercial-eligibility-recovery-v1",
+                "yapo_local_processing_recovery.validation": _RECOVERY_VALIDATION,
+            },
+        ],
     }
 
 
@@ -272,7 +289,51 @@ def captacion_extraction_generation(document):
         version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ())
         and document.get("processing_state") in _CURRENT_EXTRACTION_STATES
     )
-    return "nueva" if current else "anterior"
+    recovery = document.get("yapo_local_processing_recovery") or {}
+    recovered = (
+        origin == "yapo"
+        and version == _RECOVERED_EXTRACTION_VERSION
+        and document.get("processing_state") == "CLASSIFIED"
+        and document.get("yapo_operational_item_verified") is True
+        and document.get("html_validation_status") == "OK"
+        and document.get("filter_status") == "PASA"
+        and isinstance(recovery, dict)
+        and recovery.get("version") == "commercial-eligibility-recovery-v1"
+        and recovery.get("validation") == _RECOVERY_VALIDATION
+    )
+    return "nueva" if current or recovered else "anterior"
+
+
+def normalize_extraction_filter(value):
+    return value if value in ("nueva", "anterior", "todos") else "nueva"
+
+
+def extraction_date_display(document):
+    if captacion_extraction_generation(document) != "nueva":
+        return ""
+    recovery = document.get("yapo_local_processing_recovery") or {}
+    batch = document.get("yapo_batch_classification") or {}
+    value = (recovery.get("processed_at") if isinstance(recovery, dict) else None) or batch.get("classified_at")
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(CHILE_TZ).strftime("%d-%m-%Y")
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+def captacion_extraction_date_expression():
+    # Separate last technical extraction/recovery from original capture age.
+    def date_value(field):
+        return {"$convert": {"input": field, "to": "date", "onError": None, "onNull": None}}
+    return {"$ifNull": [
+        date_value("$yapo_local_processing_recovery.processed_at"),
+        {"$ifNull": [
+            date_value("$yapo_batch_classification.classified_at"),
+            date_value("$captacion_sort_date"),
+        ]},
+    ]}
 
 
 def build_yapo_classification_indicator(document):
@@ -1233,6 +1294,10 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "details.classification_state": 1,
         "yapo_batch_classification.state": 1,
         "yapo_batch_classification.classifier_version": 1,
+        "yapo_batch_classification.classified_at": 1,
+        "yapo_local_processing_recovery": 1,
+        "yapo_operational_item_verified": 1,
+        "filter_status": 1,
         "processing_state": 1,
         "yapo_ingestion.source_batch_id": 1,
         "availability_status": 1,
@@ -1276,6 +1341,11 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     else:
         list_sort = {"updated_at": -1, "_id": -1}
 
+    extraction_sort_stages = []
+    if extraction_filter == "nueva" and order_filter == "recientes":
+        extraction_sort_stages = [{"$addFields": {"_extraction_sort_date": captacion_extraction_date_expression()}}]
+        list_sort = {"_extraction_sort_date": -1, "_id": -1}
+
     _facet_started = _perf_time.perf_counter()
     if preloaded_docs is not None:
         total_count = coll.count_documents(query)
@@ -1287,6 +1357,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             {"$facet": {
                 "metadata": [{"$count": "total"}],
                 "data": [
+                    *extraction_sort_stages,
                     {"$sort": list_sort},
                     {"$skip": skip},
                     {"$limit": limit},
@@ -1381,6 +1452,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "classification_state_label": format_captacion_classification_label(norm["classification_state"]),
             "yapo_classification_indicator": norm["yapo_classification_indicator"],
             "extraction_generation": norm["extraction_generation"],
+            "extraction_date_display": extraction_date_display(doc),
             "availability_display": availability_display,
             "is_new_yapo_cohort": is_new_yapo,
             "uf_m2": uf_m2_val,

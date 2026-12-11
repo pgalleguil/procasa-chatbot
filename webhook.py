@@ -4870,6 +4870,7 @@ async def view_captaciones(
     )
     _captacion_diag["actor_resolution_ms"] = round((time.perf_counter() - _perf["auth"]) * 1000, 1)
     
+    current_extraccion = extraccion if extraccion in ("nueva", "anterior", "todos") else "nueva"
     limit = 10
     valid_orders = {"prioridad", "recientes", "probabilidad", "antiguas", "ultima_gestion"}
     # Si hay ordenamiento por columna, ese criterio tiene prioridad aunque la
@@ -4877,7 +4878,7 @@ async def view_captaciones(
     current_order = (
         orden
         if orden in valid_orders and not sort_by
-        else ("prioridad" if not sort_by else "")
+        else ("recientes" if not sort_by else "")
     )
 
     # Semana visible y filtro temporal se normalizan antes de consultar el
@@ -4944,7 +4945,7 @@ async def view_captaciones(
                 portal_filter=portal,
                 property_type_filter=selected_property_type,
                 classification_filter=classification,
-                extraction_filter=extraccion if extraccion in ("nueva", "anterior") else None,
+                extraction_filter=current_extraccion,
                 price_currency=selected_price_currency,
                 price_min=monto_desde,
                 price_max=monto_hasta,
@@ -5088,7 +5089,7 @@ async def view_captaciones(
             "operacion": current_operacion,
             "tipo": current_tipo,
             "portal": current_portal,
-            "extraccion": extraccion if extraccion in ("nueva", "anterior") else "",
+            "extraccion": current_extraccion,
             "moneda": selected_price_currency if (monto_desde or monto_hasta) else "",
             "monto_desde": monto_desde or "",
             "monto_hasta": monto_hasta or "",
@@ -5614,7 +5615,7 @@ async def view_captaciones(
         "current_monto_hasta": current_monto_hasta,
         "invalid_price_range": invalid_price_range,
         "current_portal": current_portal,
-        "current_extraccion": extraccion if extraccion in ("nueva", "anterior") else "",
+        "current_extraccion": current_extraccion,
         "available_portals": available_portals,
         "available_property_types": available_property_types,
         "current_order": current_order,

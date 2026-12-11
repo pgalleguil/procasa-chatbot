@@ -4431,7 +4431,7 @@
 
         <div class="table-container">
             <div id="captacion-filter-toolbar" class="captacion-filter-toolbar">
-            {% set captacion_advanced_open = current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion or current_estado or current_ejecutivo or current_sorts or (current_order and current_order != 'prioridad') %}
+            {% set captacion_advanced_open = current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion == 'anterior' or current_estado or current_ejecutivo or current_sorts or (current_order and current_order not in ['prioridad', 'recientes']) %}
             <form action="/captacion" method="GET" class="filter-bar{% if captacion_advanced_open %} show-advanced{% endif %}" onsubmit="return submitCaptacionFilters(this)">
                 <div class="captacion-primary-filter-row">
                 <div class="filter-control filter-control-phone {{ 'is-active' if current_telefono else '' }}">
@@ -4529,7 +4529,7 @@
                 <div class="filter-control {{ 'is-active' if current_extraccion else '' }}">
                     <label class="filter-control-label" for="captacion-extraccion">Extracción</label>
                     <select id="captacion-extraccion" name="extraccion" aria-label="Filtrar por metodología de extracción">
-                        <option value="">Todos los datos</option>
+                        <option value="todos" {% if current_extraccion == 'todos' %}selected{% endif %}>Todos los datos</option>
                         <option value="nueva" {% if current_extraccion == 'nueva' %}selected{% endif %}>Nueva extracción</option>
                         <option value="anterior" {% if current_extraccion == 'anterior' %}selected{% endif %}>Extracción anterior</option>
                     </select>
@@ -4579,7 +4579,7 @@
                 {% endif %}
             </form>
 
-            {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
+            {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
             {% set has_any_filters = has_active_filters or temporal_filter_kind %}
             <div class="filter-toolbar-meta">
                 {% if has_any_filters %}
@@ -4623,7 +4623,7 @@
                     {% endif %}
                     {% endfor %}
                     {% endif %}
-                    {% if current_extraccion %}
+                    {% if current_extraccion in ['nueva', 'anterior'] %}
                     <button type="button" class="active-filter-chip" data-filter-param="extraccion" onclick="clearCaptacionFilter(this)" title="Quitar filtro de extracción">
                         {{ 'Nueva extracción' if current_extraccion == 'nueva' else 'Extracción anterior' }} <span class="chip-close" aria-hidden="true">×</span>
                     </button>
@@ -4679,7 +4679,8 @@
                             <td data-label="Comuna"><div class="mobile-cell-value"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</div></td>
                             <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
                                 {% if item.extraction_generation == 'nueva' %}
-                                <div class="small text-success fw-semibold" title="Metodología de extracción actual; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
+                                <div class="small text-success fw-semibold" title="Metodología actual o recuperación documentada; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
+                                {% if item.extraction_date_display %}<div class="small text-secondary">Procesada: {{ item.extraction_date_display }}</div>{% endif %}
                                 {% elif item.extraction_generation == 'anterior' %}
                                 <div class="small text-secondary" title="Metodología anterior o sin procedencia actual acreditada">Extracción anterior</div>
                                 {% endif %}
@@ -5562,7 +5563,9 @@
             const value = button?.dataset?.filterValue;
             if (!parameter) return;
 
-            if (parameter === 'precio') {
+            if (parameter === 'extraccion') {
+                params.set('extraccion', 'todos');
+            } else if (parameter === 'precio') {
                 ['moneda', 'monto_desde', 'monto_hasta'].forEach(item => params.delete(item));
             } else if (parameter === 'comuna' && value !== undefined) {
                 const remaining = params.getAll(parameter).filter(item => item !== value);

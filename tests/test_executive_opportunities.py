@@ -162,3 +162,44 @@ def test_no_cross_cycle_cross_session_cross_owner_or_office_evidence():
     ledger, active, count = update([current] + foreign)
     assert ledger == []
     assert active is None and count == 0
+
+
+def test_explicit_interest_in_visiting_remains_primary_after_schedule_and_questions():
+    messages = [
+        turn("customer", "Me interesa visitar la casa", 1),
+        turn("customer", "Si es mañana am mejor", 2),
+        turn("customer", "¿Cuánto cuesta?", 3),
+        turn("customer", "Me interesa", 4),
+    ]
+    ledger, active, count = update(messages)
+    assert active["intent"] == "ASK_VISIT"
+    assert active["evidence_message_ids"] == ["provider-1"]
+    assert {item["intent"] for item in ledger} == {"ASK_VISIT", "ASK_INFO", "INTERESTED"}
+    assert count == 3
+    repeated, same, _ = update(messages, ledger)
+    assert same["opportunity_id"] == active["opportunity_id"]
+    assert repeated == ledger
+
+
+def test_explicit_visit_cancel_allows_lower_priority_request():
+    messages = [
+        turn("customer", "Me interesa visitarla", 1),
+        turn("customer", "¿Cuánto cuesta?", 2),
+        turn("customer", "Cancela la visita", 3),
+    ]
+    ledger, active, count = update(messages)
+    assert count == 1
+    assert active["intent"] == "ASK_INFO"
+    assert next(x for x in ledger if x["intent"] == "ASK_VISIT")["status"] == "DESCARTADA"
+
+
+def test_offer_has_priority_over_later_visit_and_secondary_information():
+    messages = [
+        turn("customer", "Mi oferta sería 2700 UF", 1),
+        turn("customer", "Me interesa visitar la casa", 2),
+        turn("customer", "¿Cuánto cuesta?", 3),
+    ]
+    ledger, active, count = update(messages)
+    assert active["intent"] == "GIVE_OFFER"
+    assert count == 3
+    assert any(x["intent"] == "ASK_VISIT" for x in ledger)

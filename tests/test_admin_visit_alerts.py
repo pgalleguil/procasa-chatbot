@@ -315,7 +315,8 @@ def test_reconcile_waiting_office_alert_after_manual_assignment(monkeypatch):
     doc["conversation_id"] = "conversation"
     doc["commercial_intelligence"]["visit_admin_alerts"] = [
         {"opportunity_id": OID, "source": "office_chatbot", "status": "waiting_property",
-         "conversation_id": "conversation", "source_provider_ids": ["inbound"]}]
+         "conversation_id": "conversation", "source_provider_ids": ["inbound"],
+         "request_received_at": datetime.now(timezone.utc)}]
     collections["leads"].find.return_value.limit.return_value = [doc]
     collections["crm_assignment_cycles"].find_one.return_value = {"notification_eligible": True}
     collections["universo_cartera_prop360"].find_one.return_value = {"_id": "property"}

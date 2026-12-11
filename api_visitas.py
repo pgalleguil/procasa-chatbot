@@ -334,6 +334,11 @@ async def _enrich_with_property_data(data: dict, *, operation_override=None) -> 
                 precio_uf = op.get("precio_uf") or resumen.get("precio_uf") or prop_data.get("precio_uf", "")
                 if operation_override is not None:
                     precio_clp, precio_uf = op.get("precio_clp"), op.get("precio_uf")
+                    currency = str(terms.get("moneda_publicada") or terms.get("moneda_publicacion") or "").upper()
+                    if currency == "UF":
+                        precio_clp, precio_uf = None, terms.get("precio_publicado") or precio_uf
+                    elif currency == "CLP":
+                        precio_clp, precio_uf = terms.get("precio_publicado") or precio_clp, None
                 
                 if precio_clp:
                     try:
@@ -437,6 +442,11 @@ async def _create_visit_record(data, *, adb, created_by, user_doc, audit, automa
             "phone": {"$in": list(set(phone_identity_variants(phone) + [phone[3:]]))},
             "pilot_test": {"$ne": True}, "status": {"$nin": ["deleted", "cancelled"]},
             "created_at": {"$gte": datetime.now(timezone.utc) - timedelta(hours=DOCUMENT_LINK_VALIDITY_HOURS)}}
+        operation = data.get("operacion")
+        if operation in ("Venta", "Arriendo"):
+            # Unknown legacy operation remains a conservative duplicate block.
+            query["$or"] = [{"property_data.operacion": operation},
+                            {"property_data.operacion": {"$in": [None, ""]}}]
         if not automation_id:
             query["creation_source"] = "visit_automation"
         existing = await adb["visitas"].find_one(query)

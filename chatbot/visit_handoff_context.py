@@ -10,6 +10,13 @@ from .visit_automation_evidence import client_reply
 from .visit_automation_policy import client_fields, utc
 
 
+def lead_operation(lead):
+    mapping = {"a": "Arriendo", "arriendo": "Arriendo", "v": "Venta", "venta": "Venta"}
+    raw = [lead.get("operacion"), (lead.get("prospecto") or {}).get("operacion")]
+    known = {mapping.get(str(value).strip().casefold()) for value in raw if value}
+    return next(iter(known)) if len(known) == 1 else None
+
+
 def visit_context(lead, *, session_id=None, now=None):
     conversation = str(lead.get("conversation_id") or "")
     life = lead.get("lifecycle") or {}
@@ -137,12 +144,16 @@ def matching_visit(db, lead, context):
         return None
     first = utc(context["first_evidence_at"])
     variants = [phone, phone[1:], phone[3:]]
-    row = db["visitas"].find_one({
+    query = {
         "property_code": {"$in": [context["property_code"], int(context["property_code"])]},
         "phone": {"$in": variants}, "pilot_test": {"$ne": True},
         "status": {"$in": ["created", "sent", "opened", "otp_requested", "otp_verified", "signed"]},
         "created_at": {"$gte": first},
-    }, {"visita_code": 1, "status": 1, "security.signed_hash": 1,
+    }
+    operation = lead_operation(lead)
+    if operation:
+        query["property_data.operacion"] = operation
+    row = db["visitas"].find_one(query, {"visita_code": 1, "status": 1, "security.signed_hash": 1,
          "security.server_hmac": 1, "security.token_used": 1,
          "whatsapp_invitation.state": 1}, sort=[("created_at", -1)])
     if not row:

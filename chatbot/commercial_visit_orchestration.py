@@ -19,7 +19,7 @@ from .visit_automation_store import (AVAILABILITY, reserve_owner_check, mark_own
     reserve_action, finish_action)
 from .visit_automation_messages import owner_availability_message, owner_clarification_message, signature_invitation
 from .visit_automation_evidence import owner_reply_action
-from .visit_handoff_context import visit_context, matching_visit
+from .visit_handoff_context import visit_context, matching_visit, lead_operation
 from .phone_utils import has_real_phone, normalize_phone_strict, phone_identity_variants
 from .property_lookup import PROPERTY_COLLECTION_NAME
 from .crm_executive_outbound import eligible_manual_session, OutboundBlocked
@@ -94,8 +94,7 @@ def resolve_property(db, lead):
     state = prop.get("estado") or {}
     if state.get("disponible_prop360") is not True or str(state.get("estado_prop360") or "").casefold() != "activa" or prop.get("disponible_prop360") is False:
         return None
-    op = str(lead.get("operacion") or (lead.get("prospecto") or {}).get("operacion") or "").casefold()
-    operation = {"a": "Arriendo", "arriendo": "Arriendo", "v": "Venta", "venta": "Venta"}.get(op)
+    operation = lead_operation(lead)
     types = prop.get("tipo_operacion") or {}
     if not operation or types.get(operation.lower()) is not True:
         return None
@@ -154,8 +153,14 @@ def open_case(db, *, lead_id, cycle_id, owner_id, session_id, source, pending_me
         return None
     # One case per assigned lead/property. Closed cases are never silently
     # reopened by old or reclassified messages.
-    case_id = _fingerprint(lead_id, cycle_id, ctx["property_code"])
-    row = {"_id": case_id, "lead_id": lead_id, "cycle_id": cycle_id,
+    operation = lead_operation(lead)
+    if not operation:
+        return None
+    legacy_id = _fingerprint(lead_id, cycle_id, ctx["property_code"])
+    if db[CASES].find_one({"_id": legacy_id}, {"_id": 1}):
+        return None  # Existing legacy case requires reconciliation, never duplicate it.
+    case_id = _fingerprint(lead_id, cycle_id, ctx["property_code"], operation)
+    row = {"_id": case_id, "lead_id": lead_id, "cycle_id": cycle_id, "operation": operation,
            "owner_id": owner_id, "session_id": str(session_id), "property_code": ctx["property_code"],
            "intent_ref": ctx["evidence_id"], "opened_at": now, "state": "pending", "due_at": now}
     try:
@@ -189,7 +194,7 @@ def current_case(db, case, now):
     if str(info["session"]["session_id"]) != case["session_id"]:
         return None
     prop = resolve_property(db, lead)
-    if not prop:
+    if not prop or (case.get("operation") and case["operation"] != prop["operation"]):
         return None
     return lead, ctx, info, prop
 

@@ -4680,7 +4680,7 @@
                             <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
                                 {% if item.extraction_generation == 'nueva' %}
                                 <div class="small text-success fw-semibold" title="Metodología actual o recuperación documentada; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
-                                {% if item.extraction_date_display %}<div class="small text-secondary">Procesada: {{ item.extraction_date_display }}</div>{% endif %}
+                                {% if item.extraction_date_display and item.extraction_date_display != item.fecha_str %}<div class="small text-secondary">Procesada: {{ item.extraction_date_display }}</div>{% endif %}
                                 {% elif item.extraction_generation == 'anterior' %}
                                 <div class="small text-secondary" title="Metodología anterior o sin procedencia actual acreditada">Extracción anterior</div>
                                 {% endif %}

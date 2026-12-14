@@ -249,33 +249,17 @@ def _classification_state_for_indicator(value):
 # Presentation provenance, independent of commercial visibility and eligibility.
 # Register a portal's next methodology here only when its persisted contract is known.
 _CURRENT_EXTRACTION_VERSIONS = {
-    "yapo": ("yapo-operational-v18.1-distinct-property-identity",),
+    "yapo": (
+        "yapo-operational-v18-distinct-property-activity",
+        "yapo-operational-v18.1-distinct-property-identity",
+    ),
 }
-_CURRENT_EXTRACTION_STATES = ("CLASSIFIED", "AD_REMOVED")
-
-
-_RECOVERED_EXTRACTION_VERSION = "yapo-operational-v18-distinct-property-activity"
-_RECOVERY_VALIDATION = "local_html_ok_filter_passed_identity_confirmed"
 
 
 def captacion_new_extraction_query():
     return {
         "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
-        "$or": [
-            {
-                "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
-                "processing_state": {"$in": list(_CURRENT_EXTRACTION_STATES)},
-            },
-            {
-                "yapo_batch_classification.classifier_version": _RECOVERED_EXTRACTION_VERSION,
-                "processing_state": "CLASSIFIED",
-                "yapo_operational_item_verified": True,
-                "html_validation_status": "OK",
-                "filter_status": "PASA",
-                "yapo_local_processing_recovery.version": "commercial-eligibility-recovery-v1",
-                "yapo_local_processing_recovery.validation": _RECOVERY_VALIDATION,
-            },
-        ],
+        "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
     }
 
 
@@ -285,23 +269,7 @@ def captacion_extraction_generation(document):
         origin = "yapo"
     batch = document.get("yapo_batch_classification")
     version = batch.get("classifier_version") if isinstance(batch, dict) else None
-    current = (
-        version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ())
-        and document.get("processing_state") in _CURRENT_EXTRACTION_STATES
-    )
-    recovery = document.get("yapo_local_processing_recovery") or {}
-    recovered = (
-        origin == "yapo"
-        and version == _RECOVERED_EXTRACTION_VERSION
-        and document.get("processing_state") == "CLASSIFIED"
-        and document.get("yapo_operational_item_verified") is True
-        and document.get("html_validation_status") == "OK"
-        and document.get("filter_status") == "PASA"
-        and isinstance(recovery, dict)
-        and recovery.get("version") == "commercial-eligibility-recovery-v1"
-        and recovery.get("validation") == _RECOVERY_VALIDATION
-    )
-    return "nueva" if current or recovered else "anterior"
+    return "nueva" if version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ()) else "anterior"
 
 
 def normalize_extraction_filter(value):

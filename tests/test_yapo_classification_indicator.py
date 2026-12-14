@@ -239,7 +239,7 @@ def test_v18_assigned_without_legacy_markers_and_default_extraction():
     assert normalize_extraction_filter("invalid") == "nueva"
 
 
-def test_extraction_date_is_not_repeated_when_capture_date_matches():
+def test_extraction_date_is_hidden_and_publication_date_preserved():
     source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
     env = Environment()
     start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
@@ -254,11 +254,12 @@ def test_extraction_date_is_not_repeated_when_capture_date_matches():
     assert same.count("11-12-2026") == 1
     assert "Procesada:" not in same
     different = origin.render(item={**item, "extraction_date_display": "10-12-2026"})
-    assert "Procesada: 10-12-2026" in different
+    assert "Procesada:" not in different
+    assert "10-12-2026" not in different
     assert "11-12-2026" in date.render(item=item)
     assert "Procesada:" not in origin.render(item={**item, "extraction_date_display": ""})
     assert "Procesada:" not in origin.render(item={**item, "extraction_generation": "anterior"})
-    assert "Procesada: 10-12-2026" in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})
+    assert "Procesada:" not in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})
 
 
 def test_new_extraction_origin_hides_internal_processing_date():

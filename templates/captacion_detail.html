@@ -1119,6 +1119,7 @@
                 {% endif %}
                 <div class="hero-image-overlay"></div>
 
+                {% if prop.extraction_generation != 'nueva' %}
                 <!-- Owner probability overlay: same source and formatting as the list -->
                 <div class="score-circle {% if prop.owner_probability_sort >= 80 %}score-alta{% elif prop.owner_probability_sort >= 50 %}score-media{% else %}score-baja{% endif %}"
                     style="position: absolute; top: 24px; left: 24px"
@@ -1126,6 +1127,7 @@
                     aria-label="Indicador de propietario: {{ prop.owner_probability_display }}">
                     {{ prop.owner_probability_display }}
                 </div>
+                {% endif %}
             </div>
 
             <!-- Details Column -->

@@ -190,17 +190,22 @@ def test_list_hides_missing_yapo_probability_but_keeps_a_valid_zero_value():
 
 def test_extraction_generation_is_provenance_not_capture_date():
     from api_captacion import captacion_extraction_generation, captacion_new_extraction_query
-    version = "yapo-operational-v18.1-distinct-property-identity"
-    current = {"origen": "yapo", "processing_state": "CLASSIFIED",
-               "yapo_batch_classification": {"classifier_version": version}}
-    assert captacion_extraction_generation(current) == "nueva"
-    assert captacion_extraction_generation({**current, "origen": "toctoc"}) == "anterior"
-    assert captacion_extraction_generation({**current, "processing_state": "DISCOVERED_PENDING"}) == "anterior"
+    versions = [
+        "yapo-operational-v18-distinct-property-activity",
+        "yapo-operational-v18.1-distinct-property-identity",
+    ]
+    for version in versions:
+        current = {"origen": "yapo", "yapo_batch_classification": {"classifier_version": version}}
+        assert captacion_extraction_generation(current) == "nueva"
+        assert captacion_extraction_generation({**current, "origen": "YAPO.CL"}) == "nueva"
+        assert captacion_extraction_generation({**current, "origen": "toctoc"}) == "anterior"
+        for state in ("CLASSIFIED", "DISCOVERED_PENDING", "AD_REMOVED", None):
+            assert captacion_extraction_generation({**current, "processing_state": state}) == "nueva"
     assert captacion_extraction_generation({"origen": "yapo", "created_at": "2026-12-11"}) == "anterior"
-    assert captacion_extraction_generation({**current, "yapo_batch_classification": {"classifier_version": "yapo-operational-v18-distinct-property-activity"}}) == "anterior"
+    assert captacion_extraction_generation({"origen": "yapo", "yapo_batch_classification": {"classifier_version": "legacy"}}) == "anterior"
     selector = captacion_new_extraction_query()
-    assert selector["$or"][0]["yapo_batch_classification.classifier_version"]["$in"] == [version]
-    assert "CLASSIFIED" in selector["$or"][0]["processing_state"]["$in"]
+    assert selector["yapo_batch_classification.classifier_version"]["$in"] == versions
+    assert set(selector) == {"origen", "yapo_batch_classification.classifier_version"}
     import re
     assert re.fullmatch(selector["origen"]["$regex"], "YAPO.CL", re.I)
     assert not re.fullmatch(selector["origen"]["$regex"], "YAPOXCL", re.I)
@@ -218,18 +223,16 @@ def test_extraction_indicator_and_filter_render():
     assert 'data-filter-param="extraccion"' in source
 
 
-def test_recovered_v18_and_default_extraction():
-    from api_captacion import captacion_extraction_generation, captacion_new_extraction_query, normalize_extraction_filter
+def test_v18_assigned_without_legacy_markers_and_default_extraction():
+    from api_captacion import captacion_extraction_generation, normalize_extraction_filter
     doc = {
-        "origen": "yapo", "processing_state": "CLASSIFIED",
+        "origen": "yapo",
         "yapo_batch_classification": {"classifier_version": "yapo-operational-v18-distinct-property-activity"},
-        "yapo_operational_item_verified": True, "html_validation_status": "OK", "filter_status": "PASA",
-        "yapo_local_processing_recovery": {"version": "commercial-eligibility-recovery-v1", "validation": "local_html_ok_filter_passed_identity_confirmed"},
+        "gestion": {"ejecutivo_asignado": "Hernán Castro"},
     }
     assert captacion_extraction_generation(doc) == "nueva"
     for field in ("yapo_local_processing_recovery", "yapo_operational_item_verified", "html_validation_status", "filter_status"):
-        assert captacion_extraction_generation({**doc, field: None}) == "anterior"
-    assert captacion_new_extraction_query()["$or"][1]["yapo_local_processing_recovery.validation"] == doc["yapo_local_processing_recovery"]["validation"]
+        assert captacion_extraction_generation({**doc, field: None}) == "nueva"
     assert normalize_extraction_filter(None) == "nueva"
     assert normalize_extraction_filter("todos") == "todos"
     assert normalize_extraction_filter("anterior") == "anterior"

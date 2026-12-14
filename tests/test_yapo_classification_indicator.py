@@ -259,3 +259,14 @@ def test_extraction_date_is_not_repeated_when_capture_date_matches():
     assert "Procesada:" not in origin.render(item={**item, "extraction_date_display": ""})
     assert "Procesada:" not in origin.render(item={**item, "extraction_generation": "anterior"})
     assert "Procesada: 10-12-2026" in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})
+
+
+def test_new_extraction_origin_hides_internal_processing_date():
+    source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
+    end = source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(source[start:end])
+    rendered = template.render(item={"portal_label": "Yapo", "extraction_generation": "nueva", "extraction_date_display": "10-12-2026", "fecha_str": "04-11-2026"})
+    assert "Nueva extracción" in rendered
+    assert "Procesada:" not in rendered
+    assert "10-12-2026" not in rendered

@@ -239,7 +239,7 @@ def test_v18_assigned_without_legacy_markers_and_default_extraction():
     assert normalize_extraction_filter("invalid") == "nueva"
 
 
-def test_extraction_date_is_not_repeated_when_capture_date_matches():
+def test_extraction_date_is_hidden_and_publication_date_preserved():
     source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
     env = Environment()
     start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
@@ -254,8 +254,44 @@ def test_extraction_date_is_not_repeated_when_capture_date_matches():
     assert same.count("11-12-2026") == 1
     assert "Procesada:" not in same
     different = origin.render(item={**item, "extraction_date_display": "10-12-2026"})
-    assert "Procesada: 10-12-2026" in different
+    assert "Procesada:" not in different
+    assert "10-12-2026" not in different
     assert "11-12-2026" in date.render(item=item)
     assert "Procesada:" not in origin.render(item={**item, "extraction_date_display": ""})
     assert "Procesada:" not in origin.render(item={**item, "extraction_generation": "anterior"})
-    assert "Procesada: 10-12-2026" in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})
+    assert "Procesada:" not in origin.render(item={**item, "fecha_str": "S/I", "extraction_date_display": "10-12-2026"})
+
+
+def test_new_extraction_origin_hides_internal_processing_date():
+    source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    start = source.index('<td data-label="Origen"><div class="mobile-cell-value">')
+    end = source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(source[start:end])
+    rendered = template.render(item={"portal_label": "Yapo", "extraction_generation": "nueva", "extraction_date_display": "10-12-2026", "fecha_str": "04-11-2026"})
+    assert "Nueva extracción" in rendered
+    assert "Procesada:" not in rendered
+    assert "10-12-2026" not in rendered
+
+
+def test_new_yapo_hides_numeric_indicators_in_list_and_detail():
+    list_source = (ROOT / "templates" / "captacion_list.html").read_text(encoding="utf-8")
+    detail_source = (ROOT / "templates" / "captacion_detail.html").read_text(encoding="utf-8")
+    start = list_source.index('<td class="text-center" data-label="Anunciante / indicador"')
+    end = list_source.index("</td>", start) + len("</td>")
+    template = Environment().from_string(list_source[start:end])
+    start = detail_source.index("{% if prop.extraction_generation != 'nueva' %}")
+    end = detail_source.index("{% endif %}", detail_source.index("{{ prop.owner_probability_display }}\n                </div>", start)) + len("{% endif %}")
+    overlay = Environment().from_string(detail_source[start:end])
+    indicator = {"visible": True, "css_class": "yapo-classification-indicator--owner-probable", "label": "Dueño probable", "title": "Clasificación vigente", "comparison_label": ""}
+    for cohort in (True, False):
+        for display, score in (("100% · heurística", 100), ("75%", 75), ("0%", 0), ("S/I", -1)):
+            data = {"extraction_generation": "nueva", "is_new_yapo_cohort": cohort, "yapo_classification_indicator": indicator, "owner_probability_sort": score, "owner_probability_display": display, "owner_probability_title": "Puntaje heurístico", "availability_display": "No disponible"}
+            rendered = template.render(item=data)
+            assert "Dueño probable" in rendered
+            assert "No disponible" in rendered
+            assert display not in rendered
+            assert "Puntaje heurístico" not in rendered
+            assert "score-circle" not in overlay.render(prop=data)
+    historical = dict(data, extraction_generation="anterior", owner_probability_display="100% · heurística", owner_probability_sort=100)
+    assert "100% · heurística" in template.render(item=historical)
+    assert "100% · heurística" in overlay.render(prop=historical)

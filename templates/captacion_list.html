@@ -4709,7 +4709,7 @@
                             </td>
                             <td class="text-center" data-label="Anunciante / indicador"
                                 data-sort="{{ item.owner_probability_sort }}"
-                                title="{{ item.owner_probability_title }}">
+                                title="{{ item.yapo_classification_indicator.title if item.extraction_generation == 'nueva' else item.owner_probability_title }}">
                                 <div class="mobile-cell-value">
                                     {% if item.yapo_classification_indicator.visible %}
                                     <span class="yapo-classification-indicator {{ item.yapo_classification_indicator.css_class }}"
@@ -4724,14 +4724,18 @@
                                     {% endif %}
                                     {% endif %}
                                     {% if item.is_new_yapo_cohort %}
-                                    {% if item.owner_probability_sort >= 0 %}
+                                    {% if item.extraction_generation != 'nueva' and item.owner_probability_sort >= 0 %}
                                     <div class="small">{{ item.owner_probability_display }}</div>
                                     {% endif %}
                                     {% if item.availability_display %}
                                     <div class="small text-warning-emphasis fw-semibold">{{ item.availability_display }}</div>
                                     {% endif %}
                                     {% else %}
-                                    {% if not item.yapo_classification_indicator.visible %}
+                                    {% if item.extraction_generation == 'nueva' %}
+                                    {% if item.availability_display %}
+                                    <div class="small text-warning-emphasis fw-semibold">{{ item.availability_display }}</div>
+                                    {% endif %}
+                                    {% elif not item.yapo_classification_indicator.visible %}
                                     {{ item.owner_probability_display }}
                                     {% else %}
                                     {% if item.owner_probability_sort >= 0 %}

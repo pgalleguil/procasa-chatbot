@@ -926,7 +926,7 @@ def _captacion_filter_catalogs(coll, db, query, facet_conditions, *,
     return result
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None):
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -985,6 +985,22 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         else:
             # Sin identificador, no devolver nada
             query["_id"] = None
+    
+    # The cards cover the selected extraction and executive, not transient
+    # table filters. Their queues use the same RBAC/visibility base.
+    if operational_cards is not None or queue_filter:
+        from captacion_operational import load_operational_portfolio, QUEUE_LABELS
+        scope_query = dict(query)
+        scope_query["$and"] = list(query.get("$and", []))
+        if extraction_filter == "nueva":
+            scope_query["$and"].append(captacion_new_extraction_query())
+        elif extraction_filter == "anterior":
+            scope_query["$and"].append({"$nor": [captacion_new_extraction_query()]})
+        summary, queues = load_operational_portfolio(db, coll, scope_query)
+        if operational_cards is not None:
+            operational_cards.update(summary)
+        if queue_filter in QUEUE_LABELS:
+            add_condition({"_id": {"$in": queues[queue_filter]}})
     
     comuna_filters = comuna_filter if isinstance(comuna_filter, (list, tuple)) else [comuna_filter]
     comuna_filters = [str(c).strip() for c in comuna_filters if c and str(c).strip()]

@@ -4794,6 +4794,7 @@ async def view_captaciones(
     monto_hasta: str = Query(None),
     classification: str = Query(None),
     extraccion: str = Query(None),
+    cola: str = Query(None),
     orden: str = Query(None),
     meta_semana: str = Query(None),
     gestion_fecha: str = Query(None),
@@ -4871,6 +4872,8 @@ async def view_captaciones(
     _captacion_diag["actor_resolution_ms"] = round((time.perf_counter() - _perf["auth"]) * 1000, 1)
     
     current_extraccion = extraccion if extraccion in ("nueva", "anterior", "todos") else "nueva"
+    from captacion_operational import QUEUE_LABELS
+    current_queue = cola if cola in QUEUE_LABELS else ""
     limit = 10
     valid_orders = {"prioridad", "recientes", "probabilidad", "antiguas", "ultima_gestion"}
     # Si hay ordenamiento por columna, ese criterio tiene prioridad aunque la
@@ -4926,6 +4929,7 @@ async def view_captaciones(
     _list_perf = {}
     _list_mongo_spans = []
     _filter_catalogs = {}
+    _operational_cards = {}
 
     def _run_captacion_list():
         from chatbot.storage import set_dashboard_perf_context, reset_dashboard_perf_context
@@ -4958,6 +4962,8 @@ async def view_captaciones(
                 perf_context=_list_perf,
                 return_portals=True,
                 filter_catalogs=_filter_catalogs,
+                operational_cards=_operational_cards,
+                queue_filter=current_queue,
             )
         finally:
             reset_dashboard_perf_context(_mongo_token)
@@ -5092,6 +5098,7 @@ async def view_captaciones(
             "tipo": current_tipo,
             "portal": current_portal,
             "extraccion": current_extraccion,
+            "cola": current_queue,
             "moneda": selected_price_currency if (monto_desde or monto_hasta) else "",
             "monto_desde": monto_desde or "",
             "monto_hasta": monto_hasta or "",
@@ -5231,210 +5238,12 @@ async def view_captaciones(
     _perf["goal_start"] = time.perf_counter()
     goal_task = asyncio.create_task(_load_goal_dashboard())
 
-    # Para administradores sin ejecutivo seleccionado, el conjunto es global y
-    # no depende del usuario autenticado. Esto permite compartir el cold fill.
-    stats_scope = (
-        f"global_{user_role}"
-        if user_role in CAPTACION_PRIVILEGED_ROLES and not current_ejecutivo
-        else f"{user_role}_{user_id}_{current_ejecutivo}"
-    )
-    cache_key = f"stats_{CAPTACION_KPI_CACHE_VERSION}_{stats_scope}"
-    cache_store = getattr(app.state, 'captacion_stats_cache', {})
-    from captacion_management import KPI_REVISION_COLLECTION
-    _revision_row = await adb[KPI_REVISION_COLLECTION].find_one({"_id": "captacion_kpi_revision"})
-    _current_kpi_revision = int((_revision_row or {}).get("revision") or 0)
-    _cache_now = time.time()
-    _stats_record = cache_store.get(cache_key)
-    _worked_portal_cache_valid = _captacion_kpi_cache_is_compatible(_stats_record)
-    if _stats_record is not None and not _worked_portal_cache_valid:
-        logger.info(
-            "[CAPTACION_KPI_CACHE_INVALID] key=%s schema=%s; recalculando snapshot",
-            cache_key,
-            _stats_record.get("schema_version"),
-        )
-        # Solo se invalida la entrada incompatible de este scope/version.
-        cache_store.pop(cache_key, None)
-    _kpi_fresh = (
-        _stats_record is not None
-        and int(_stats_record.get('kpi_revision') or 0) == _current_kpi_revision
-        and _cache_now - _stats_record['time'] < 300
-        and 'contact_type_counts' in _stats_record
-        and _worked_portal_cache_valid
-    )
-    # Un cambio de día/semana solo cambia el conjunto del listado. Las cards
-    # superiores siguen representando la cartera global y no deben obligar a
-    # recalcularse al entrar a un histórico. Si el snapshot expiró, usamos el
-    # último válido durante una ventana acotada; las peticiones normales siguen
-    # respetando el TTL de 300 s y refrescan de forma habitual.
-    _kpi_stale_snapshot = (
-        _temporal_request
-        and _stats_record is not None
-        and int(_stats_record.get('kpi_revision') or 0) == _current_kpi_revision
-        and _cache_now - _stats_record['time'] < 900
-        and 'contact_type_counts' in _stats_record
-        and _worked_portal_cache_valid
-    )
-    _kpi_hit = _kpi_fresh or _kpi_stale_snapshot
-    _kpi_cache_mode = "HIT" if _kpi_fresh else "STALE" if _kpi_stale_snapshot else "MISS"
+    # Operational cards are resolved with the scoped list query. Do not
+    # calculate the old all-portal historical aggregates for this page.
     _perf["kpi_start"] = time.perf_counter()
-    if _kpi_hit:
-        in_gestion_count = _stats_record['in_gestion_count']
-        captados_count = _stats_record['captados_count']
-        descartados_count = _stats_record['descartados_count']
-        available_count = _stats_record['available_count']
-        ready_to_contact_count = _stats_record['ready_to_contact_count']
-        pending_count = _stats_record['pending_count']
-        comunas_clean = _stats_record['comunas_clean']
-        source_counts = _stats_record.get('source_counts', [])
-        contact_type_counts = _stats_record['contact_type_counts']
-        worked_portal_counts = _stats_record.get('worked_portal_counts', [])
-        contact_attempts = int(_stats_record.get('contact_attempts') or 0)
-        effective_contacts = int(_stats_record.get('effective_contacts') or 0)
-        contactability_pct = _stats_record.get('contactability_pct')
-        contactability_result_buckets = _stats_record.get('contactability_result_buckets', [])
-        contactability_insight = _stats_record.get('contactability_insight', '')
-    else:
-        if ejecutivo and ejecutivo != "Todos" and user_role in CAPTACION_PRIVILEGED_ROLES:
-            selected_exec_doc = await adb["usuarios"].find_one(
-                {"nombre": ejecutivo}
-            )
-            if selected_exec_doc:
-                exec_id = str(selected_exec_doc["_id"])
-                exec_name = selected_exec_doc.get("nombre", ejecutivo)
-                # Canonico: matchear por ejecutivo_id, con fallback a nombre para legacy
-                base_query["$or"] = [
-                    {"gestion.ejecutivo_id": exec_id},
-                    {"$and": [
-                        {"gestion.ejecutivo_id": {"$exists": False}},
-                        {"gestion.ejecutivo_asignado": exec_name},
-                    ]},
-                ]
-            else:
-                # Fallback si no encuentra el usuario: buscar solo por nombre
-                base_query["gestion.ejecutivo_asignado"] = ejecutivo
-        from captacion_kpis import AVAILABLE_STATES, MANAGEMENT_STATES, KPI_MANAGEMENT_STATES, CAPTURED_STATES, DISCARDED_STATES, KPI_WORKED_STATES
-        worked_states = list(KPI_WORKED_STATES)
-        kpi_facet = [
-            {"$match": base_query},
-            {"$facet": {
-                "available": [{"$match": {"gestion.estado": {"$in": list(AVAILABLE_STATES)}}}, {"$count": "count"}],
-                "ready_to_contact": [{"$match": {"gestion.estado": "Por contactar"}}, {"$count": "count"}],
-                "management": [{"$match": {"gestion.estado": {"$in": list(KPI_MANAGEMENT_STATES)}}}, {"$count": "count"}],
-                "captured": [{"$match": {"gestion.estado": {"$in": list(CAPTURED_STATES)}}}, {"$count": "count"}],
-                "discarded": [{"$match": {"gestion.estado": {"$in": list(DISCARDED_STATES)}}}, {"$count": "count"}],
-                "sources": [
-                    {"$group": {"_id": {"$ifNull": ["$origen", "sin_origen"]}, "count": {"$sum": 1}}},
-                    {"$sort": {"count": -1, "_id": 1}},
-                ],
-                "contact_type": [
-                    {"$match": {"gestion.estado": {"$in": list(MANAGEMENT_STATES + CAPTURED_STATES + DISCARDED_STATES)}}},
-                    {"$project": {
-                        "contact_bucket": {
-                            "$cond": [
-                                {"$eq": ["$gestion.estado", "Corredor"]},
-                                "corredor",
-                                "otros",
-                            ]
-                        }
-                    }},
-                    {"$group": {"_id": "$contact_bucket", "count": {"$sum": 1}}},
-                ],
-                "worked_portal": [
-                    {"$match": {"gestion.estado": {"$in": worked_states}}},
-                    {"$group": {
-                        "_id": {"$ifNull": ["$origen", "sin_origen"]},
-                        "worked": {"$sum": 1},
-                        "corredor": {"$sum": 0},
-                        "captadas": {"$sum": {"$cond": [{"$in": ["$gestion.estado", list(CAPTURED_STATES)]}, 1, 0]}},
-                    }},
-                ],
-                "worked_properties": [
-                    {"$match": {"gestion.estado": {"$in": worked_states}}},
-                    {"$project": {"_id": 1, "origen": 1}},
-                ],
-            }}
-        ]
-        kpi_task = adb[Config.CAPTACION_COLLECTION_NAME].aggregate(kpi_facet).to_list(1)
-        comuna_task = adb[Config.CAPTACION_COLLECTION_NAME].distinct("comuna", base_query)
-        kpi_result, comunas_list = await asyncio.gather(kpi_task, comuna_task)
-        counts = (kpi_result[0] if kpi_result else {})
-        def _fc(key):
-            rows = counts.get(key) or []
-            if not rows:
-                return 0
-            return int((rows[0] or {}).get("count") or 0)
-        available_count = _fc("available")
-        ready_to_contact_count = _fc("ready_to_contact")
-        pending_count = available_count + ready_to_contact_count
-        in_gestion_count = _fc("management")
-        captados_count = _fc("captured")
-        descartados_count = _fc("discarded")
-        source_counts = []
-        for row in (counts.get("sources") or []):
-            source_value = str(row.get("_id") or "").strip()
-            source_value = source_value or "sin_origen"
-            source_label = (
-                "Sin origen"
-                if source_value.casefold() in {"sin_origen", "otro"}
-                else format_captacion_portal_label(source_value)
-            )
-            source_counts.append({
-                "value": source_value,
-                "label": source_label,
-                "count": int(row.get("count") or 0),
-            })
-        source_counts.sort(key=lambda row: (-row["count"], row["label"].casefold()))
-        contact_type_counts = {"corredor": 0, "otros": 0}
-        for row in (counts.get("contact_type") or []):
-            bucket = str(row.get("_id") or "otros")
-            if bucket not in contact_type_counts:
-                bucket = "otros"
-            contact_type_counts[bucket] += int(row.get("count") or 0)
-        canonical_contactability = await _load_captacion_canonical_contactability(
-            adb,
-            counts.get("worked_properties") or [],
-        )
-        worked_portal_counts = _build_captacion_worked_portal_breakdown(
-            counts.get("worked_portal") or [],
-            canonical_contactability["by_portal"],
-            _broker_counts_by_portal(
-                canonical_contactability.get("active_events"),
-                {
-                    str(row.get("_id")): str(row.get("origen") or "sin_origen").strip() or "sin_origen"
-                    for row in (counts.get("worked_properties") or [])
-                },
-            ),
-        )
-        comunas_clean = sorted(
-            {str(c).strip() for c in comunas_list if c and str(c).strip()},
-            key=lambda value: value.casefold(),
-        )
-        cache_store[cache_key] = {
-            'time': _cache_now,
-            'schema_version': CAPTACION_KPI_CACHE_SCHEMA,
-            'kpi_revision': _current_kpi_revision,
-            'in_gestion_count': in_gestion_count,
-            'captados_count': captados_count,
-            'descartados_count': descartados_count,
-            'available_count': available_count,
-            'ready_to_contact_count': ready_to_contact_count,
-            'pending_count': pending_count,
-            'comunas_clean': comunas_clean,
-            'source_counts': source_counts,
-            'contact_type_counts': contact_type_counts,
-            'worked_portal_counts': worked_portal_counts,
-            'contact_attempts': canonical_contactability["overall"]["contact_attempts"],
-            'effective_contacts': canonical_contactability["overall"]["effective_contacts"],
-            'contactability_pct': canonical_contactability["overall"]["contactability_pct"],
-            'contactability_result_buckets': canonical_contactability["result_buckets"],
-            'contactability_insight': canonical_contactability["result_insight"],
-        }
-        app.state.captacion_stats_cache = cache_store
-        contact_attempts = canonical_contactability["overall"]["contact_attempts"]
-        effective_contacts = canonical_contactability["overall"]["effective_contacts"]
-        contactability_pct = canonical_contactability["overall"]["contactability_pct"]
-        contactability_result_buckets = canonical_contactability["result_buckets"]
-        contactability_insight = canonical_contactability["result_insight"]
+    _kpi_cache_mode = "live"
+    comunas_clean = []
+    captados_count = descartados_count = 0
 
     # El listado ya avanzó en paralelo con KPI y metas; se recoge ahora antes
     # de construir el contexto que necesita total_count y los catálogos.
@@ -5460,59 +5269,11 @@ async def view_captaciones(
     _captacion_diag["list_ms"] = round((_perf["list_done"] - _perf["list_submit"]) * 1000, 1)
         
     total_pages = (total_count + limit - 1) // limit
-    worked_count = in_gestion_count + captados_count + descartados_count
-    _log_captacion_portal_card_consistency(worked_count, worked_portal_counts)
-    _captacion_diag["worked_total_runtime"] = worked_count
-    _captacion_diag["worked_portal_counts_runtime"] = worked_portal_counts
-    _captacion_diag["portal_rows_runtime"] = sum(
-        int(row.get("worked") or 0) for row in worked_portal_counts if isinstance(row, dict)
-    )
-    capture_rate = round((captados_count / worked_count) * 100, 1) if worked_count else 0
-    portfolio_count = pending_count + worked_count
-    volume_available_rate = round((pending_count / portfolio_count) * 100, 1) if portfolio_count else 0
-    # Es el complemento del porcentaje disponible para que ambos valores
-    # mostrados siempre reconcilien exactamente el 100% de la cartera.
-    volume_worked_rate = round(100 - volume_available_rate, 1) if portfolio_count else 0
-    management_rate = round((in_gestion_count / worked_count) * 100, 1) if worked_count else 0
-    captured_rate = round((captados_count / worked_count) * 100, 1) if worked_count else 0
-    discarded_rate = round((descartados_count / worked_count) * 100, 1) if worked_count else 0
-    contact_type_total = sum(contact_type_counts.values())
-    contact_corredor_rate = round((contact_type_counts["corredor"] / contact_type_total) * 100, 1) if contact_type_total else 0
-    contact_corredor_share = round((contact_type_counts["corredor"] / contact_type_total) * 100, 1) if contact_type_total else 0
-    contact_other_share = round(100 - contact_corredor_share, 1) if contact_type_total else 0
-    source_total = sum(row.get("count", 0) for row in source_counts)
-    for source in source_counts:
-        source["percentage"] = round((source["count"] / source_total) * 100, 1) if source_total else 0
-
-    # La tarjeta de origen mantiene todos los registros en la distribución:
-    # cuando hay demasiadas fuentes, muestra las dos principales y agrupa el
-    # resto en "Otros" para no perder propiedades ni sobrecargar la tarjeta.
-    if len(source_counts) > 3:
-        source_breakdown = [dict(source) for source in source_counts[:2]]
-        other_count = sum(source.get("count", 0) for source in source_counts[2:])
-        source_breakdown.append({
-            "value": "otros",
-            "label": "Otros",
-            "count": other_count,
-            "percentage": 0,
-        })
-    else:
-        source_breakdown = [dict(source) for source in source_counts]
-
-    if source_total:
-        shown_percentage = 0
-        for index, source in enumerate(source_breakdown):
-            if index == len(source_breakdown) - 1:
-                source["percentage"] = round(max(0, 100 - shown_percentage), 1)
-            else:
-                source["percentage"] = round((source["count"] / source_total) * 100, 1)
-                shown_percentage += source["percentage"]
-
-    source_primary = (
-        dict(source_counts[0])
-        if source_counts
-        else {"value": "sin_origen", "label": "Sin origen", "count": 0, "percentage": 0}
-    )
+    # Counts for the operational cards are unique property IDs, not root states.
+    captados_count = _operational_cards.get("captured", 0)
+    _captacion_diag["worked_total_runtime"] = _operational_cards.get("managed", 0)
+    _captacion_diag["worked_portal_counts_runtime"] = []
+    _captacion_diag["portal_rows_runtime"] = 0
     _perf["kpi_done"] = time.perf_counter()
     _captacion_diag["kpi_ms"] = round((_perf["kpi_done"] - _perf["kpi_start"]) * 1000, 1)
     _captacion_diag["kpi_cache_hit"] = _kpi_cache_mode
@@ -5571,35 +5332,19 @@ async def view_captaciones(
         "request": request,
         "items": items,
         "total_count": total_count,
-        "available_count": available_count,
-        "ready_to_contact_count": ready_to_contact_count,
-        "pending_count": pending_count,
-        "in_gestion_count": in_gestion_count,
-        "worked_count": worked_count,
+        "operational_cards": _operational_cards,
+        "current_queue": current_queue,
+        "queue_label": QUEUE_LABELS.get(current_queue, ""),
+        "queue_urls": {
+            key: "/captacion?" + urlencode({
+                "extraccion": current_extraccion,
+                **({"ejecutivo": current_ejecutivo} if current_ejecutivo else {}),
+                **({"cola": key} if key else {}),
+            }) + "#captacion-filter-toolbar"
+            for key in ("", *QUEUE_LABELS)
+        },
         "captados_count": captados_count,
         "descartados_count": descartados_count,
-        "capture_rate": capture_rate,
-        "portfolio_count": portfolio_count,
-        "volume_available_rate": volume_available_rate,
-        "volume_worked_rate": volume_worked_rate,
-        "management_rate": management_rate,
-        "captured_rate": captured_rate,
-        "discarded_rate": discarded_rate,
-        "contact_type_counts": contact_type_counts,
-        "contact_type_total": contact_type_total,
-        "contact_corredor_rate": contact_corredor_rate,
-        "contact_corredor_share": contact_corredor_share,
-        "contact_other_share": contact_other_share,
-        "contact_attempts": contact_attempts,
-        "effective_contacts": effective_contacts,
-        "contactability_pct": contactability_pct,
-        "contactability_result_buckets": contactability_result_buckets,
-        "contactability_insight": contactability_insight,
-        "worked_portal_counts": worked_portal_counts,
-        "source_counts": source_counts,
-        "source_total": source_total,
-        "source_primary": source_primary,
-        "source_breakdown": source_breakdown,
         "captacion_goal": captacion_goal,
         "goal_week_number": selected_goal_monday.isocalendar().week,
         "goal_week_range": goal_week_range,

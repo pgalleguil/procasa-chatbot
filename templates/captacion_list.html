@@ -300,6 +300,25 @@
             font-size: 0.95rem;
         }
 
+        .captacion-operational-grid { align-items: stretch; gap: 14px; margin-bottom: 12px; }
+        .captacion-operational-card.kpi-card {
+            display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
+            text-decoration: none; gap: 9px; min-height: 205px; padding: 19px 20px;
+        }
+        .captacion-operational-card.is-selected { border-color: var(--accent); }
+        .captacion-operational-heading { display: flex; align-items: center; justify-content: space-between; color: var(--text-secondary); font-size: .82rem; font-weight: 750; }
+        .captacion-operational-heading i { color: var(--text-secondary); }
+        .captacion-operational-value { font-size: clamp(32px, 2.6vw, 46px); line-height: 1.12; color: var(--text-primary); letter-spacing: -.04em; }
+        .captacion-operational-detail { font-size: .82rem; color: var(--text-secondary); }
+        .captacion-operational-note { font-size: .76rem; color: var(--text-secondary); line-height: 1.4; }
+        .captacion-operational-progress { height: 7px; display: block; background: var(--border-color); border-radius: 8px; overflow: hidden; }
+        .captacion-operational-progress > span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+        .captacion-operational-split { display: flex; gap: 16px; flex-wrap: wrap; font-size: .8rem; color: var(--text-secondary); }
+        .captacion-operational-split b { color: var(--text-primary); }
+        .captacion-operational-action { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); color: var(--text-primary); font-size: .78rem; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+        .captacion-scope-link { margin-left: 10px; color: inherit; text-decoration: underline; }
+        .captacion-operational-alert { margin: 0 0 12px; }
+        .captacion-operational-alert a { color: inherit; text-decoration: underline; }
         /* KPI CARDS */
         .kpi-grid {
             display: grid;
@@ -3961,286 +3980,62 @@
             </div>
         </div>
 
-        <div class="captacion-card-scope">
-            {{ current_ejecutivo if current_ejecutivo else "Todo el equipo" }} · Cartera actual
-        </div>
-
-        <div class="kpi-grid">
-            <button type="button" class="kpi-card kpi-model captacion-card kpi-volume-card kpi-model-link total"
-                aria-label="Cobertura de cartera: {{ worked_count }} de {{ portfolio_count }} propiedades trabajadas"
-                aria-pressed="false" onclick="window.location.href='/captacion'">
-                <span class="captacion-card__help-wrap captacion-info-wrap">
-                    <span class="captacion-info-trigger" role="button" tabindex="0" aria-label="Ayuda sobre cobertura de cartera" aria-expanded="false" aria-controls="captacion-card-help-coverage">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                    </span>
-                    <span id="captacion-card-help-coverage" class="captacion-info-popover captacion-card__help-popover" role="tooltip" hidden>
-                        <strong>¿Qué mide la cobertura?</strong>
-                        <span>Indica qué porcentaje de la cartera actual ya registra una gestión comercial real.</span>
-                        <strong>Cómo se calcula</strong>
-                        <span>Cobertura = propiedades trabajadas ÷ cartera actual elegible. Por contactar permanece dentro de la cartera como pendiente de acción.</span>
-                        <strong>Ten en cuenta</strong>
-                        <span>La tarjeta refleja el estado actual y la asignación actual del ejecutivo. Si una propiedad cambia de ejecutivo, pasa a contabilizarse en la cartera del nuevo responsable.</span>
-                        <span>Los filtros temporales por día o semana no recalculan estas tarjetas superiores; muestran la cartera actual.</span>
-                    </span>
-                </span>
-                <div class="kpi-model-body">
-                    <div class="kpi-model-label captacion-card__title">Cobertura de cartera</div>
-                    <div class="kpi-model-metric captacion-card__kpi">
-                        <span class="kpi-model-value captacion-card__kpi-value" data-kpi-percent="{{ volume_worked_rate }}">{{ "%.1f"|format(volume_worked_rate)|replace(".", ",") }}%</span>
-                        <span class="kpi-model-unit captacion-card__kpi-label">cobertura</span>
-                    </div>
-                    <div class="kpi-model-secondary captacion-card__context">Cartera actual: {{ "{:,}".format(portfolio_count)|replace(",", ".") }} propiedades</div>
-                    <div class="kpi-volume-coverage kpi-model-visual-heading captacion-card__section-label">
-                        <span class="kpi-volume-coverage-label">Avance de cartera</span>
-                    </div>
-                    <div class="kpi-model-visual-zone captacion-card__visual-zone">
-                        <div class="kpi-model-visual captacion-card__visual">
-                            <div class="kpi-volume-stack" role="img" aria-label="Cobertura de cartera: {{ "%.1f"|format(volume_worked_rate)|replace(".", ",") }}% trabajadas y {{ "%.1f"|format(volume_available_rate)|replace(".", ",") }}% pendientes">
-                                <span class="kpi-volume-stack-segment worked" style="--kpi-target-width: {{ ((worked_count * 100 / portfolio_count) if portfolio_count else 0) }}%"></span>
-                                 <span class="kpi-volume-stack-segment available" style="--kpi-target-width: {{ ((pending_count * 100 / portfolio_count) if portfolio_count else 0) }}%"></span>
-                            </div>
-                        </div>
-                        <div class="captacion-card__legend captacion-card__minimal-legend">
-                            <span class="captacion-card__legend-item"><span class="captacion-card__legend-dot worked"></span>{{ "{:,}".format(worked_count)|replace(",", ".") }} Trabajadas</span>
-                            <span class="captacion-card__legend-item"><span class="captacion-card__legend-dot pending"></span>{{ "{:,}".format(pending_count)|replace(",", ".") }} Pendientes</span>
-                        </div>
-                    </div>
-                    <div class="captacion-card__flex" aria-hidden="true"></div>
-                    <div class="kpi-model-footer captacion-card__footer">
-                        <div class="kpi-model-footer-content captacion-card__footer-content">
-                            {% if not worked_count %}
-                            La cartera actual todavía no registra propiedades trabajadas
-                            {% elif not pending_count %}
-                            Toda la cartera actual ya registra al menos una gestión
-                            {% else %}
-                            {% set pending_per_worked = pending_count / worked_count %}
-                            {% set pending_per_worked_rounded = ((pending_per_worked * 10 + 0.5)|int) / 10 %}
-                            Por cada propiedad trabajada, aún quedan aproximadamente {{ "%.1f"|format(pending_per_worked_rounded)|replace(".", ",") }} pendientes de gestión
-                            {% endif %}
-                        </div>
-                    </div>
-                </div>
-            </button>
-
-            <button type="button" class="kpi-card kpi-model captacion-card kpi-management-card kpi-model-link gestion {{ 'is-active' if current_estado == 'GRUPO_TRABAJADAS' }}"
-                aria-label="Resultado de gestión: {{ in_gestion_count }} propiedades en gestión"
-                aria-pressed="{{ 'true' if current_estado == 'GRUPO_TRABAJADAS' else 'false' }}" onclick="filterByGrupoEstado('GRUPO_TRABAJADAS')">
-                <span class="captacion-card__help-wrap captacion-info-wrap">
-                    <span class="captacion-info-trigger" role="button" tabindex="0" aria-label="Ayuda sobre resultado de gestión" aria-expanded="false" aria-controls="captacion-card-help-result">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                    </span>
-                    <span id="captacion-card-help-result" class="captacion-info-popover captacion-card__help-popover" role="tooltip" hidden>
-                        <strong>¿Qué muestra Resultado de gestión?</strong>
-                        <span>Resume cómo se encuentran actualmente las propiedades que ya fueron trabajadas.</span>
-                        <strong>En gestión</strong>
-                        <span>Incluye propiedades trabajadas que continúan abiertas. Por contactar queda fuera porque representa una acción pendiente, no una gestión realizada.</span>
-                        <strong>Captada</strong>
-                        <span>Corresponde a propiedades cuyo estado actual está registrado como captado.</span>
-                        <strong>Descartada</strong>
-                        <span>Incluye estados como corredor, teléfono inválido, publicación no disponible o expirada, no interesado y otros descartes registrados.</span>
-                        <strong>Ten en cuenta</strong>
-                        <span>La tarjeta excluye Por contactar y reconcilia En gestión, Captada y Descartadas sobre el mismo universo trabajado.</span>
-                    </span>
-                </span>
-                <div class="kpi-model-body">
-                    <div class="kpi-model-label captacion-card__title">Resultado de gestión</div>
-                    <div class="kpi-model-metric captacion-card__kpi">
-                        <span class="kpi-model-value captacion-card__kpi-value" data-kpi-count="{{ in_gestion_count }}">{{ in_gestion_count }}</span>
-                        <span class="kpi-model-unit captacion-card__kpi-label">en gestión</span>
-                    </div>
-                    <div class="kpi-model-secondary captacion-card__context">{{ "%.1f"|format(management_rate)|replace(".", ",") }}% de las {{ worked_count }} trabajadas</div>
-                    <div class="kpi-management-heading kpi-model-visual-heading captacion-card__section-label">
-                        <span class="kpi-management-heading-label">Resultado de las gestiones</span>
-                    </div>
-                    <div class="kpi-model-visual-zone captacion-card__visual-zone">
-                        <div class="kpi-model-visual captacion-card__visual">
-                            <div class="kpi-management-stack" role="img" aria-label="Resultado de las gestiones: {{ in_gestion_count }} en gestión, {{ captados_count }} captadas y {{ descartados_count }} descartadas">
-                                <span class="kpi-management-stack-segment management" style="--kpi-target-width: {{ ((in_gestion_count * 100 / worked_count) if worked_count else 0) }}%"></span>
-                                <span class="kpi-management-stack-segment captured" style="--kpi-target-width: {{ ((captados_count * 100 / worked_count) if worked_count else 0) }}%"></span>
-                                <span class="kpi-management-stack-segment discarded" style="--kpi-target-width: {{ ((descartados_count * 100 / worked_count) if worked_count else 0) }}%"></span>
-                            </div>
-                        </div>
-                        <div class="captacion-card__legend captacion-card__result-legend">
-                            <span class="captacion-card__result-item"><span><span class="captacion-card__legend-dot management"></span>En gestión</span><strong>{{ "%.1f"|format(management_rate)|replace(".", ",") }}%</strong></span>
-                            <span class="captacion-card__result-item"><span><span class="captacion-card__legend-dot captured"></span>Captada</span><strong>{{ "%.1f"|format(captured_rate)|replace(".", ",") }}%</strong></span>
-                            <span class="captacion-card__result-item"><span><span class="captacion-card__legend-dot discarded"></span>Descartadas</span><strong>{{ "%.1f"|format(discarded_rate)|replace(".", ",") }}%</strong></span>
-                        </div>
-                    </div>
-                    <div class="captacion-card__flex" aria-hidden="true"></div>
-                    <div class="kpi-model-footer captacion-card__footer">
-                        <div class="kpi-model-footer-content captacion-card__footer-content">
-                            {% set management_discard_gap = discarded_rate - management_rate %}
-                            {% set management_discard_gap_abs = management_discard_gap|abs %}
-                            {% set management_discard_gap_rounded = ((management_discard_gap_abs * 10 + 0.5)|int) / 10 %}
-                            {% if management_discard_gap_abs < 0.5 %}
-                            En gestión y descarte presentan una distribución similar
-                            {% elif management_discard_gap > 0 %}
-                            El descarte supera a las gestiones aún abiertas en {{ "%.1f"|format(management_discard_gap_rounded)|replace(".", ",") }} pp
-                            {% else %}
-                            Las gestiones aún abiertas superan al descarte en {{ "%.1f"|format(management_discard_gap_rounded)|replace(".", ",") }} pp
-                            {% endif %}
-                        </div>
-                    </div>
-                </div>
-            </button>
-
-            <div class="kpi-card kpi-model captacion-card kpi-contact-card" aria-label="Contactabilidad: {{ ("%.1f"|format(contactability_pct)|replace(".", ",") ~ "%") if contactability_pct is not none else "sin muestra" }}">
-                <span class="captacion-card__help-wrap captacion-info-wrap">
-                    <span class="captacion-info-trigger" role="button" tabindex="0" aria-label="Ayuda sobre contactabilidad" aria-expanded="false" aria-controls="captacion-card-help-contact">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                    </span>
-                    <span id="captacion-card-help-contact" class="captacion-info-popover captacion-card__help-popover" role="tooltip" hidden>
-                        <strong>¿Qué significa Contactabilidad?</strong>
-                        <span>Mide qué proporción de las propiedades con intento de contacto logró un contacto efectivo.</span>
-                        <strong>Cómo se calcula</strong>
-                        <span>Contactabilidad = propiedades únicas con contacto efectivo ÷ propiedades únicas con intento de contacto.</span>
-                        <span>La barra muestra visualmente las propiedades con contacto efectivo frente a las que tuvieron intento sin contacto efectivo.</span>
-                        <strong>Cuenta como efectivo</strong>
-                        <span>Contactado · Solicita llamada posterior</span>
-                        <strong>Intento sin contacto efectivo</strong>
-                        <span>Número inválido · No respondió · Ocupado · Mensaje enviado</span>
-                        <strong>Ten en cuenta</strong>
-                        <span>No interesado, Captada y Corredor son resultados comerciales y no forman parte del cálculo por sí solos. Los buckets muestran el último resultado válido por propiedad, sin duplicar eventos.</span>
-                    </span>
-                </span>
-                <div class="kpi-model-body">
-                    <div class="kpi-model-label captacion-card__title">Contactabilidad</div>
-                    <div class="kpi-model-metric captacion-card__kpi">
-                        {% if contactability_pct is not none %}
-                        <span class="kpi-model-value captacion-card__kpi-value" data-kpi-percent="{{ contactability_pct }}">{{ "%.1f"|format(contactability_pct)|replace(".", ",") }}%</span>
-                        {% else %}
-                        <span class="kpi-model-value captacion-card__kpi-value">—</span>
-                        {% endif %}
-                        <span class="kpi-model-unit captacion-card__kpi-label">contactabilidad</span>
-                    </div>
-                    {% set non_effective_contacts = [contact_attempts - effective_contacts, 0]|max %}
-                    <div class="kpi-contact-base kpi-model-secondary captacion-card__context">{{ effective_contacts }} contactos efectivos de {{ contact_attempts }} propiedades con intento</div>
-                    <div class="kpi-contact-distribution kpi-model-visual-heading captacion-card__section-label">
-                        <span class="kpi-contact-distribution-label">Resultado de contacto</span>
-                    </div>
-                    <div class="kpi-model-visual-zone captacion-card__visual-zone">
-                        <div class="kpi-contact-stack" role="img" aria-label="Contactabilidad: {{ effective_contacts }} propiedades con contacto efectivo y {{ [contact_attempts - effective_contacts, 0]|max }} sin contacto efectivo">
-                            <span class="kpi-contact-stack-segment effective" style="--kpi-target-width: {{ ((effective_contacts * 100 / contact_attempts) if contact_attempts else 0) }}%"></span>
-                            <span class="kpi-contact-stack-segment other" style="--kpi-target-width: {{ (((contact_attempts - effective_contacts) * 100 / contact_attempts) if contact_attempts and contact_attempts > effective_contacts else 0) }}%"></span>
-                        </div>
-                        <div class="kpi-contact-stack-caption" aria-hidden="true">
-                            <span><i class="kpi-contact-stack-caption-dot effective"></i>{{ effective_contacts }} Efectivos</span>
-                            <span><i class="kpi-contact-stack-caption-dot other"></i>{{ non_effective_contacts }} Sin contacto efectivo</span>
-                        </div>
-                        <div class="kpi-contact-results-heading">Resultado sin contacto</div>
-                        <div class="kpi-contact-results" aria-label="Desglose de resultados sin contacto">
-                            {% if contactability_result_buckets %}
-                            {% for bucket in contactability_result_buckets|sort(attribute='count', reverse=true) %}
-                            <div class="kpi-contact-result">
-                                <div class="kpi-contact-result-top"><span class="kpi-contact-result-count">{{ bucket.count }}</span></div>
-                                <div class="kpi-contact-result-label">{{ bucket.label }}</div>
-                            </div>
-                            {% endfor %}
-                            {% elif not contact_attempts %}
-                            <div class="captacion-card__contact-ratio">Sin intentos registrados</div>
-                            {% else %}
-                            <div class="captacion-card__contact-ratio">Todos los intentos registrados lograron contacto efectivo</div>
-                            {% endif %}
-                        </div>
-                    </div>
-                    <div class="captacion-card__flex" aria-hidden="true"></div>
-                    <div class="kpi-model-footer kpi-contact-footer captacion-card__footer">
-                        <div class="kpi-model-footer-content captacion-card__footer-content">
-                            {{ contactability_insight }}
-                        </div>
-                    </div>
-                </div>
+        <section id="captacion-operational-dashboard" aria-label="Cartera y acciones de captación">
+            {% set m = operational_cards %}
+            <div class="captacion-card-scope">
+                {{ current_ejecutivo if current_ejecutivo else (user_name if user_role == 'agente' else 'Todo el equipo') }} · {{ {'nueva': 'Nueva extracción', 'anterior': 'Extracción anterior', 'todos': 'Todas las extracciones'}.get(current_extraccion) }} · Cartera actual
+                <a class="captacion-scope-link" href="{{ queue_urls[''] }}">Ver cartera completa ({{ m.total }})</a>
             </div>
-
-            <div class="kpi-card kpi-model captacion-card kpi-source-card" aria-label="Intermediación por portal sobre propiedades trabajadas">
-                <span class="captacion-card__help-wrap captacion-info-wrap">
-                    <span class="captacion-info-trigger" role="button" tabindex="0" aria-label="Ayuda sobre intermediación por portal" aria-expanded="false" aria-controls="captacion-card-help-portal">
-                        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
-                    </span>
-                    <span id="captacion-card-help-portal" class="captacion-info-popover captacion-card__help-popover" role="tooltip" hidden>
-                        <strong>¿Qué significa Intermediación por portal?</strong>
-                        <span>Compara, entre las propiedades trabajadas de cada portal, qué proporción tiene al menos una detección válida de corredor.</span>
-                        <strong>Cómo se calcula</strong>
-                        <span>Tasa de corredor = propiedades trabajadas con una detección válida de corredor no reversada ÷ propiedades trabajadas elegibles del portal.</span>
-                        <strong>Interpretación</strong>
-                        <span>Una tasa menor indica que, entre las propiedades ya trabajadas, se ha detectado menor intermediación por corredores.</span>
-                        <strong>Ten en cuenta</strong>
-                        <span>La brecha de corredor es la diferencia absoluta entre las tasas observadas de los portales con muestra. Una detección posteriormente reversada no cuenta.</span>
-                        <span>No estar marcado como Corredor no significa que la propiedad esté confirmada como publicada directamente por su propietario.</span>
-                    </span>
-                </span>
-                <div class="kpi-model-body">
-                    {% set portal_insight_candidates = worked_portal_counts | selectattr('worked', 'gt', 0) | list %}
-                    {% if portal_insight_candidates|length >= 2 %}
-                    {% set portal_low_rate = portal_insight_candidates | sort(attribute='corredor_rate') | first %}
-                    {% set portal_high_rate = portal_insight_candidates | sort(attribute='corredor_rate', reverse=true) | first %}
-                    {% set portal_corridor_gap = (portal_high_rate.corredor_rate - portal_low_rate.corredor_rate) | abs %}
-                    {% set portal_other = namespace(item=None) %}
-                    {% for portal in portal_insight_candidates %}
-                    {% if portal.value != portal_low_rate.value %}
-                    {% set portal_other.item = portal %}
-                    {% endif %}
-                    {% endfor %}
-                    {% endif %}
-                    <div class="kpi-model-label captacion-card__title">Intermediación por portal</div>
-                    <div class="captacion-card__kpi captacion-card__portal-difference">
-                        {% if portal_insight_candidates|length >= 2 and portal_corridor_gap > 0 %}
-                        <span class="kpi-model-value captacion-card__kpi-value" data-kpi-percent="{{ portal_corridor_gap }}" data-kpi-suffix="">{{ "%.1f"|format(portal_corridor_gap)|replace(".", ",") }}</span>
-                        <span class="captacion-card__kpi-label">BRECHA DE CORREDOR</span>
-                        {% elif portal_insight_candidates|length >= 2 %}
-                        <span class="kpi-model-value captacion-card__kpi-value" data-kpi-percent="0" data-kpi-suffix="">0,0</span>
-                        <span class="captacion-card__kpi-label">BRECHA DE CORREDOR</span>
-                        {% else %}
-                        <span class="captacion-card__kpi-value">—</span>
-                        <span class="captacion-card__kpi-label">comparación no disponible</span>
-                        {% endif %}
-                    </div>
-                    <div class="kpi-source-heading kpi-model-visual-heading captacion-card__section-label">
-                        <span>Tasa de corredor</span>
-                    </div>
-                    <div class="captacion-card__visual-zone">
-                        <div class="captacion-card__portal-bars" aria-label="Tasa de corredor por portal">
-                            {% for portal in portal_insight_candidates %}
-                            <div class="captacion-card__portal-bar-row {% if portal.value|lower == 'toctoc' %}portal-toctoc{% elif portal.value|lower == 'yapo' %}portal-yapo{% else %}portal-other{% endif %}">
-                                <div class="captacion-card__portal-bar-head">
-                                    <span class="captacion-card__portal-bar-name"><span class="captacion-card__portal-dot"></span><span>{{ portal.label }} ({{ portal.worked }})</span></span>
-                                    <span>{{ ("%.1f"|format(portal.corredor_rate)|replace(".", ",") ~ "%") if portal.corredor_rate is not none else "—" }}</span>
-                                </div>
-                                <div class="captacion-card__portal-bar-track">
-                                    <span class="captacion-card__portal-bar-fill {% if portal.value|lower == 'toctoc' %}portal-toctoc{% elif portal.value|lower == 'yapo' %}portal-yapo{% else %}portal-other{% endif %}" style="--kpi-target-width: {{ portal.corredor_rate if portal.corredor_rate is not none else 0 }}%"></span>
-                                </div>
-                            </div>
-                            {% else %}
-                            <div class="kpi-portal-performance-empty">
-                                {% if worked_count %}Datos de origen no disponibles temporalmente{% else %}Sin propiedades trabajadas{% endif %}
-                            </div>
-                            {% endfor %}
-                        </div>
-                    </div>
-                    <div class="captacion-card__flex" aria-hidden="true"></div>
-                    <div class="kpi-model-footer kpi-source-footer captacion-card__footer">
-                        <div class="kpi-model-footer-content captacion-card__footer-content">
-                            {% if portal_insight_candidates|length >= 2 and portal_corridor_gap > 0 and portal_other.item and portal_low_rate.worked < portal_other.item.worked %}
-                            {{ portal_low_rate.label }} registra menor intermediación, con una muestra considerablemente menor que {{ portal_other.item.label }}
-                            {% elif portal_insight_candidates|length >= 2 and portal_corridor_gap > 0 %}
-                            {{ portal_low_rate.label }} registra menor intermediación observada
-                            {% elif portal_insight_candidates|length >= 2 %}
-                            Los portales muestran la misma tasa de intermediación observada
-                            {% else %}
-                            No hay muestra suficiente para comparar portales
-                            {% endif %}
-                        </div>
-                    </div>
-                </div>
+            <div class="kpi-grid captacion-operational-grid">
+                <a class="kpi-card captacion-operational-card{% if current_queue == 'pendientes' %} is-selected{% endif %}" href="{{ queue_urls.pendientes }}">
+                    <span class="captacion-operational-heading">Por gestionar <i class="fa-solid fa-list-check" aria-hidden="true"></i></span>
+                    <strong class="captacion-operational-value">{{ "{:,}".format(m.pending).replace(",", ".") }}</strong>
+                    <span class="captacion-operational-detail">{{ m.managed }} gestionadas de {{ m.assigned }} asignadas</span>
+                    <span class="captacion-operational-progress" role="progressbar" aria-label="Avance de cartera" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ m.coverage or 0 }}"><span style="width: {{ m.coverage or 0 }}%"></span></span>
+                    <span class="captacion-operational-detail">{% if m.coverage is not none %}{{ m.coverage|string|replace('.', ',') }}% de avance{% else %}Sin cartera asignada{% endif %}</span>
+                    {% if m.pending_closed %}<span class="captacion-operational-note">{{ m.pending_closed }} con estado cerrado heredado o sin crédito; revisar antes de contactar.</span>{% endif %}
+                    <span class="captacion-operational-action">Ver pendientes <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+                </a>
+                <a class="kpi-card captacion-operational-card{% if current_queue == 'seguimientos' %} is-selected{% endif %}" href="{{ queue_urls.seguimientos }}">
+                    <span class="captacion-operational-heading">Seguimientos <i class="fa-solid fa-calendar-check" aria-hidden="true"></i></span>
+                    <strong class="captacion-operational-value">{{ m.followups }}</strong>
+                    <span class="captacion-operational-detail">Compromisos programados hasta hoy</span>
+                    <span class="captacion-operational-split"><span><b>{{ m.overdue }}</b> vencidos</span><span><b>{{ m.today }}</b> para hoy</span></span>
+                    <span class="captacion-operational-note">{% if m.followups %}Prioriza los compromisos vencidos.{% else %}No hay seguimientos exigibles registrados.{% endif %}</span>
+                    <span class="captacion-operational-action">Ver seguimientos <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+                </a>
+                <a class="kpi-card captacion-operational-card{% if current_queue == 'contactos' %} is-selected{% endif %}" href="{{ queue_urls.contactos }}">
+                    <span class="captacion-operational-heading">Contactos efectivos <i class="fa-solid fa-comments" aria-hidden="true"></i></span>
+                    <strong class="captacion-operational-value">{{ m.effective }}</strong>
+                    <span class="captacion-operational-detail">De {{ m.attempts }} propiedades con intento</span>
+                    {% if m.contact_rate is not none %}
+                    <span class="captacion-operational-progress" role="progressbar" aria-label="Contactabilidad" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ m.contact_rate }}"><span style="width: {{ m.contact_rate }}%"></span></span>
+                    <span class="captacion-operational-detail">{{ m.contact_rate|string|replace('.', ',') }}% de contactabilidad</span>
+                    {% else %}<span class="captacion-operational-note">Sin intentos registrados en esta cartera.</span>{% endif %}
+                    <span class="captacion-operational-action">Ver contactos <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+                </a>
+                <a class="kpi-card captacion-operational-card{% if current_queue == 'captadas' %} is-selected{% endif %}" href="{{ queue_urls.captadas }}">
+                    <span class="captacion-operational-heading">Propiedades captadas <i class="fa-solid fa-house-circle-check" aria-hidden="true"></i></span>
+                    <strong class="captacion-operational-value">{{ m.captured }}</strong>
+                    <span class="captacion-operational-detail">Captaciones confirmadas en esta cartera</span>
+                    <span class="captacion-operational-note">Una propiedad se cuenta una sola vez, con confirmación registrada.</span>
+                    <span class="captacion-operational-action">Ver captadas <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></span>
+                </a>
             </div>
-        </div>
+            {% if m.unassigned or m.missing_cutoff %}
+            <p class="captacion-operational-note captacion-operational-alert">
+                {% if m.unassigned %}<a href="{{ queue_urls.sin_asignar }}">{{ m.unassigned }} propiedades sin asignar</a>. {% endif %}
+                {% if m.missing_cutoff %}{{ m.missing_cutoff }} asignadas sin fecha de extracción verificable, sin gestión acreditable ni clasificación como pendiente hasta verificar la fecha.{% endif %}
+            </p>
+            {% endif %}
+        </section>
 
         <section class="captacion-progress-panel" aria-label="Meta de gestión de captación">
             <div class="captacion-progress-heading">
                 <div class="captacion-progress-heading-copy">
                     <div class="captacion-progress-title">Meta de gestión de captación</div>
                     <div class="captacion-progress-context" title="Los cálculos se realizan según la hora de Chile.">
-                        {% if captacion_goal.mode == 'individual' %}{{ captacion_goal.name }}{% else %}Equipo activo de captación{% endif %}
+                        {% if captacion_goal.mode == 'individual' %}{{ captacion_goal.name }}{% else %}Equipo activo de captación{% endif %} · Todas las extracciones
                     </div>
                     {% if user_role == 'admin' %}
                     <a href="/captacion/reporte-semanal" class="captacion-progress-context captacion-report-link">
@@ -4559,6 +4354,7 @@
                 </div>
                 {% endif %}
                 </div>
+                {% if current_queue %}<input type="hidden" name="cola" value="{{ current_queue }}">{% endif %}
                 <input type="hidden" name="sort_by" value="{{ current_sort_by }}">
                 <input type="hidden" name="sort_dir" value="{{ current_sort_dir }}">
                 {% if not goal_is_current_week %}
@@ -4572,10 +4368,11 @@
             </form>
 
             {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
-            {% set has_any_filters = has_active_filters or temporal_filter_kind %}
+            {% set has_any_filters = has_active_filters or temporal_filter_kind or current_queue %}
             <div class="filter-toolbar-meta">
                 {% if has_any_filters %}
                 <div class="active-filter-chips" aria-label="Filtros activos">
+                    {% if current_queue %}<button type="button" class="active-filter-chip" data-filter-param="cola" onclick="clearCaptacionFilter(this)" title="Quitar selección de tarjeta">{{ queue_label }} <span class="chip-close" aria-hidden="true">×</span></button>{% endif %}
                     {% if temporal_filter_kind %}
                     <button type="button" class="active-filter-chip captacion-temporal-chip" onclick="clearTemporalFilter()" title="Quitar filtro temporal">
                         {{ temporal_filter_label }} <span class="chip-close" aria-hidden="true">×</span>
@@ -5393,6 +5190,9 @@
                 nextToolbar.querySelector('.captacion-advanced-toggle')?.setAttribute('aria-expanded', 'true');
             }
 
+            const currentDashboard = document.querySelector('#captacion-operational-dashboard');
+            const nextDashboard = nextDocument.querySelector('#captacion-operational-dashboard');
+            if (currentDashboard && nextDashboard) currentDashboard.replaceWith(nextDashboard);
             currentToolbar.replaceWith(nextToolbar);
             currentResults.replaceWith(nextResults);
             if (pushHistory) window.history.pushState({ captacionFilters: true }, '', url.toString());
@@ -5687,7 +5487,7 @@
 
         function clearCaptacionFilters() {
             const params = new URLSearchParams(window.location.search);
-            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana'].forEach(parameter => params.delete(parameter));
+            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana', 'cola'].forEach(parameter => params.delete(parameter));
             params.set('page', '1');
             window.location.search = params.toString();
         }

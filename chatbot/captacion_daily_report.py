@@ -16,6 +16,8 @@ import pytz
 
 from config import Config
 from captacion_management import LEDGER_COLLECTION, VALID_CREDIT_EVENT_TYPES
+from captacion_visibility import apply_captacion_visibility, captacion_new_extraction_query
+from captacion_kpis import VISIBLE_CLASSIFICATION_STATES
 from captacion_workforce import get_active_captacion_team
 from .whatsapp_client import (
     mask_whatsapp_recipient,
@@ -127,17 +129,28 @@ def _assignment_at_close(property_doc: dict, close_utc: datetime) -> tuple[str, 
     return (owner, assigned_at) if owner and assigned_at else None
 
 
-def _active_assignments(db, close_utc: datetime, team_ids: set[str]) -> dict[str, set[str]]:
+def _daily_new_extraction_query() -> dict:
+    """Same extraction and commercial visibility filters as the default CRM list."""
+    query = apply_captacion_visibility({
+        "origen": {"$exists": True, "$nin": [None, ""]},
+        "classification.state": {"$in": list(VISIBLE_CLASSIFICATION_STATES)},
+    })
+    query["$and"].append(captacion_new_extraction_query())
+    return query
+
+
+def _active_assignments(db, close_utc: datetime, team_ids: set[str], *, new_extraction_only: bool = False) -> dict[str, set[str]]:
     assignments: dict[str, set[str]] = defaultdict(set)
     collection = Config.get_captacion_collection(db)
-    for prop in collection.find({}, {"_id": 1, "gestion": 1}):
+    query = _daily_new_extraction_query() if new_extraction_only else {}
+    for prop in collection.find(query, {"_id": 1, "gestion": 1}):
         active = _assignment_at_close(prop, close_utc)
         if active and active[0] in team_ids:
             assignments[active[0]].add(str(prop.get("_id")))
     return assignments
 
 
-def _current_visible_assignments(db, team: list[dict]) -> dict[str, set[str]]:
+def _current_visible_assignments(db, team: list[dict], *, new_extraction_only: bool = False) -> dict[str, set[str]]:
     """Return the same operational population shown by GET /captacion.
 
     The daily activity remains anchored to the closed reporting period. The
@@ -152,6 +165,8 @@ def _current_visible_assignments(db, team: list[dict]) -> dict[str, set[str]]:
         "origen": {"$in": ["toctoc", "yapo"]},
         "classification.state": {"$in": ["DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"]},
     }
+    if new_extraction_only:
+        query = _daily_new_extraction_query()
     for prop in collection.find(query, {"_id": 1, "gestion": 1}):
         gestion = prop.get("gestion") or {}
         owner_id = str(gestion.get("ejecutivo_id") or "").strip()
@@ -192,7 +207,7 @@ def _credited_events(db, start_utc: datetime | None = None, end_utc: datetime | 
     return [row for row in rows if row.get("event_id") not in reversed_ids]
 
 
-def calculate_period_report(db, period_start: date | str, period_end: date | str) -> dict:
+def calculate_period_report(db, period_start: date | str, period_end: date | str, *, new_extraction_only: bool = False) -> dict:
     period_start = date.fromisoformat(str(period_start)) if not isinstance(period_start, date) else period_start
     period_end = date.fromisoformat(str(period_end)) if not isinstance(period_end, date) else period_end
     if period_end < period_start:
@@ -202,8 +217,8 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
     period_days = (period_end - period_start).days + 1
     team = get_active_captacion_team(db, period_end)
     team_by_id = {str(member["id"]): member for member in team}
-    assignments = _active_assignments(db, end_utc, set(team_by_id))
-    visible_portfolios = _current_visible_assignments(db, team)
+    assignments = _active_assignments(db, end_utc, set(team_by_id), new_extraction_only=True) if new_extraction_only else _active_assignments(db, end_utc, set(team_by_id))
+    visible_portfolios = _current_visible_assignments(db, team, new_extraction_only=True) if new_extraction_only else _current_visible_assignments(db, team)
     # La cartera es la fotografía operativa del momento de generación; nunca
     # se incorporan eventos fechados en el futuro respecto de esa ejecución.
     events = _credited_events(db, end_utc=datetime.now(timezone.utc))
@@ -273,7 +288,7 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
         "executives": rows,
         "sources": {
             "management": f"{LEDGER_COLLECTION}.event_type in {sorted(VALID_CREDIT_EVENT_TYPES)}, credited=true, occurred_at",
-            "assignment": "GET /captacion -> get_captacion_list: current assigned property, origen in {toctoc,yapo}, visible classification state",
+            "assignment": ("GET /captacion -> nueva extracción + commercial visibility" if new_extraction_only else "GET /captacion -> get_captacion_list: current assigned property, origen in {toctoc,yapo}, visible classification state"),
             "deduplication": "property_id unique per executive/day for daily metric; unique property per executive for accumulated metric",
         },
         "period_target_days": period_days,
@@ -282,7 +297,7 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
 
 def calculate_daily_report(db, period: date | str) -> dict:
     period = date.fromisoformat(str(period)) if not isinstance(period, date) else period
-    return calculate_period_report(db, period, period)
+    return calculate_period_report(db, period, period, new_extraction_only=True)
 
 
 def _calculate_daily_report_with_retry(db, report_date: date) -> dict:

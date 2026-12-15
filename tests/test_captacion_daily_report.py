@@ -174,3 +174,49 @@ def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch
     assert fresh["pending_team"] == 4
     assert fresh["availability_pct"] == 100
     assert fresh["executives"][0]["avance_cartera"] == 0
+
+
+def test_monday_weekly_uses_same_extraction_scope_and_outcomes(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import chatbot.captacion_weekly_report as weekly
+    import chatbot.captacion_daily_report as daily
+
+    start, end = date(2026, 12, 14), date(2026, 12, 18)
+    actor = "a"
+    cutoff = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+    members = [{"id": actor, "name": "Hernán Castro"}]
+    monkeypatch.setattr(weekly, "get_active_captacion_team", lambda db, day: members)
+    monkeypatch.setattr(weekly, "_new_extraction_cutoffs", lambda db: {"new": cutoff, "pending": cutoff})
+    monkeypatch.setattr(weekly, "_active_assignments", lambda db, close, ids, **kw: {actor: {"new", "pending"}} if kw.get("new_extraction_only") else {actor: {"old", "new", "pending"}})
+    def current_report(db, start, end, **kw):
+        assert kw["new_extraction_only"]
+        return {"executives": [{"user_id": actor, "name": "Hernán Castro", "total_asignadas": 2,
+                                "total_gestionadas_acumuladas": 1, "avance_cartera": 50.0,
+                                "pendientes": 1, "cobertura_dias": 0.1}]}
+    monkeypatch.setattr(weekly, "calculate_period_report", current_report)
+    def event(pid, day, eid, result="contacted", credited=True):
+        occurred = datetime(2026, 12, day, 15, tzinfo=timezone.utc)
+        return {"property_id": pid, "actor_user_id": actor, "actor": "Hernán Castro",
+                "event_id": eid, "occurred_at": occurred, "local_date": occurred.date().isoformat(),
+                "event_type": "management_confirmed", "result": result,
+                "credited": credited, "commercially_valid": True, "contact_effective": True}
+    monkeypatch.setattr(weekly, "get_captacion_management_rows_for_week", lambda *args: [
+        event("old", 17, "old"), event("new", 15, "pre-extraction"),
+        event("new", 17, "actual"), event("new", 17, "repeat"),
+    ])
+    snapshot = weekly.build_operational_weekly_snapshot(object(), start, end, is_test=False)
+    op = snapshot["weekly_operational"]
+    assert op["team_done"] == 1 and op["team_goal"] == 30
+    assert op["total_assigned"] == 2 and op["pending"] == 1
+    assert snapshot["executives"][0]["daily_counts"] == [0, 0, 0, 1, 0]
+    assert snapshot["executives"][0]["daily_assigned_counts"] == [0, 0, 2, 2, 2]
+    assert sum(group["total"] for group in snapshot["outcome_groups"].values()) == 1
+    message = weekly.assemble_operational_weekly_message(snapshot)
+    assert "Gestión Semanal de Captación" in message
+    assert "_Indicadores correspondientes a la nueva extracción de propiedades._" in message
+    assert "Yapo" not in message
+    assert all(weekly.validate_official_report(snapshot, message).values())
+    monday = weekly.CHILE.localize(datetime(2026, 12, 21, 8, 30))
+    assert weekly.weekly_production_window_open(monday)
+    assert not daily.daily_production_window_open(monday)
+    assert daily.daily_production_window_open(monday + timedelta(days=1))

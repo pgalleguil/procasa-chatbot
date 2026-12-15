@@ -45,11 +45,13 @@ def test_message_is_compact_and_reconciles():
     assert "👥 *Equipo*\nCumplimiento diario: *13/20 · 65%*" in message
     assert "*A* ██████████" in message
     assert "Día: *10/10 · 100%* · Avance: 8 de 20 · 40,0%" in message
-    assert "Cobertura de cartera: 2 ejecutivos bajo 5 días" in message
+    assert "*Cobertura de cartera:* 2 ejecutivos bajo 5 días" in message
     assert "A bajo 5 días · 12 pendientes ≈ 1,2 días" in message
     assert "B bajo 5 días · 7 pendientes ≈ 0,7 días" in message
     assert "```" not in message
-    assert "Disponibilidad:" in message
+    assert "*Disponibilidad:* 19 propiedades pendientes de gestión" in message
+    assert "_Indicadores correspondientes a la nueva extracción de propiedades._" in message
+    assert "Yapo" not in message
     assert "datos" not in message
 
 
@@ -75,7 +77,7 @@ def test_coverage_message_when_everyone_has_at_least_five_days():
         row["pendientes"] = 50
         row["cobertura_dias"] = 5
     message = build_whatsapp_message(report)
-    assert "Cobertura de cartera: Todos con ≥5 días disponibles" in message
+    assert "*Cobertura de cartera:* Todos con ≥5 días de gestión disponibles" in message
     assert "datos" not in message
 
 
@@ -85,7 +87,7 @@ def test_coverage_message_when_one_executive_is_below_five_days():
     report["executives"][0].update({"name": "Hernán", "pendientes": 43, "cobertura_dias": 4.3})
     report["coverage_below_threshold_count"] = 1
     message = build_whatsapp_message(report)
-    assert "Cobertura de cartera: Hernán bajo 5 días · 43 pendientes ≈ 4,3 días" in message
+    assert "*Cobertura de cartera:* Hernán bajo 5 días · 43 pendientes ≈ 4,3 días" in message
 
 
 def test_coverage_message_uses_singular_and_plural_labels():

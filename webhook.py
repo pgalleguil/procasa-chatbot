@@ -4925,6 +4925,7 @@ async def view_captaciones(
     _perf["list_submit"] = time.perf_counter()
     _list_perf = {}
     _list_mongo_spans = []
+    _filter_catalogs = {}
 
     def _run_captacion_list():
         from chatbot.storage import set_dashboard_perf_context, reset_dashboard_perf_context
@@ -4956,6 +4957,7 @@ async def view_captaciones(
                 gestion_week_start=temporal_week_start,
                 perf_context=_list_perf,
                 return_portals=True,
+                filter_catalogs=_filter_catalogs,
             )
         finally:
             reset_dashboard_perf_context(_mongo_token)
@@ -5549,8 +5551,19 @@ async def view_captaciones(
     current_moneda = selected_price_currency
     current_monto_desde = str(monto_desde or "").strip()
     current_monto_hasta = str(monto_hasta or "").strip()
-    available_portal_values = {item["value"] for item in available_portals}
-    current_portal = portal if portal in available_portal_values else ""
+    current_portal = portal or ""
+    # Keep active invalid selections removable; all other choices come from
+    # the same RBAC-scoped list query, not the dashboard KPI aggregates.
+    filter_communes = list(_filter_catalogs.get("communes", comunas_clean))
+    from comuna_utils import normalize_commune_canonical
+    selected_commune_keys = {normalize_commune_canonical(c): c for c in current_comunas}
+    filter_communes = [c for c in filter_communes if normalize_commune_canonical(c) not in selected_commune_keys]
+    filter_communes = sorted(set(filter_communes + current_comunas), key=str.casefold)
+    if "executives" in _filter_catalogs:
+        matching_executives = set(_filter_catalogs["executives"])
+        executives = [name for name in executives if name in matching_executives or name == current_ejecutivo]
+        if current_ejecutivo and current_ejecutivo not in executives:
+            executives.append(current_ejecutivo)
     current_classification = classification or ""
 
     _context_started = time.perf_counter()
@@ -5599,7 +5612,9 @@ async def view_captaciones(
         "temporal_filter_value": temporal_date or temporal_week_start or "",
         "temporal_filter_label": temporal_filter_label,
         "temporal_context": temporal_context,
-        "comunas": comunas_clean,
+        "comunas": filter_communes,
+        "available_statuses": _filter_catalogs.get("statuses", []),
+        "available_extractions": _filter_catalogs.get("extractions", []),
         "available_ops": available_ops,
         "user_role": user_role,
         "user_name": user_name,

@@ -32,7 +32,7 @@ from owner_confidence import (
     detect_source_price_warning,
     resolve_price_display,
 )
-from captacion_goals import can_manage_captacion
+from captacion_goals import can_manage_captacion, CAPTACION_PRIVILEGED_ROLES
 from captacion_management import (
     bump_captacion_kpi_revision,
     confirm_management_attempt,
@@ -807,7 +807,126 @@ def resolve_operacion(details: dict) -> str:
     return "VENTA"
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None):
+
+def _captacion_commune_pattern(slug):
+    # Comparación de alias históricos sin acentos, guiones ni mayúsculas.
+    accents = {"a": "[aáàäâ]", "e": "[eéèëê]", "i": "[iíìïî]",
+               "o": "[oóòöô]", "u": "[uúùüû]", "n": "[nñ]"}
+    pattern = "".join(r"[\s_-]+" if ch == "-" else accents.get(ch, re.escape(ch)) for ch in slug)
+    return re.compile(r"^\s*" + pattern + r"\s*$", re.I)
+
+
+def _captacion_filter_catalogs(coll, db, query, facet_conditions, *,
+                                include_all=False, include_executives=False,
+                                current_status=None):
+    """Return real options across the full matching population, not a page.
+
+    The shared match keeps the visibility and access-control clauses, phone,
+    price, classification and temporal restrictions. Only named user-selectable
+    predicates can be omitted. One aggregation, bounded by distinct values;
+    no stale global caches or transfer of individual listings.
+    """
+    shared = dict(query)
+    removable = tuple(facet_conditions.values())
+    shared["$and"] = [clause for clause in query.get("$and", [])
+                      if not any(clause is own for own in removable)]
+    if not shared["$and"]:
+        shared.pop("$and")
+
+    def branch(name, tail):
+        others = [clause for key, clause in facet_conditions.items() if key != name]
+        return ([{"$match": {"$and": others}}] if others else []) + tail
+
+    def group_fields(*fields):
+        return [{"$group": {"_id": {str(i): "$" + field for i, field in enumerate(fields)}}}]
+
+    facets = {
+        "portal": branch("portal", group_fields("origen")),
+        "operation": branch("operation", group_fields("operacion", "tipo_operacion",
+                                                      "operation", "details.operacion", "details.tipo_operacion")),
+        "property_type": branch("property_type", group_fields("tipo_propiedad", "property_type",
+                                                               "details.tipo_propiedad", "details.tipo")),
+    }
+    if include_all:
+        facets.update({
+            "commune": branch("commune", group_fields("comuna", "details.comuna", "comuna_slug", "details.comuna_norm")),
+            "status": branch("status", group_fields("gestion.estado")),
+            "new_extraction": branch("extraction", [{"$match": captacion_new_extraction_query()}, {"$limit": 1}, {"$project": {"_id": 1}}]),
+            "old_extraction": branch("extraction", [{"$match": {"$nor": [captacion_new_extraction_query()]}}, {"$limit": 1}, {"$project": {"_id": 1}}]),
+        })
+        if include_executives:
+            facets["executive"] = branch("executive", group_fields("gestion.ejecutivo_asignado", "gestion.ejecutivo_id"))
+    rows = list(coll.aggregate([{"$match": shared}, {"$facet": facets}]))
+    data = rows[0] if rows else {}
+
+    def values(name):
+        return [row.get("_id") or {} for row in data.get(name, [])]
+
+    portal_values = sorted({row["0"] for row in values("portal") if isinstance(row.get("0"), str) and row["0"].strip()}, key=str.casefold)
+    operations = {operation for row in values("operation") for raw in row.values()
+                  for operation in ("venta", "arriendo") if operation in str(raw or "").casefold()}
+    types = {normalize_captacion_property_type(raw) for row in values("property_type")
+             for raw in row.values() if raw}
+    result = {
+        "portals": [{"value": value, "label": format_captacion_portal_label(value)} for value in portal_values],
+        "operations": sorted(operations),
+        "property_types": [{"value": value, "label": value.title()} for value in sorted(types - {""})],
+    }
+    if not include_all:
+        return result
+
+    communes = {}
+    for row in values("commune"):
+        for raw in (row.get("0"), row.get("1"), row.get("2"), row.get("3")):
+            if not raw:
+                continue
+            slug = normalize_commune_canonical(raw)
+            if not slug:
+                continue
+            label = str(raw).strip().replace("-", " ").replace("_", " ").title()
+            # Prefer an actual label (including accents) over a bare slug.
+            if slug not in communes or (communes[slug].isascii() and not label.isascii()):
+                communes[slug] = label
+    result["communes"] = sorted(communes.values(), key=str.casefold)
+
+    state_values = {row.get("0") for row in values("status")}
+    pending_values = set(AVAILABLE_STATES)
+    options = {}
+    for value in state_values:
+        if value in pending_values:
+            options["NUEVO"] = "Nuevos"
+        elif isinstance(value, str) and value.strip():
+            options[value] = {"GESTION": "En gestión (legado)"}.get(value, value)
+    if current_status and current_status not in options:
+        labels = {"GRUPO_TRABAJADAS": "Trabajadas", "GRUPO_GESTION": "En gestión",
+                  "GRUPO_CAPTADO": "Captadas", "GRUPO_DESCARTADO": "Descartadas",
+                  "NUEVO": "Nuevos", "GESTION": "En gestión (legado)"}
+        options[current_status] = labels.get(current_status, current_status)
+    result["statuses"] = [{"value": value, "label": label} for value, label in
+                          sorted(options.items(), key=lambda pair: (pair[0] != "NUEVO", pair[1].casefold()))]
+    result["extractions"] = [value for value, key in (("nueva", "new_extraction"), ("anterior", "old_extraction")) if data.get(key)]
+
+    if include_executives:
+        names = set()
+        assigned_ids = set()
+        for row in values("executive"):
+            name, executive_id = row.get("0"), row.get("1")
+            if name:
+                names.add(str(name))
+            elif executive_id:
+                assigned_ids.add(str(executive_id))
+            else:
+                names.add("Sin asignar")
+        if assigned_ids:
+            for user in db["usuarios"].find({"rol": "agente"}, {"nombre": 1}):
+                if str(user.get("_id")) in assigned_ids or user.get("nombre") in assigned_ids:
+                    if user.get("nombre"):
+                        names.add(user["nombre"])
+        result["executives"] = sorted(names, key=str.casefold)
+    return result
+
+
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -818,18 +937,22 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "classification.state": {"$in": list(VISIBLE_CLASSIFICATION_STATES)}
     })
 
-    def add_condition(condition):
-        """Combine independent filters without overwriting another $or."""
+    facet_conditions = {}
+
+    def add_condition(condition, facet=None):
+        """Combine filters; tag only removable UI filters, never RBAC."""
         query.setdefault("$and", []).append(condition)
+        if facet:
+            facet_conditions[facet] = condition
     
     # RBAC & Filtering
-    if user_role in ["admin", "supervisor"]:
+    if user_role in CAPTACION_PRIVILEGED_ROLES:
         if executive_filter and executive_filter not in ["Todos", "", None]:
             if executive_filter in ["Sin asignar", "__unassigned__"]:
-                add_condition({"$or": [
-                    {"gestion.ejecutivo_id": {"$exists": False}},
-                    {"gestion.ejecutivo_id": None},
-                ]})
+                add_condition({
+                    "gestion.ejecutivo_id": {"$in": [None, ""]},
+                    "gestion.ejecutivo_asignado": {"$in": [None, ""]},
+                }, "executive")
             else:
                 executive_doc = db["usuarios"].find_one(
                     {"nombre": executive_filter}, {"email": 1}
@@ -845,7 +968,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
                             {"gestion.ejecutivo_id": {"$in": executive_ids}},
                         ]},
                     ]},
-                ]})
+                ]}, "executive")
     elif user_role == "agente":
         assignment_clauses = []
         # Canonico: matchear por ejecutivo_id
@@ -872,11 +995,12 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             if norm:
                 commune_clauses.extend([
                     {"comuna_slug": norm},
-                    {"comuna": re.compile(f"^{re.escape(commune)}$", re.I)},
+                    {"comuna": _captacion_commune_pattern(norm)},
+                    {"details.comuna": _captacion_commune_pattern(norm)},
                     {"details.comuna_norm": norm},
                 ])
         if commune_clauses:
-            add_condition({"$or": commune_clauses})
+            add_condition({"$or": commune_clauses}, "commune")
     
     if classification_filter and classification_filter != "Todos":
         query["classification.state"] = classification_filter
@@ -894,51 +1018,20 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         elif status_filter in ("GRUPO_DESCARTADO", "DESCARTADO"):
             query["gestion.estado"] = {"$in": terminal_states}
         elif status_filter == "NUEVO":
-            query["gestion.estado"] = "NUEVO"
+            query["gestion.estado"] = {"$in": list(AVAILABLE_STATES)}
         else:
             query["gestion.estado"] = status_filter
-    
+        add_condition({"gestion.estado": query.pop("gestion.estado")}, "status")
+
     if operacion_filter:
         op_pattern = re.compile(re.escape(operacion_filter), re.I)
         add_condition({"$or": [
             {"operacion": op_pattern},
             {"tipo_operacion": op_pattern},
-        ]})
-
-    # Catálogo normalizado para que "casa" y "casas" aparezcan como una sola opción.
-    type_catalog_query = dict(query)
-    if "$and" in type_catalog_query:
-        type_catalog_query["$and"] = list(type_catalog_query["$and"])
-    type_cache_key = repr(type_catalog_query)
-    type_cache = getattr(get_captacion_list, "_property_type_cache", {})
-    type_cache_record = type_cache.get(type_cache_key)
-    type_cache_ttl = 300
-    if type_cache_record and (get_chile_now() - type_cache_record[0]).total_seconds() < type_cache_ttl:
-        available_property_types = type_cache_record[1]
-    else:
-        type_rows = list(coll.aggregate([
-            {"$match": type_catalog_query},
-            {"$project": {"tipo_catalogo": {"$ifNull": [
-                "$tipo_propiedad",
-                {"$ifNull": ["$property_type", {"$ifNull": ["$details.tipo_propiedad", "$details.tipo"]}]},
-            ]}}},
-            {"$match": {"tipo_catalogo": {"$nin": [None, ""]}}},
-            {"$group": {"_id": "$tipo_catalogo"}},
-        ]))
-        type_values = {}
-        for row in type_rows:
-            canonical_value = normalize_captacion_property_type(row.get("_id"))
-            if canonical_value:
-                type_values.setdefault(canonical_value, canonical_value)
-        available_property_types = [
-            {"value": value, "label": value.title()}
-            for value in sorted(type_values.values(), key=lambda item: item.casefold())
-        ]
-        type_cache[type_cache_key] = (get_chile_now(), available_property_types)
-        if len(type_cache) > 128:
-            oldest_key = min(type_cache, key=lambda key: type_cache[key][0])
-            type_cache.pop(oldest_key, None)
-        get_captacion_list._property_type_cache = type_cache
+            {"operation": op_pattern},
+            {"details.operacion": op_pattern},
+            {"details.tipo_operacion": op_pattern},
+        ]}, "operation")
 
     if property_type_filter:
         property_type_pattern = _captacion_property_type_pattern(property_type_filter)
@@ -947,7 +1040,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             {"property_type": property_type_pattern},
             {"details.tipo_propiedad": property_type_pattern},
             {"details.tipo": property_type_pattern},
-        ]})
+        ]}, "property_type")
 
     price_condition = _captacion_price_range_condition(
         price_currency, price_min=price_min, price_max=price_max
@@ -989,14 +1082,8 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     # El filtro temporal usa la misma fuente de gestiones acreditadas que la
     # tarjeta de metas. Se traduce a IDs de propiedades antes de contar/listar
     # para que el contador y la paginación respeten todos los filtros actuales.
-    temporal_portal_base_query = None
-    temporal_property_values = None
     if gestion_date or gestion_week_start:
         from captacion_goals import get_captacion_management_rows
-
-        temporal_portal_base_query = dict(query)
-        if "$and" in temporal_portal_base_query:
-            temporal_portal_base_query["$and"] = list(temporal_portal_base_query["$and"])
 
         try:
             if gestion_date:
@@ -1023,7 +1110,6 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
                     object_ids.append(ObjectId(property_value))
                 except Exception:
                     string_ids.append(property_value)
-            temporal_property_values = object_ids + string_ids
 
             temporal_clauses = []
             if object_ids:
@@ -1035,99 +1121,44 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             # Un parámetro temporal inválido nunca debe ampliar el universo.
             add_condition({"_id": None})
 
-    # Se calcula sin el portal elegido para que el selector muestre solo los
-    # portales que realmente tienen registros en el alcance actual del usuario.
-    # El selector de portal depende del alcance actual (RBAC + filtros), por
-    # lo que se cachea por consulta y no como catálogo global. Así se conserva
-    # exactamente qué opciones quedan disponibles para cada combinación de
-    # filtros, evitando repetir el distinct en cada petición idéntica.
-    portal_cache_key = repr(query)
-    portal_cache = getattr(get_captacion_list, "_portal_cache", {})
-    portal_cache_rec = portal_cache.get(portal_cache_key)
-    portal_cache_ttl = 300
-    if portal_cache_rec and (get_chile_now() - portal_cache_rec[0]).total_seconds() < portal_cache_ttl:
-        available_portal_values = portal_cache_rec[1]
-        if perf_context is not None:
-            perf_context["portal_catalog_cache"] = "hit"
-    else:
-        if temporal_property_values and temporal_portal_base_query is not None:
-            # El filtro temporal ya resolvió IDs concretos desde el ledger.
-            # Consultar esos pocos documentos evita un distinct sobre toda la
-            # cartera, que era el outlier del fast path diario/semanal.
-            temporal_portal_query = dict(temporal_portal_base_query)
-            temporal_portal_query.setdefault("$and", []).append({
-                "_id": {"$in": temporal_property_values}
-            })
-            portal_documents = coll.find(temporal_portal_query, {"origen": 1})
-            available_portal_values = sorted({
-                str(document.get("origen")).strip()
-                for document in portal_documents
-                if document.get("origen") and str(document.get("origen")).strip()
-            }, key=str.casefold)
-        else:
-            available_portal_values = sorted({
-                str(origin).strip()
-                for origin in coll.distinct("origen", query)
-                if origin and str(origin).strip()
-            }, key=str.casefold)
-        portal_cache[portal_cache_key] = (get_chile_now(), available_portal_values)
-        # Evita que combinaciones de filtros históricas acumulen memoria.
-        if len(portal_cache) > 128:
-            oldest_key = min(portal_cache, key=lambda key: portal_cache[key][0])
-            portal_cache.pop(oldest_key, None)
-        get_captacion_list._portal_cache = portal_cache
-        if perf_context is not None:
-            perf_context["portal_catalog_cache"] = "miss"
-    _l_portal = _perf_time.perf_counter()
-    available_portals = [
-        {"value": origin, "label": format_captacion_portal_label(origin)}
-        for origin in available_portal_values
-    ]
-
-    if portal_filter in available_portal_values:
-        query["origen"] = portal_filter
-
+    # Un filtro explícito jamás se ignora aunque tenga cero coincidencias.
+    if portal_filter:
+        add_condition({"origen": portal_filter}, "portal")
     if extraction_filter == "nueva":
-        add_condition(captacion_new_extraction_query())
+        add_condition(captacion_new_extraction_query(), "extraction")
     elif extraction_filter == "anterior":
-        add_condition({"$nor": [captacion_new_extraction_query()]})
-    
-    # El listado no se cachea: sus estados cambian desde la vista de detalle
-    # y debe reflejar la actualización inmediatamente al volver a la tabla.
-    # La cuenta y la página se obtienen juntas más abajo con un único $facet.
-    total_count = None
+        add_condition({"$nor": [captacion_new_extraction_query()]}, "extraction")
+
+    # Catálogos cruzados: misma visibilidad, RBAC y filtros de la consulta;
+    # cada faceta excluye exclusivamente su propio criterio.
+    catalogs = _captacion_filter_catalogs(
+        coll, db, query, facet_conditions,
+        include_all=filter_catalogs is not None,
+        include_executives=user_role in CAPTACION_PRIVILEGED_ROLES,
+        current_status=status_filter,
+    )
+    available_ops = catalogs["operations"]
+    available_portals = catalogs["portals"]
+    available_property_types = catalogs["property_types"]
+    if filter_catalogs is not None:
+        filter_catalogs.update(catalogs)
+    # Mantener la selección explícita para que se pueda quitar si ya no existe.
+    if operacion_filter in ("venta", "arriendo") and operacion_filter not in available_ops:
+        available_ops.append(operacion_filter)
+    if portal_filter and not any(row["value"] == portal_filter for row in available_portals):
+        available_portals.append({"value": portal_filter, "label": format_captacion_portal_label(portal_filter) + " (sin resultados)"})
+    if property_type_filter:
+        selected_type = normalize_captacion_property_type(property_type_filter)
+        if selected_type and not any(row["value"] == selected_type for row in available_property_types):
+            available_property_types.append({"value": selected_type, "label": selected_type.title() + " (sin resultados)"})
+    _l_portal = _perf_time.perf_counter()
     _l_count = _l_portal
-    
-    # Available ops: resultado estático por colección, cache global 300s.
-    # No depende de RBAC ni filtros, así que no debe recalcularse por request.
-    _global_ops_cache = getattr(get_captacion_list, '_ops_cache', None)
-    if _global_ops_cache and (get_chile_now() - _global_ops_cache[0]).total_seconds() < 300:
-        available_ops = _global_ops_cache[1]
-        if perf_context is not None:
-            perf_context["operation_catalog_cache"] = "hit"
-    else:
-        pipeline_ops = [
-            {"$match": apply_captacion_visibility({
-                "origen": {"$exists": True, "$nin": [None, ""]},
-                "classification.state": {"$in": list(VISIBLE_CLASSIFICATION_STATES)},
-            })},
-            {"$group": {"_id": None, "ops": {"$addToSet": "$operacion"}}}
-        ]
-        ops_result = list(coll.aggregate(pipeline_ops))
-        raw_ops = ops_result[0]["ops"] if ops_result else []
-        available_ops = []
-        for o in raw_ops:
-            if o and "venta" in str(o).lower():
-                available_ops.append("venta")
-            if o and "arr" in str(o).lower():
-                available_ops.append("arriendo")
-        if not available_ops:
-            available_ops = ["venta", "arriendo"]
-        get_captacion_list._ops_cache = (get_chile_now(), available_ops)
-        if perf_context is not None:
-            perf_context["operation_catalog_cache"] = "miss"
-    _l_ops = _perf_time.perf_counter()
-    
+    _l_ops = _l_portal
+    total_count = None
+    if perf_context is not None:
+        perf_context["portal_catalog_cache"] = "live"
+        perf_context["operation_catalog_cache"] = "live"
+
     skip = (page - 1) * limit
     sort_fields = {
         "comuna": "captacion_comuna_sort",
@@ -1445,55 +1476,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
 
 
 def warm_captacion_shared_catalogs():
-    """Precalienta catálogos globales usados por la primera vista.
+    """Compatibility hook: contextual catalogs cannot be warmed globally."""
+    return {"portal_count": 0, "operation_count": 0, "elapsed_ms": 0.0}
 
-    Los catálogos no dependen del usuario, paginación ni ordenamiento. Se
-    preparan una vez fuera del request para que el primer visitante no pague
-    los ``distinct``/agregados de infraestructura del formulario.
-    """
-    warm_started = _perf_time.perf_counter()
-    db = get_db()
-    coll = get_captacion_collection(db)
-    base_query = apply_captacion_visibility({
-        "origen": {"$exists": True, "$nin": [None, ""]},
-        "classification.state": {"$in": list(VISIBLE_CLASSIFICATION_STATES)},
-    })
-    now = get_chile_now()
-
-    portal_cache = getattr(get_captacion_list, "_portal_cache", {})
-    base_key = repr(base_query)
-    portal_values = sorted({
-        str(origin).strip()
-        for origin in coll.distinct("origen", base_query)
-        if origin and str(origin).strip()
-    }, key=str.casefold)
-    portal_cache[base_key] = (now, portal_values)
-    if len(portal_cache) > 128:
-        oldest_key = min(portal_cache, key=lambda key: portal_cache[key][0])
-        portal_cache.pop(oldest_key, None)
-    get_captacion_list._portal_cache = portal_cache
-
-    pipeline_ops = [
-        {"$match": base_query},
-        {"$group": {"_id": None, "ops": {"$addToSet": "$operacion"}}},
-    ]
-    ops_result = list(coll.aggregate(pipeline_ops))
-    raw_ops = ops_result[0].get("ops", []) if ops_result else []
-    available_ops = []
-    for operation in raw_ops:
-        if operation and "venta" in str(operation).lower():
-            available_ops.append("venta")
-        if operation and "arr" in str(operation).lower():
-            available_ops.append("arriendo")
-    if not available_ops:
-        available_ops = ["venta", "arriendo"]
-    get_captacion_list._ops_cache = (now, available_ops)
-    elapsed_ms = (_perf_time.perf_counter() - warm_started) * 1000
-    return {
-        "portal_count": len(portal_values),
-        "operation_count": len(available_ops),
-        "elapsed_ms": round(elapsed_ms, 1),
-    }
 
 def get_captacion_raw(obj_id):
     """Read the source document without running detail scoring or market queries."""

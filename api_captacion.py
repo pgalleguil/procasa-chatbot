@@ -16,7 +16,13 @@ from captacion_kpis import (
     DISCARDED_STATES,
     CAPTACION_TERMINAL_STATES,
 )
-from captacion_visibility import apply_captacion_visibility, is_new_yapo_cohort
+from captacion_visibility import (
+    apply_captacion_visibility,
+    is_new_yapo_cohort,
+    captacion_new_extraction_query,
+    captacion_extraction_generation,
+    _CURRENT_EXTRACTION_VERSIONS,
+)
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 from chatbot.storage import get_db, log_event
@@ -244,32 +250,6 @@ def _classification_state_for_indicator(value):
     state = str(value or "").strip().upper().replace("DUENO", "DUEÑO")
     state = re.sub(r"[\s-]+", "_", state)
     return _YAPO_CLASSIFICATION_STATE_ALIASES.get(state, state)
-
-
-# Presentation provenance, independent of commercial visibility and eligibility.
-# Register a portal's next methodology here only when its persisted contract is known.
-_CURRENT_EXTRACTION_VERSIONS = {
-    "yapo": (
-        "yapo-operational-v18-distinct-property-activity",
-        "yapo-operational-v18.1-distinct-property-identity",
-    ),
-}
-
-
-def captacion_new_extraction_query():
-    return {
-        "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
-        "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
-    }
-
-
-def captacion_extraction_generation(document):
-    origin = str(document.get("origen") or "").lower()
-    if origin == "yapo.cl":
-        origin = "yapo"
-    batch = document.get("yapo_batch_classification")
-    version = batch.get("classifier_version") if isinstance(batch, dict) else None
-    return "nueva" if version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ()) else "anterior"
 
 
 def normalize_extraction_filter(value):

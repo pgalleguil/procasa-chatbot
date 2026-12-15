@@ -139,6 +139,26 @@ def _daily_new_extraction_query() -> dict:
     return query
 
 
+def _new_extraction_cutoffs(db) -> dict[str, datetime]:
+    """Credit work only after the property entered the current extraction.
+
+    Never use the original property creation/assignment date: a reprocessed
+    legacy ID can retain both that assignment and old management ledger rows.
+    """
+    cutoffs = {}
+    collection = Config.get_captacion_collection(db)
+    for prop in collection.find(_daily_new_extraction_query(), {
+        "_id": 1, "fecha_extraccion_at": 1,
+        "yapo_batch_classification.classified_at": 1,
+    }):
+        batch = prop.get("yapo_batch_classification") or {}
+        cutoff = _utc(prop.get("fecha_extraccion_at")) or _utc(batch.get("classified_at"))
+        if cutoff is None:
+            raise ValueError("Nueva extracción sin fecha de procedencia verificable")
+        cutoffs[str(prop["_id"])] = cutoff
+    return cutoffs
+
+
 def _active_assignments(db, close_utc: datetime, team_ids: set[str], *, new_extraction_only: bool = False) -> dict[str, set[str]]:
     assignments: dict[str, set[str]] = defaultdict(set)
     collection = Config.get_captacion_collection(db)
@@ -223,13 +243,24 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
     # se incorporan eventos fechados en el futuro respecto de esa ejecución.
     events = _credited_events(db, end_utc=datetime.now(timezone.utc))
 
+    cutoffs = _new_extraction_cutoffs(db) if new_extraction_only else {}
+    historical_properties: set[str] = set()
     daily: dict[str, set[str]] = defaultdict(set)
     accumulated: dict[str, set[str]] = defaultdict(set)
     for event in events:
         actor = str(event.get("actor_user_id") or "")
         property_id = str(event.get("property_id") or "")
         occurred = _utc(event.get("occurred_at"))
-        if actor not in team_by_id or not property_id or not occurred:
+        if not property_id or not occurred:
+            continue
+        if new_extraction_only:
+            cutoff = cutoffs.get(property_id)
+            if cutoff is None:
+                continue
+            if occurred < cutoff:
+                historical_properties.add(property_id)
+                continue
+        if actor not in team_by_id:
             continue
         if property_id in visible_portfolios.get(actor, set()):
             accumulated[actor].add(property_id)
@@ -240,7 +271,11 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
     rows = []
     for member in team:
         actor = str(member["id"])
-        total = len(visible_portfolios.get(actor, set()))
+        portfolio = visible_portfolios.get(actor, set())
+        # Historical-only properties retain their CRM state and are not fresh
+        # opportunities. A new, credited action can bring one into this cohort.
+        historical_only = (portfolio & historical_properties) - accumulated.get(actor, set())
+        total = len(portfolio - historical_only)
         # Ejecutivo aplicable: tiene al menos una propiedad visible en la
         # cartera operativa actual del CRM.
         if total == 0:
@@ -253,6 +288,7 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
             "gestiones_dia": count,
             "cumplimiento_dia": count * 100 / (DAILY_TARGET * period_days),
             "total_asignadas": total,
+            "historical_excluded": len(historical_only),
             "total_gestionadas_acumuladas": managed,
             "avance_cartera": managed * 100 / total if total else 0.0,
             "pendientes": max(total - managed, 0),
@@ -278,6 +314,7 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
         "team_done": total_done,
         "team_compliance": total_done * 100 / (total_goal * period_days) if total_goal else 0.0,
         "total_assigned": total_assigned,
+        "historical_excluded": sum(row["historical_excluded"] for row in rows),
         "total_managed": total_managed,
         "pending_team": total_pending,
         "availability_pct": total_pending * 100 / total_assigned if total_assigned else 0.0,
@@ -288,7 +325,7 @@ def calculate_period_report(db, period_start: date | str, period_end: date | str
         "executives": rows,
         "sources": {
             "management": f"{LEDGER_COLLECTION}.event_type in {sorted(VALID_CREDIT_EVENT_TYPES)}, credited=true, occurred_at",
-            "assignment": ("GET /captacion -> nueva extracción + commercial visibility" if new_extraction_only else "GET /captacion -> get_captacion_list: current assigned property, origen in {toctoc,yapo}, visible classification state"),
+            "assignment": ("GET /captacion -> nueva extracción + commercial visibility; no historical-only management; event at or after extraction timestamp" if new_extraction_only else "GET /captacion -> get_captacion_list: current assigned property, origen in {toctoc,yapo}, visible classification state"),
             "deduplication": "property_id unique per executive/day for daily metric; unique property per executive for accumulated metric",
         },
         "period_target_days": period_days,
@@ -401,6 +438,8 @@ def build_whatsapp_message(report: dict) -> str:
         managed = f"{_int_es(row['total_gestionadas_acumuladas'])}/{_int_es(row['total_asignadas'])}"
         advance = f"Avance: {_int_es(row['total_gestionadas_acumuladas'])} de {_int_es(row['total_asignadas'])} · {_pct(row['avance_cartera'], trim_zero=False)}"
         lines.extend([f"*{name}* {_bar(row['cumplimiento_dia'])}", f"{day_value} · {advance}", ""])
+    if report.get("historical_excluded"):
+        lines.append(f"Históricas excluidas: {_int_es(report['historical_excluded'])} propiedades")
     lines.extend([
         f"*Disponibilidad:* {_int_es(report['pending_team'])} pendientes · "
         f"{_pct(report['availability_pct'], trim_zero=False)}",

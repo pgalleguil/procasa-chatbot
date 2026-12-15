@@ -148,15 +148,27 @@ def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch
     assert report["team_size"] == 1
     assert report["team_goal"] == 10
     assert report["team_done"] == 2
-    assert report["total_assigned"] == 3
-    assert report["historical_excluded"] == 1
+    assert report["total_assigned"] == 4
     assert report["total_managed"] == 2
-    assert report["pending_team"] == 1
-    assert report["availability_pct"] == 100 / 3
-    assert report["executives"][0]["cobertura_dias"] == 0.1
+    assert report["pending_team"] == 2
+    assert report["availability_pct"] == 50
+    assert report["executives"][0]["cobertura_dias"] == 0.2
     assert all(daily.validate_reconciliation(report, daily.build_whatsapp_message(report)).values())
 
     # Weekly callers retain their pre-existing population until separately reconciled.
     previous_scope = daily.calculate_period_report(db, "2026-12-14", "2026-12-14")
     assert previous_scope["team_size"] == 2
     assert previous_scope["team_done"] > report["team_done"]
+
+
+    # A campaign with only inherited management keeps its complete denominator.
+    monkeypatch.setattr(daily, "_credited_events", lambda *args, **kwargs: [
+        {"actor_user_id": "a", "property_id": "reprocessed-old",
+         "occurred_at": datetime(2026, 10, 1, tzinfo=timezone.utc)}
+    ])
+    fresh = daily.calculate_daily_report(db, "2026-12-14")
+    assert fresh["total_assigned"] == 4
+    assert fresh["total_managed"] == fresh["team_done"] == 0
+    assert fresh["pending_team"] == 4
+    assert fresh["availability_pct"] == 100
+    assert fresh["executives"][0]["avance_cartera"] == 0

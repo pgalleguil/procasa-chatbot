@@ -15,11 +15,12 @@ import pytz
 from openai import OpenAI
 from pymongo.errors import DuplicateKeyError
 
-from captacion_goals import get_captacion_goal_dashboard, get_captacion_management_rows
+from captacion_goals import build_captacion_goal_dashboard, get_captacion_goal_dashboard, get_captacion_management_rows
 from captacion_management import (
     OUTCOME_COMMUNICATION_LABELS,
     OUTCOME_GROUPS,
     summarize_grouped_outcomes,
+    summarize_management_metrics,
 )
 from captacion_workforce import DEFAULT_TIMEZONE, get_active_captacion_team
 from config import Config
@@ -28,6 +29,8 @@ from .captacion_daily_report import (
     _active_assignments,
     _close_bounds,
     _current_visible_assignments,
+    _new_extraction_cutoffs,
+    _utc,
     _name_key as daily_name_key,
     calculate_period_report,
 )
@@ -249,7 +252,7 @@ def validate_crm_parity(snapshot: dict, panel: dict) -> dict:
     return result
 
 
-def build_weekly_snapshot(db, period_start, period_end, *, is_test: bool) -> dict:
+def build_weekly_snapshot(db, period_start, period_end, *, is_test: bool, scoped_panel=None) -> dict:
     start = _parse_date(period_start)
     end = _parse_date(period_end)
     _validate_period(start, end)
@@ -257,7 +260,7 @@ def build_weekly_snapshot(db, period_start, period_end, *, is_test: bool) -> dic
     # Esta es la misma función que usa la ruta /captacion. El período viaja
     # explícitamente para que el reporte lunes-viernes no termine consultando
     # accidentalmente la semana calendario de siete días.
-    panel = get_captacion_goal_dashboard(
+    panel = scoped_panel if scoped_panel is not None else get_captacion_goal_dashboard(
         db,
         now=_panel_now(end),
         period_start=start.isoformat(),
@@ -355,52 +358,82 @@ def _weekly_display_names(rows: list[dict]) -> dict[str, str]:
     return result
 
 
-def _weekly_applicability(db, start: date, end: date) -> dict[str, dict[str, int]]:
-    """Reconstruct applicable days from active membership and assignment history.
-
-    Limitation: historical classification visibility is not versioned. Applicability
-    therefore uses active assignment history at each day close, while the advance
-    denominator uses the current visible CRM population separately.
-    """
-    applicable: dict[str, dict[str, int]] = {}
+def _weekly_new_extraction_assignments(db, start: date, end: date, cutoffs: dict) -> dict:
+    """Daily close assignments restricted to the same extraction as the daily report."""
+    by_day = {}
     current = start
     while current <= end:
         team = get_active_captacion_team(db, current)
         close_utc = _close_bounds(current)[1]
-        assignments = _active_assignments(db, close_utc, {str(member["id"]) for member in team})
-        for member in team:
-            user_id = str(member["id"])
-            if assignments.get(user_id):
-                applicable.setdefault(user_id, {})[current.isoformat()] = len(assignments[user_id])
+        assignments = _active_assignments(
+            db, close_utc, {str(member["id"]) for member in team}, new_extraction_only=True,
+        )
+        by_day[current.isoformat()] = {
+            actor: {pid for pid in properties if pid in cutoffs and cutoffs[pid] < close_utc}
+            for actor, properties in assignments.items()
+        }
         current += timedelta(days=1)
-    return applicable
+    return by_day
+
+
+def _weekly_scoped_rows(db, start, end, cutoffs, by_day, actor_ids):
+    """Retain valid observations for outcome resolution, but never old credits."""
+    rows = []
+    for row in get_captacion_management_rows_for_week(db, start, end):
+        actor = str(row.get("actor_user_id") or "").strip()
+        pid = str(row.get("property_id") or "").strip()
+        occurred = _utc(row.get("occurred_at"))
+        if not occurred or actor not in actor_ids or pid not in cutoffs or occurred < cutoffs[pid]:
+            continue
+        day = occurred.astimezone(CHILE).date().isoformat()
+        if pid not in by_day.get(day, {}).get(actor, set()):
+            continue
+        rows.append({**row, "local_date": day})
+    return rows
 
 
 def build_operational_weekly_snapshot(db, period_start, period_end, *, is_test: bool) -> dict:
-    """Build the deterministic weekly report using the approved daily semantics."""
+    """Use the daily extraction scope for all weekly numbers and outcomes."""
     start = _parse_date(period_start)
     end = _parse_date(period_end)
     _validate_period(start, end)
-    base = build_weekly_snapshot(db, start, end, is_test=is_test)
-
-    applicability = _weekly_applicability(db, start, end)
-    current_report = calculate_period_report(db, start, end)
+    cutoffs = _new_extraction_cutoffs(db)
+    by_day = _weekly_new_extraction_assignments(db, start, end, cutoffs)
+    applicability = {}
+    for day, assignments in by_day.items():
+        for actor, properties in assignments.items():
+            if properties:
+                applicability.setdefault(actor, {})[day] = len(properties)
+    current_report = calculate_period_report(db, start, end, new_extraction_only=True)
     current_rows = {str(row["user_id"]): row for row in current_report["executives"]}
     current_team = get_active_captacion_team(db, end)
     names = {str(member["id"]): member["name"] for member in current_team}
+    applicable_actors = set(current_rows) & set(applicability)
+    scoped_rows = _weekly_scoped_rows(db, start, end, cutoffs, by_day, applicable_actors)
 
-    # The existing dashboard already resolves canonical outcomes from the ledger.
-    # Reuse those outcome groups, but calculate daily/week totals independently.
     daily_sets: dict[str, dict[str, set[str]]] = {}
-    for row in get_captacion_management_rows_for_week(db, start, end):
-        actor = str(row.get("actor_user_id") or "").strip()
-        property_id = str(row.get("property_id") or "").strip()
-        local_date = str(row.get("local_date") or "")
-        if actor and property_id and local_date in {
-            (start + timedelta(days=index)).isoformat() for index in WEEKDAYS
-        } and row.get("credited"):
-            daily_sets.setdefault(actor, {}).setdefault(local_date, set()).add(property_id)
-            names.setdefault(actor, str(row.get("actor") or actor))
+    panel_team = []
+    for actor in sorted(applicable_actors):
+        metrics = {}
+        for day in by_day:
+            credited = [row for row in scoped_rows if str(row.get("actor_user_id")) == actor
+                        and row["local_date"] == day and row.get("credited")]
+            metrics[day] = summarize_management_metrics(credited)
+            daily_sets.setdefault(actor, {})[day] = {str(row["property_id"]) for row in credited}
+        panel_team.append({
+            "id": actor, "name": names.get(actor, current_rows[actor]["name"]),
+            "daily_metrics": metrics,
+        })
+    # Reuse the canonical dashboard aggregation on the scoped ledger, not
+    # the unrestricted CRM totals or historical materialized daily metrics.
+    panel = build_captacion_goal_dashboard(
+        panel_team, scoped_rows, now=_panel_now(end),
+        period_start=start.isoformat(), period_end=end.isoformat(),
+    )
+    panel["history_event_count"] = len(scoped_rows)
+    base = build_weekly_snapshot(db, start, end, is_test=is_test, scoped_panel=panel)
+    base["measurement"]["extraction_scope"] = "nueva extracción de propiedades"
+    base["crm_parity"]["scope"] = "canonical CRM ledger filtered by extraction and assignment"
 
     rows = []
     for user_id, current in current_rows.items():
@@ -436,6 +469,8 @@ def build_operational_weekly_snapshot(db, period_start, period_end, *, is_test: 
     total_assigned = sum(row["total_asignadas"] for row in rows)
     total_managed = sum(row["total_gestionadas_acumuladas"] for row in rows)
     pending = sum(row["pendientes"] for row in rows)
+    if total_done != base["team"]["properties_managed_unique"]:
+        raise ValueError("Gestiones semanales no coinciden con el ledger filtrado")
     base["executives"] = rows
     base["weekly_operational"] = {
         "team_done": total_done,
@@ -448,8 +483,8 @@ def build_operational_weekly_snapshot(db, period_start, period_end, *, is_test: 
         "pending": pending,
         "availability_pct": pending * 100 / total_assigned if total_assigned else 0.0,
         "coverage_below_threshold_count": sum(row["cobertura_dias"] < 10 for row in rows),
-        "current_population_source": "GET /captacion -> origen toctoc/yapo + classification.state visible",
-        "applicability_source": "membership active by day + assignment history at daily close",
+        "current_population_source": "GET /captacion -> nueva extracción + commercial visibility; all assigned properties retained",
+        "applicability_source": "membership active by day + new extraction assignment history at daily close; credits after extraction",
         "deduplication": "property unique per executive per day; weekly total is sum of daily units",
         "unique_week_properties": sum(row["propiedades_unicas_semana"] for row in rows),
     }
@@ -599,6 +634,8 @@ def assemble_operational_weekly_message(snapshot: dict) -> str:
     )
     lines = [
         f"👤 *Gestión Semanal de Captación | {period}*",
+        "",
+        "_Indicadores correspondientes a la nueva extracción de propiedades._",
         "",
         "👥 *Equipo*",
         f"Cumplimiento semanal: *{_es_int(op['team_done'])}/{_es_int(op['team_goal'])} · {_es_pct(op['team_compliance'])}*",

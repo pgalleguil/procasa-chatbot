@@ -401,7 +401,7 @@ def _coverage_status(report: dict) -> str:
         if coverage_days < COVERAGE_THRESHOLD_DAYS:
             below.append((row, pending, coverage_days))
     if not below:
-        return f"Cobertura de cartera: Todos con ≥{_int_es(COVERAGE_THRESHOLD_DAYS)} días disponibles"
+        return f"*Cobertura de cartera:* Todos con ≥{_int_es(COVERAGE_THRESHOLD_DAYS)} días de gestión disponibles"
 
     display_names = _short_display_names([row for row, _, _ in below])
     details = [
@@ -410,14 +410,16 @@ def _coverage_status(report: dict) -> str:
         for row, pending, coverage_days in below
     ]
     if len(details) == 1:
-        return f"Cobertura de cartera: {details[0]}"
+        return f"*Cobertura de cartera:* {details[0]}"
     count_label = f"{len(details)} ejecutivo" if len(details) == 1 else f"{len(details)} ejecutivos"
-    return f"Cobertura de cartera: {count_label} bajo {_int_es(COVERAGE_THRESHOLD_DAYS)} días · " + "; ".join(details)
+    return f"*Cobertura de cartera:* {count_label} bajo {_int_es(COVERAGE_THRESHOLD_DAYS)} días · " + "; ".join(details)
 
 
 def build_whatsapp_message(report: dict) -> str:
     lines = [
         f"👤 *Gestión Diaria de Captación | {report['period_label']}*",
+        "",
+        "_Indicadores correspondientes a la nueva extracción de propiedades._",
         "",
         "👥 *Equipo*",
         f"Cumplimiento diario: *{_int_es(report['team_done'])}/{_int_es(report['team_goal'])} · {_pct(report['team_compliance'])}*",
@@ -433,8 +435,9 @@ def build_whatsapp_message(report: dict) -> str:
         advance = f"Avance: {_int_es(row['total_gestionadas_acumuladas'])} de {_int_es(row['total_asignadas'])} · {_pct(row['avance_cartera'], trim_zero=False)}"
         lines.extend([f"*{name}* {_bar(row['cumplimiento_dia'])}", f"{day_value} · {advance}", ""])
     lines.extend([
-        f"*Disponibilidad:* {_int_es(report['pending_team'])} pendientes · "
-        f"{_pct(report['availability_pct'], trim_zero=False)}",
+        f"*Disponibilidad:* {_int_es(report['pending_team'])} propiedades pendientes de gestión · "
+        f"{_pct(report['availability_pct'])}",
+        "",
         _coverage_status(report),
     ])
     return "\n".join(lines)

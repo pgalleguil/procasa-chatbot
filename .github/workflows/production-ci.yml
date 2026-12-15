@@ -206,6 +206,7 @@ jobs:
           - suite: Yapo captación visibility gate
             tests: >-
               tests/test_captacion_yapo_visibility.py
+              tests/test_captacion_filter_facets.py
               tests/test_captacion_followup_v2.py
           - suite: Daily captación WhatsApp report
             tests: >-

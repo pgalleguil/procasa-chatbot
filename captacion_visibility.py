@@ -11,6 +11,32 @@ import re
 from urllib.parse import urlparse
 
 
+# Presentation provenance, independent of commercial visibility and eligibility.
+# Register a portal's next methodology here only when its persisted contract is known.
+_CURRENT_EXTRACTION_VERSIONS = {
+    "yapo": (
+        "yapo-operational-v18-distinct-property-activity",
+        "yapo-operational-v18.1-distinct-property-identity",
+    ),
+}
+
+
+def captacion_new_extraction_query():
+    return {
+        "origen": {"$regex": r"^yapo(?:\.cl)?$", "$options": "i"},
+        "yapo_batch_classification.classifier_version": {"$in": list(_CURRENT_EXTRACTION_VERSIONS["yapo"])},
+    }
+
+
+def captacion_extraction_generation(document):
+    origin = str(document.get("origen") or "").lower()
+    if origin == "yapo.cl":
+        origin = "yapo"
+    batch = document.get("yapo_batch_classification")
+    version = batch.get("classifier_version") if isinstance(batch, dict) else None
+    return "nueva" if version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ()) else "anterior"
+
+
 YAPO_NEW_BATCHES = {
     "maipu_houses_3000_6000_20261103": "yapo_maipu_482_20261103_v3",
     "issue122_maipu_20261104_141023_35cf": "issue122_maipu_20261104_141023_35cf",

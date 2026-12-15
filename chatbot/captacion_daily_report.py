@@ -16,7 +16,7 @@ import pytz
 
 from config import Config
 from captacion_management import LEDGER_COLLECTION, VALID_CREDIT_EVENT_TYPES
-from captacion_visibility import apply_captacion_visibility, captacion_new_extraction_query
+from captacion_visibility import apply_captacion_visibility, captacion_new_extraction_query, captacion_extraction_datetime
 from captacion_kpis import VISIBLE_CLASSIFICATION_STATES
 from captacion_workforce import get_active_captacion_team
 from .whatsapp_client import (
@@ -148,11 +148,11 @@ def _new_extraction_cutoffs(db) -> dict[str, datetime]:
     cutoffs = {}
     collection = Config.get_captacion_collection(db)
     for prop in collection.find(_daily_new_extraction_query(), {
-        "_id": 1, "fecha_extraccion_at": 1,
+        "_id": 1, "origen": 1, "fecha_extraccion_at": 1,
+        "yapo_batch_classification.classifier_version": 1,
         "yapo_batch_classification.classified_at": 1,
     }):
-        batch = prop.get("yapo_batch_classification") or {}
-        cutoff = _utc(prop.get("fecha_extraccion_at")) or _utc(batch.get("classified_at"))
+        cutoff = captacion_extraction_datetime(prop)
         if cutoff is None:
             raise ValueError("Nueva extracción sin fecha de procedencia verificable")
         cutoffs[str(prop["_id"])] = cutoff

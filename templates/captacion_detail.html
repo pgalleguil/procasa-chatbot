@@ -1205,12 +1205,19 @@
                             {{ prop.operacion|upper if prop.operacion else 'S/I' }} </div>
                         </div>
                         <div class="col-md-4">
+                            {% if prop.gestion.es_nueva_extraccion %}
+                            <span class="info-label"><i class="fa-solid fa-calendar-day me-2"></i>Fecha de extracción</span>
+                            <div class="fw-bold text-primary m-0" style="font-size: 1.1rem">
+                                {% if prop.gestion.fecha_extraccion_display %}{{ prop.gestion.fecha_extraccion_display }} · Hace {{ prop.gestion.dias_desde_extraccion }} días{% else %}Sin fecha verificable{% endif %}
+                            </div>
+                            {% else %}
                             <span class="info-label"><i class="fa-solid fa-calendar-day me-2"></i>{{
                                 prop.gestion.label_antiguedad or 'Publicado' }} Hace</span>
                             <div class="fw-bold text-{{ 'danger' if (prop.gestion.dias_en_portal|default(0)|int) > 30 else 'success' }} m-0"
                                 style="font-size: 1.1rem">
                                 {{ prop.gestion.dias_en_portal or '0' }} días
                             </div>
+                            {% endif %}
                         </div>
                     </div>
 

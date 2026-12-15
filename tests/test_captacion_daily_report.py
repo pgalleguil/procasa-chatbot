@@ -98,3 +98,59 @@ def test_coverage_message_uses_singular_and_plural_labels():
     assert "2 ejecutivos bajo 5 días" in message
     assert "1 ejecutivos" not in message
 
+
+
+def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch):
+    from datetime import datetime, timezone
+    import mongomock
+    import chatbot.captacion_daily_report as daily
+
+    db = mongomock.MongoClient().db
+    coll = db["captaciones_test"]
+    monkeypatch.setattr(daily.Config, "get_captacion_collection", lambda db: coll)
+    monkeypatch.setattr(daily, "get_active_captacion_team", lambda db, day: [
+        {"id": "a", "name": "Hernán"}, {"id": "b", "name": "Paula"},
+    ])
+    assigned_at = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+    occurred_at = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+
+    def prop(pid, origin="yapo", version=None, state="DUEÑO_PROBABLE", actor="a"):
+        return {
+            "_id": pid, "origen": origin, "classification": {"state": state},
+            "yapo_batch_classification": {"classifier_version": version},
+            "gestion": {"ejecutivo_id": actor, "fecha_asignacion": assigned_at},
+        }
+
+    v18 = "yapo-operational-v18-distinct-property-activity"
+    v181 = "yapo-operational-v18.1-distinct-property-identity"
+    coll.insert_many([
+        prop("new-managed", version=v18),
+        prop("new-pending", origin="Yapo.cl", version=v181, state="INCIERTO"),
+        prop("old-yapo", version="legacy"),
+        prop("old-toctoc", origin="toctoc", version=v18),
+        prop("broker", version=v181, state="CORREDOR_SEGURO"),
+        prop("legacy-only-executive", actor="b"),
+    ])
+    monkeypatch.setattr(daily, "_credited_events", lambda *args, **kwargs: [
+        {"actor_user_id": actor, "property_id": pid, "occurred_at": occurred_at}
+        for actor, pid in [
+            ("a", "new-managed"), ("a", "new-managed"), ("a", "old-yapo"),
+            ("a", "old-toctoc"), ("a", "broker"), ("b", "legacy-only-executive"),
+        ]
+    ])
+
+    report = daily.calculate_daily_report(db, "2026-12-14")
+    assert report["team_size"] == 1
+    assert report["team_goal"] == 10
+    assert report["team_done"] == 1
+    assert report["total_assigned"] == 2
+    assert report["total_managed"] == 1
+    assert report["pending_team"] == 1
+    assert report["availability_pct"] == 50
+    assert report["executives"][0]["cobertura_dias"] == 0.1
+    assert all(daily.validate_reconciliation(report, daily.build_whatsapp_message(report)).values())
+
+    # Weekly callers retain their pre-existing population until separately reconciled.
+    previous_scope = daily.calculate_period_report(db, "2026-12-14", "2026-12-14")
+    assert previous_scope["team_size"] == 2
+    assert previous_scope["team_done"] > report["team_done"]

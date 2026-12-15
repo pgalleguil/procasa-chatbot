@@ -74,6 +74,47 @@ def log_memory_diagnostics(stage: str) -> None:
         f"cgroup_remaining_mb={cg_remaining_mb}"
     )
 
+def _local_embedding_memory_allowed() -> bool:
+    """Protect the container, not the host's available RAM.
+
+    The 512 MiB Render service has measured ~134 MiB model-load growth
+    before inference and concurrent CRM work. Keep local ONNX out of small
+    containers entirely. Larger containers also need 350 MiB free.
+    Unreadable limits on Render fail closed; local offline runs retain
+    their existing host-memory check.
+    """
+    mib = 1024 * 1024
+    on_render = bool(os.getenv("RENDER_SERVICE_ID")) or (
+        os.getenv("RENDER", "").lower() in ("true", "1"))
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+         "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            limit = int(_read_cgroup_file(limit_path) or "")
+        except (ValueError, TypeError):
+            continue
+        # cgroup v1 represents unlimited with a very large sentinel.
+        if limit <= 0 or limit >= 2**60:
+            continue
+        if limit <= 768 * mib:
+            logger.warning("[EMBEDDING] Local model blocked: container limit %.0f MiB", limit / mib)
+            return False
+        try:
+            used = int(_read_cgroup_file(usage_path) or "")
+        except (ValueError, TypeError):
+            return False
+        if used < 0 or limit - used < 350 * mib:
+            logger.warning("[EMBEDDING] Local model blocked: insufficient container headroom")
+            return False
+        return True
+    if on_render:
+        logger.warning("[EMBEDDING] Local model blocked: Render memory limit unavailable")
+        return False
+    return True
+
+
 # --- CONFIGURACIÓN ---
 # NOTA: FastEmbed + ONNX Runtime consume ~200-250MB en carga, causando OOM en Render (512MB).
 # Solución: Se elimina la carga del modelo local. El sistema de RAG funciona en modo
@@ -93,6 +134,8 @@ def get_model():
     Los vectores ya están pre-calculados en MongoDB.
     """
     global _model_instance, _model_load_attempted
+    if not _local_embedding_memory_allowed():
+        return None
     if _model_instance is not None:
         log_memory_diagnostics("model_cached")
         return _model_instance

@@ -141,3 +141,39 @@ def test_conflicting_mlc_claims_are_ambiguous():
     assert prop is None
     assert meta["error_code"] == "AMBIGUOUS_PROPERTY_REFERENCE"
     assert meta["candidate_codes"] == ["6473", "6631"]
+
+
+def test_render_512_mib_blocks_embedding_before_loading_even_when_host_has_ram(monkeypatch):
+    from chatbot import semantic_engine as engine
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(engine, "_model_instance", None)
+    monkeypatch.setattr(engine, "_model_load_attempted", False)
+    values = {"/sys/fs/cgroup/memory.max": str(512 * 1024**2),
+              "/sys/fs/cgroup/memory.current": str(358 * 1024**2)}
+    monkeypatch.setattr(engine, "_read_cgroup_file", values.get)
+    assert engine.generate_embedding("departamento cerca del metro") is None
+    assert engine._model_instance is None
+    assert engine._model_load_attempted is False
+
+
+def test_embedding_cgroup_v1_and_large_container_headroom(monkeypatch):
+    from chatbot import semantic_engine as engine
+    monkeypatch.setenv("RENDER", "true")
+    values = {"/sys/fs/cgroup/memory/memory.limit_in_bytes": str(512 * 1024**2),
+              "/sys/fs/cgroup/memory/memory.usage_in_bytes": str(100 * 1024**2)}
+    monkeypatch.setattr(engine, "_read_cgroup_file", values.get)
+    assert not engine._local_embedding_memory_allowed()
+    values["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = str(2048 * 1024**2)
+    assert engine._local_embedding_memory_allowed()
+    values["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = str(1800 * 1024**2)
+    assert not engine._local_embedding_memory_allowed()
+
+
+def test_embedding_unknown_render_limit_fails_closed_but_offline_is_unaffected(monkeypatch):
+    from chatbot import semantic_engine as engine
+    monkeypatch.setattr(engine, "_read_cgroup_file", lambda path: None)
+    monkeypatch.setenv("RENDER", "true")
+    assert not engine._local_embedding_memory_allowed()
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("RENDER_SERVICE_ID", raising=False)
+    assert engine._local_embedding_memory_allowed()

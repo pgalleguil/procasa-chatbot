@@ -663,6 +663,61 @@ def persist_assignment_integrity_alerts(
     return len(findings)
 
 
+def _settled_periodic_assignment(db, lead, rows, *, current):
+    """Skip only a settled, consistent, canonical current assignment.
+
+    No minimum age: once the current cycle has durable first-management
+    evidence (or a verified HOT exemption), it can be skipped immediately.
+    Conflicts, unauthorized visible transfers and pending notifications remain
+    auditable. Historical/manual reconciliation is not affected.
+    """
+    if not lead:
+        return False
+    active_rows = [row for row in rows if row.get("unassigned_at") is None
+                   and row.get("cycle_status") in {"active", None}]
+    if len(active_rows) != 1:
+        return False
+    state = assignment_context(db, lead, active_cycles_override=rows)
+    if state.get("status") != "consistent":
+        return False
+    cycle = state.get("cycle") or {}
+    if cycle.get("cycle_status") != "active":
+        return False
+    assigned = coerce_utc_datetime(cycle.get("assigned_at"))
+    if assigned is None or assigned > current:
+        return False
+    for row in rows:
+        for field in ("assigned_at", "unassigned_at"):
+            value = row.get(field)
+            if value not in (None, ""):
+                timestamp = coerce_utc_datetime(value)
+                if timestamp is None or timestamp > current:
+                    return False
+    # Do not let a completed SLA hide an unauthorized ownership transition
+    # in the active/recent candidate history.
+    ordered = sorted(
+        rows, key=lambda row: coerce_utc_datetime(row.get("assigned_at"))
+        or datetime.min.replace(tzinfo=timezone.utc),
+    )
+    for previous, successor in zip(ordered, ordered[1:]):
+        previous_owner = str(previous.get("assigned_to_user_id") or "")
+        successor_owner = str(successor.get("assigned_to_user_id") or "")
+        if previous_owner and previous_owner != successor_owner:
+            if not _valid_transfer_transition(previous, successor, db=db):
+                return False
+    if str(cycle.get("sla_start_status") or "").lower() == "pending_notification":
+        return False
+    if str(cycle.get("assigned_by") or "").lower() == "sla_reassignment" and not (
+        coerce_utc_datetime(cycle.get("owner_notified_at"))
+        or coerce_utc_datetime(cycle.get("sla_started_at"))
+    ):
+        return False
+    if is_first_sla_management_completed(cycle):
+        return True
+    from .crm_hot_linked_auto import sla_exemption
+    return bool(sla_exemption(cycle, lead))
+
+
 def reconcile_assignment_integrity(
     db: Any,
     *,
@@ -671,12 +726,28 @@ def reconcile_assignment_integrity(
     limit: int = 10000,
     persist_alerts: bool = True,
     detection_run_id: str | None = None,
+    periodic_unsettled_only: bool = False,
 ) -> dict[str, Any]:
-    """Audit recent and active cycles; persist alerts without changing owners."""
+    """Audit recent and active cycles; persist alerts without changing owners.
+
+    Periodic mode screens settled assignments using only small mirror records,
+    before fetching historical evidence, notifications or conversation text.
+    Explicit/full audit callers retain their existing behavior.
+    """
     current = now or datetime.now(timezone.utc)
     cutoff = current - timedelta(days=max(int(lookback_days), 1))
     cutoff_iso = cutoff.isoformat()
     candidate_projection = {"_id": 1, "lead_id": 1, "assigned_at": 1, "cycle_status": 1, "unassigned_at": 1}
+    if periodic_unsettled_only:
+        candidate_projection.update({
+            "assignment_cycle_id": 1, "assigned_to_user_id": 1,
+            "assigned_to_display_name": 1, "property_code": 1,
+            "reassignment_state": 1, "first_valid_management_at": 1,
+            "sla_first_management_status": 1, "temperature_at_assignment": 1,
+            "hot_auto_sla_exemption": 1, "sla_start_status": 1,
+            "assigned_by": 1, "owner_notified_at": 1, "sla_started_at": 1,
+            "reason": 1, "transfer_authorization": 1, "reassignment_decision_id": 1,
+        })
     cursor = db["crm_assignment_cycles"].find({
         "$or": [
             {"assigned_at": {"$gte": cutoff}},
@@ -709,6 +780,41 @@ def reconcile_assignment_integrity(
         lead_id = lead.get("_id")
         if lead_id is not None:
             candidate_leads.setdefault(str(lead_id), lead_id)
+
+    screened_leads = len(candidate_leads)
+    settled_skipped = 0
+    # If the candidate query hit its safety cap, never infer that there is
+    # only one active cycle from an incomplete result.
+    if periodic_unsettled_only and len(candidate_rows) < max(int(limit), 1):
+        active_or_recent = {}
+        for row in candidate_rows:
+            active_or_recent.setdefault(str(row.get("lead_id")), []).append(row)
+        mirror_ids = list(dict.fromkeys(
+            variant for lead_id in candidate_leads.values()
+            for variant in mongo_id_variants(lead_id)
+        ))
+        mirror_projection = {
+            "_id": 1, "lifecycle.current_assignment_cycle_id": 1,
+            "lifecycle.assignment_cycle_id": 1, "lifecycle.assigned_to_user_id": 1,
+            "ejecutivo_asignado": 1, "prospecto.ejecutivo": 1,
+            "prospecto.codigo": 1, "codigo": 1,
+        }
+        settled = set()
+        for offset in range(0, len(mirror_ids), 250):
+            for lead in db["leads"].find(
+                {"_id": {"$in": mirror_ids[offset:offset + 250]}}, mirror_projection,
+            ):
+                key = str(lead.get("_id"))
+                if _settled_periodic_assignment(
+                    db, lead, active_or_recent.get(key, []), current=current,
+                ):
+                    settled.add(key)
+        for key in settled:
+            candidate_leads.pop(key, None)
+        settled_skipped = screened_leads - len(candidate_leads)
+        candidate_rows = [
+            row for row in candidate_rows if str(row.get("lead_id")) in candidate_leads
+        ]
 
     # Load all candidate histories and their lead mirrors in bounded batches.
     # This keeps the 30-day reconciler from issuing several thousand serial
@@ -843,10 +949,16 @@ def reconcile_assignment_integrity(
         "cycles_scanned": sum(len(rows) for rows in grouped.values()),
         "lookback_candidates": len(candidate_rows),
         "leads_checked": leads_checked,
+        "leads_screened": screened_leads,
+        "settled_skipped": settled_skipped,
+        "periodic_unsettled_only": periodic_unsettled_only,
         "findings": len(finding_rows),
         "alerts_upserted": persisted,
         "finding_rows": finding_rows,
     }
+    if periodic_unsettled_only:
+        logger.info("[CRM_ASSIGNMENT_INTEGRITY] screened=%s settled_skipped=%s audited=%s",
+                    screened_leads, settled_skipped, leads_checked)
     if finding_rows:
         logger.error("[CRM_ASSIGNMENT_INTEGRITY] findings=%s leads=%s", len(finding_rows), leads_checked)
     return report

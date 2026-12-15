@@ -1391,6 +1391,7 @@ async def lifespan(app: FastAPI):
                 report = await asyncio.to_thread(
                     lambda: reconcile_assignment_integrity_with_retries(
                         get_db(), lookback_days=30, limit=10000, persist_alerts=True,
+                        periodic_unsettled_only=True,
                         max_attempts=3, base_delay_seconds=1, max_delay_seconds=5,
                     )
                 )
@@ -1398,6 +1399,8 @@ async def lifespan(app: FastAPI):
                 entry.update({"status": "running", "last_report": {
                     "cycles_scanned": report.get("cycles_scanned"),
                     "leads_checked": report.get("leads_checked"),
+                    "leads_screened": report.get("leads_screened"),
+                    "settled_skipped": report.get("settled_skipped"),
                     "findings": report.get("findings"),
                     "alerts_upserted": report.get("alerts_upserted"),
                     "attempts": report.get("attempts", 1),

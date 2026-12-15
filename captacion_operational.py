@@ -28,6 +28,23 @@ def _utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
+def _followup_utc(value):
+    # The detail form persists naive strings in Chilean local time. BSON
+    # datetimes, in contrast, are UTC even when decoded without tzinfo.
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            try:
+                return CHILE.localize(parsed, is_dst=None).astimezone(timezone.utc)
+            except (pytz.AmbiguousTimeError, pytz.NonExistentTimeError):
+                return None
+        return _utc(parsed)
+    return _utc(value)
+
+
 def _matches_owner(event, gestion):
     owner_id = str(gestion.get("ejecutivo_id") or "").strip()
     owner_name = str(gestion.get("ejecutivo_asignado") or "").strip().casefold()
@@ -82,7 +99,7 @@ def _sets_for_portfolio(properties, events, reversed_ids, now):
     pending_closed = len(queues["pendientes"] & closed)
     local_day = now.astimezone(CHILE).date()
     for pid in managed - closed:
-        due = _utc((by_id[pid].get("gestion") or {}).get("next_followup"))
+        due = _followup_utc((by_id[pid].get("gestion") or {}).get("next_followup"))
         if not due or (pid in cutoffs and due < cutoffs[pid]):
             continue
         if due < now:

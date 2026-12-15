@@ -117,7 +117,7 @@ def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch
     def prop(pid, origin="yapo", version=None, state="DUEÑO_PROBABLE", actor="a"):
         return {
             "_id": pid, "origen": origin, "classification": {"state": state},
-            "yapo_batch_classification": {"classifier_version": version},
+            "yapo_batch_classification": {"classifier_version": version, "classified_at": "2026-12-10T12:00:00Z"},
             "gestion": {"ejecutivo_id": actor, "fecha_asignacion": assigned_at},
         }
 
@@ -126,6 +126,8 @@ def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch
     coll.insert_many([
         prop("new-managed", version=v18),
         prop("new-pending", origin="Yapo.cl", version=v181, state="INCIERTO"),
+        prop("reprocessed-old", version=v18),
+        prop("reprocessed-reactivated", version=v181),
         prop("old-yapo", version="legacy"),
         prop("old-toctoc", origin="toctoc", version=v18),
         prop("broker", version=v181, state="CORREDOR_SEGURO"),
@@ -137,16 +139,20 @@ def test_daily_report_excludes_historical_and_nonvisible_extractions(monkeypatch
             ("a", "new-managed"), ("a", "new-managed"), ("a", "old-yapo"),
             ("a", "old-toctoc"), ("a", "broker"), ("b", "legacy-only-executive"),
         ]
-    ])
+    ] + [
+        {"actor_user_id": "a", "property_id": pid, "occurred_at": datetime(2026, 10, 1, tzinfo=timezone.utc)}
+        for pid in ("reprocessed-old", "reprocessed-reactivated", "new-managed")
+    ] + [{"actor_user_id": "a", "property_id": "reprocessed-reactivated", "occurred_at": occurred_at}])
 
     report = daily.calculate_daily_report(db, "2026-12-14")
     assert report["team_size"] == 1
     assert report["team_goal"] == 10
-    assert report["team_done"] == 1
-    assert report["total_assigned"] == 2
-    assert report["total_managed"] == 1
+    assert report["team_done"] == 2
+    assert report["total_assigned"] == 3
+    assert report["historical_excluded"] == 1
+    assert report["total_managed"] == 2
     assert report["pending_team"] == 1
-    assert report["availability_pct"] == 50
+    assert report["availability_pct"] == 100 / 3
     assert report["executives"][0]["cobertura_dias"] == 0.1
     assert all(daily.validate_reconciliation(report, daily.build_whatsapp_message(report)).values())
 

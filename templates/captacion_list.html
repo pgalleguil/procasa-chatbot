@@ -4530,29 +4530,21 @@
                     <label class="filter-control-label" for="captacion-extraccion">Extracción</label>
                     <select id="captacion-extraccion" name="extraccion" aria-label="Filtrar por metodología de extracción">
                         <option value="todos" {% if current_extraccion == 'todos' %}selected{% endif %}>Todos los datos</option>
-                        <option value="nueva" {% if current_extraccion == 'nueva' %}selected{% endif %}>Nueva extracción</option>
-                        <option value="anterior" {% if current_extraccion == 'anterior' %}selected{% endif %}>Extracción anterior</option>
+                        {% if 'nueva' in available_extractions or current_extraccion == 'nueva' %}
+                        <option value="nueva" {% if current_extraccion == 'nueva' %}selected{% endif %}>Nueva extracción{% if 'nueva' not in available_extractions %} (sin resultados){% endif %}</option>
+                        {% endif %}
+                        {% if 'anterior' in available_extractions or current_extraccion == 'anterior' %}
+                        <option value="anterior" {% if current_extraccion == 'anterior' %}selected{% endif %}>Extracción anterior{% if 'anterior' not in available_extractions %} (sin resultados){% endif %}</option>
+                        {% endif %}
                     </select>
                 </div>
                 <div class="filter-control captacion-filter-state {{ 'is-active' if current_estado else '' }}">
                     <label class="filter-control-label" for="captacion-estado">Estado</label>
                     <select id="captacion-estado" name="estado">
                         <option value="">Cualquier estado</option>
-                        <option value="Por contactar" {% if current_estado=='Por contactar' %}selected{% endif %}>Por contactar</option>
-                        <option value="Contacto exitoso" {% if current_estado=='Contacto exitoso' %}selected{% endif %}>Contacto exitoso</option>
-                        <option value="Sin respuesta" {% if current_estado=='Sin respuesta' %}selected{% endif %}>Sin respuesta</option>
-                        <option value="Teléfono inválido" {% if current_estado=='Teléfono inválido' %}selected{% endif %}>Teléfono inválido</option>
-                        <option value="Corredor" {% if current_estado=='Corredor' %}selected{% endif %}>Corredor</option>
-                        <option value="Propiedad no disponible" {% if current_estado=='Propiedad no disponible' %}selected{% endif %}>Propiedad no disponible</option>
-                        <option value="Publicación expirada" {% if current_estado=='Publicación expirada' %}selected{% endif %}>Publicación expirada</option>
-                        <option value="No interesado" {% if current_estado=='No interesado' %}selected{% endif %}>No interesado</option>
-                        <option value="Duplicado" {% if current_estado=='Duplicado' %}selected{% endif %}>Duplicado</option>
-                        <option value="Reunión agendada" {% if current_estado=='Reunión agendada' %}selected{% endif %}>Reunión agendada</option>
-                        <option value="Captado" {% if current_estado=='Captado' %}selected{% endif %}>Captado</option>
-                        <option value="Descartado" {% if current_estado=='Descartado' %}selected{% endif %}>Descartado</option>
-                        <option value="NUEVO" {% if current_estado=='NUEVO' %}selected{% endif %}>Nuevos</option>
-                        <option value="En gestión" {% if current_estado=='En gestión' %}selected{% endif %}>En gestión</option>
-                        <option value="GESTION" {% if current_estado=='GESTION' %}selected{% endif %}>En Gestión (Legado)</option>
+                        {% for state_option in available_statuses %}
+                        <option value="{{ state_option.value }}" {% if current_estado==state_option.value %}selected{% endif %}>{{ state_option.label }}</option>
+                        {% endfor %}
                     </select>
                 </div>
                 {% if user_role in ['supervisor', 'admin', 'jefatura'] %}
@@ -4903,21 +4895,9 @@
                 </div>
                 <select name="estado">
                     <option value="">Cualquier estado</option>
-                    <option value="Por contactar" {% if current_estado=='Por contactar' %}selected{% endif %}>Por contactar</option>
-                    <option value="Contacto exitoso" {% if current_estado=='Contacto exitoso' %}selected{% endif %}>Contacto exitoso</option>
-                    <option value="Sin respuesta" {% if current_estado=='Sin respuesta' %}selected{% endif %}>Sin respuesta</option>
-                    <option value="Teléfono inválido" {% if current_estado=='Teléfono inválido' %}selected{% endif %}>Teléfono inválido</option>
-                    <option value="Corredor" {% if current_estado=='Corredor' %}selected{% endif %}>Corredor</option>
-                    <option value="Propiedad no disponible" {% if current_estado=='Propiedad no disponible' %}selected{% endif %}>Propiedad no disponible</option>
-                    <option value="Publicación expirada" {% if current_estado=='Publicación expirada' %}selected{% endif %}>Publicación expirada</option>
-                    <option value="No interesado" {% if current_estado=='No interesado' %}selected{% endif %}>No interesado</option>
-                    <option value="Duplicado" {% if current_estado=='Duplicado' %}selected{% endif %}>Duplicado</option>
-                    <option value="Reunión agendada" {% if current_estado=='Reunión agendada' %}selected{% endif %}>Reunión agendada</option>
-                    <option value="Captado" {% if current_estado=='Captado' %}selected{% endif %}>Captado</option>
-                    <option value="Descartado" {% if current_estado=='Descartado' %}selected{% endif %}>Descartado</option>
-                    <option value="NUEVO" {% if current_estado=='NUEVO' %}selected{% endif %}>Nuevos (Legado)</option>
-                    <option value="En gestión" {% if current_estado=='En gestión' %}selected{% endif %}>En gestión</option>
-                    <option value="GESTION" {% if current_estado=='GESTION' %}selected{% endif %}>En Gestión (Legado)</option>
+                    {% for state_option in available_statuses %}
+                        <option value="{{ state_option.value }}" {% if current_estado==state_option.value %}selected{% endif %}>{{ state_option.label }}</option>
+                        {% endfor %}
                 </select>
                 {% if user_role in ['supervisor', 'admin', 'jefatura'] %}
                 <select name="ejecutivo">

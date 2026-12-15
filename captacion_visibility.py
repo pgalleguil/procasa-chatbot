@@ -7,6 +7,7 @@ from other portals continue to use their existing visibility criteria.
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import re
 from urllib.parse import urlparse
 
@@ -35,6 +36,44 @@ def captacion_extraction_generation(document):
     batch = document.get("yapo_batch_classification")
     version = batch.get("classifier_version") if isinstance(batch, dict) else None
     return "nueva" if version in _CURRENT_EXTRACTION_VERSIONS.get(origin, ()) else "anterior"
+
+
+# Single provenance contract shared by display, ordering and management credit.
+# Never use first_seen, updated_at, recovery timestamps or ObjectId generation.
+EXTRACTION_DATE_FIELDS = ("fecha_extraccion_at", "yapo_batch_classification.classified_at")
+
+
+def captacion_extraction_datetime(document):
+    if captacion_extraction_generation(document) != "nueva":
+        return None
+    for field in EXTRACTION_DATE_FIELDS:
+        value = document
+        for part in field.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        if isinstance(value, datetime):
+            return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return None
+
+
+def captacion_extraction_date_expression():
+    def date_value(field):
+        return {"$convert": {"input": "$" + field, "to": "date", "onError": None, "onNull": None}}
+    return {"$ifNull": [date_value(EXTRACTION_DATE_FIELDS[0]), date_value(EXTRACTION_DATE_FIELDS[1])]}
+
+
+def captacion_display_date_expression():
+    # In mixed extraction mode only current methodology rows use extraction
+    # provenance. Historical rows retain their existing materialized date.
+    is_new = {"$and": [
+        {"$in": [{"$toLower": {"$ifNull": ["$origen", ""]}}, ["yapo", "yapo.cl"]]},
+        {"$in": ["$yapo_batch_classification.classifier_version", list(_CURRENT_EXTRACTION_VERSIONS["yapo"])]},
+    ]}
+    return {"$cond": [is_new, captacion_extraction_date_expression(), "$captacion_sort_date"]}
 
 
 YAPO_NEW_BATCHES = {

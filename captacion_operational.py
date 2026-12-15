@@ -5,7 +5,7 @@ import pytz
 
 from captacion_management import LEDGER_COLLECTION, VALID_CREDIT_EVENT_TYPES
 from captacion_kpis import CAPTACION_TERMINAL_STATES
-from captacion_visibility import captacion_extraction_generation
+from captacion_visibility import captacion_extraction_generation, captacion_extraction_datetime
 
 QUEUE_LABELS = {
     "pendientes": "Sin gestión acreditada",
@@ -66,8 +66,7 @@ def _sets_for_portfolio(properties, events, reversed_ids, now):
             continue
         assigned.add(pid)
         if captacion_extraction_generation(doc) == "nueva":
-            batch = doc.get("yapo_batch_classification") or {}
-            cutoff = _utc(doc.get("fecha_extraccion_at")) or _utc(batch.get("classified_at"))
+            cutoff = captacion_extraction_datetime(doc)
             if cutoff is None:
                 missing.add(pid)
             else:

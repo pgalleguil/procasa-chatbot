@@ -4459,7 +4459,7 @@
                             <th class="text-center sortable" data-col="owner_probability" title="Clasificación del anunciante; el valor puede ser una probabilidad calculada o un puntaje heurístico identificado. {{ 'Orden actual: ascendente.' if probability_sort and probability_sort.direction == 'asc' else 'Orden actual: descendente.' if probability_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Anunciante / indicador {% if probability_sort %}<span class="sort-direction">{{ '↑ asc.' if probability_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             <th class="text-center">Gestión</th>
                             {% set antiguedad_sort = current_sorts.get('antiguedad') %}
-                            <th class="text-center sortable" data-col="antiguedad" title="Fecha de captura o antigüedad, según el origen del dato. {{ 'Orden actual: ascendente.' if antiguedad_sort and antiguedad_sort.direction == 'asc' else 'Orden actual: descendente.' if antiguedad_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Fecha / antigüedad {% if antiguedad_sort %}<span class="sort-direction">{{ '↑ asc.' if antiguedad_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
+                            <th class="text-center sortable" data-col="antiguedad" title="Fecha de extracción para la metodología nueva; fecha histórica para los demás datos. {{ 'Orden actual: ascendente.' if antiguedad_sort and antiguedad_sort.direction == 'asc' else 'Orden actual: descendente.' if antiguedad_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Fecha / antigüedad {% if antiguedad_sort %}<span class="sort-direction">{{ '↑ asc.' if antiguedad_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -4539,7 +4539,10 @@
                             </td>
                             <td class="text-center" data-label="Fecha / antigüedad">
                                 <div class="mobile-cell-value">
-                                {% if item.fecha_es_captura %}
+                                {% if item.fecha_es_extraccion %}
+                                <div class="small fw-bold">{% if item.fecha_disponible %}Hace {{ item.dias_en_portal }} días{% else %}Sin fecha verificable{% endif %}</div>
+                                <div class="small text-secondary" style="font-size: 0.75rem;">Extracción{% if item.fecha_disponible %}: {{ item.fecha_str }}{% endif %}</div>
+                                {% elif item.fecha_es_captura %}
                                 <div class="small fw-bold">Fecha de captura</div>
                                 <div class="small text-secondary" style="font-size: 0.75rem;">{{ item.fecha_str }}</div>
                                 {% else %}
@@ -4728,7 +4731,7 @@
                             {% endif %}
                             <th class="text-center">Gestión</th>
                             {% set antiguedad_sort = current_sorts.get('antiguedad') %}
-                            <th class="text-center sortable" data-col="antiguedad" title="Fecha de captura o antigüedad, según el origen del dato." style="cursor:pointer;user-select:none;">Fecha / antigüedad <i class="fa-solid {{ 'fa-sort-up' if antiguedad_sort and antiguedad_sort.direction == 'asc' else 'fa-sort-down' if antiguedad_sort else 'fa-sort' }} ms-1"></i>{% if antiguedad_sort %}<span class="sort-priority">{{ antiguedad_sort.priority }}</span>{% endif %}</th>
+                            <th class="text-center sortable" data-col="antiguedad" title="Fecha de extracción para la metodología nueva; fecha histórica para los demás datos." style="cursor:pointer;user-select:none;">Fecha / antigüedad <i class="fa-solid {{ 'fa-sort-up' if antiguedad_sort and antiguedad_sort.direction == 'asc' else 'fa-sort-down' if antiguedad_sort else 'fa-sort' }} ms-1"></i>{% if antiguedad_sort %}<span class="sort-priority">{{ antiguedad_sort.priority }}</span>{% endif %}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -4774,7 +4777,10 @@
                                 {% endif %}
                             </td>
                             <td class="text-center" data-label="Fecha / antigüedad">
-                                {% if item.fecha_es_captura %}
+                                {% if item.fecha_es_extraccion %}
+                                <div class="small fw-bold">{% if item.fecha_disponible %}Hace {{ item.dias_en_portal }} días{% else %}Sin fecha verificable{% endif %}</div>
+                                <div class="small text-secondary" style="font-size: 0.75rem;">Extracción{% if item.fecha_disponible %}: {{ item.fecha_str }}{% endif %}</div>
+                                {% elif item.fecha_es_captura %}
                                 <div class="small fw-bold">Fecha de captura</div>
                                 <div class="small text-secondary" style="font-size: 0.75rem;">{{ item.fecha_str }}</div>
                                 {% else %}

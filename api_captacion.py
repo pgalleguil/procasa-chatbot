@@ -21,6 +21,9 @@ from captacion_visibility import (
     is_new_yapo_cohort,
     captacion_new_extraction_query,
     captacion_extraction_generation,
+    captacion_extraction_datetime,
+    captacion_extraction_date_expression,
+    captacion_display_date_expression,
     _CURRENT_EXTRACTION_VERSIONS,
 )
 from bson import ObjectId
@@ -257,31 +260,8 @@ def normalize_extraction_filter(value):
 
 
 def extraction_date_display(document):
-    if captacion_extraction_generation(document) != "nueva":
-        return ""
-    recovery = document.get("yapo_local_processing_recovery") or {}
-    batch = document.get("yapo_batch_classification") or {}
-    value = (recovery.get("processed_at") if isinstance(recovery, dict) else None) or batch.get("classified_at")
-    try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(CHILE_TZ).strftime("%d-%m-%Y")
-    except (TypeError, ValueError, AttributeError):
-        return ""
-
-
-def captacion_extraction_date_expression():
-    # Separate last technical extraction/recovery from original capture age.
-    def date_value(field):
-        return {"$convert": {"input": field, "to": "date", "onError": None, "onNull": None}}
-    return {"$ifNull": [
-        date_value("$yapo_local_processing_recovery.processed_at"),
-        {"$ifNull": [
-            date_value("$yapo_batch_classification.classified_at"),
-            date_value("$captacion_sort_date"),
-        ]},
-    ]}
+    value = captacion_extraction_datetime(document)
+    return value.astimezone(CHILE_TZ).strftime("%d-%m-%Y") if value else ""
 
 
 def build_yapo_classification_indicator(document):
@@ -1235,6 +1215,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "first_seen_at": 1,
         "created_at": 1,
         "fecha_captura": 1,
+        "fecha_extraccion_at": 1,
         "processed_at": 1,
         "scraped_at": 1,
         "updated_at": 1,
@@ -1337,9 +1318,14 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         list_sort = {"updated_at": -1, "_id": -1}
 
     extraction_sort_stages = []
-    if extraction_filter == "nueva" and order_filter == "recientes":
-        extraction_sort_stages = [{"$addFields": {"_extraction_sort_date": captacion_extraction_date_expression()}}]
-        list_sort = {"_extraction_sort_date": -1, "_id": -1}
+    if "captacion_sort_date" in list_sort and extraction_filter in ("nueva", "todos"):
+        date_expression = (captacion_extraction_date_expression() if extraction_filter == "nueva"
+                           else captacion_display_date_expression())
+        extraction_sort_stages = [{"$addFields": {"_extraction_sort_date": date_expression}}]
+        list_sort = {
+            ("_extraction_sort_date" if key == "captacion_sort_date" else key): direction
+            for key, direction in list_sort.items()
+        }
 
     _facet_started = _perf_time.perf_counter()
     if preloaded_docs is not None:
@@ -1373,9 +1359,9 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         norm = normalize_captacion_document(doc)
         gestion = norm["gestion"]
         is_new_yapo = is_new_yapo_cohort(doc)
-        fecha_ref = get_captacion_capture_datetime(
-            doc, allow_updated_at_fallback=not is_new_yapo,
-        )
+        is_current_extraction = captacion_extraction_generation(doc) == "nueva"
+        fecha_ref = (captacion_extraction_datetime(doc) if is_current_extraction
+                     else get_captacion_capture_datetime(doc, allow_updated_at_fallback=not is_new_yapo))
         
         dias_portal = 0
         fecha_str = "S/I"
@@ -1465,6 +1451,8 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "dias_en_portal": dias_portal,
             "fecha_str": fecha_str,
             "fecha_es_captura": is_new_yapo,
+            "fecha_es_extraccion": is_current_extraction,
+            "fecha_disponible": fecha_ref is not None,
         })
     
     _l_enrich = _perf_time.perf_counter()
@@ -1552,6 +1540,12 @@ def get_captacion_detail(obj_id):
     
     gestion["dias_en_portal"] = dias_portal
     gestion["label_antiguedad"] = label_antiguedad
+    # Keep legacy/publication age for the existing messaging context. The
+    # visible extraction date is separate and never substitutes publication age.
+    gestion["es_nueva_extraccion"] = captacion_extraction_generation(doc) == "nueva"
+    extraction_dt = captacion_extraction_datetime(doc)
+    gestion["fecha_extraccion_display"] = extraction_date_display(doc)
+    gestion["dias_desde_extraccion"] = (max(0, (get_chile_now().date() - extraction_dt.astimezone(CHILE_TZ).date()).days) if extraction_dt else None)
     
     market = get_market_insights(norm["comuna"], norm["tipo_propiedad"] or "Departamento")
     score, prob, motivos, uf_m2, diff_pct = calculate_lead_score_captacion(details, market)

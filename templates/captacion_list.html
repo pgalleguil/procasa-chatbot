@@ -3927,10 +3927,18 @@
         .demand-level {display:inline-block;white-space:nowrap;padding:3px 8px;border-radius:10px;font-size:12px;font-weight:600;background:#e8edf4;color:#38465b}
     .demand-alta {background:#ffedd5;color:#92320c}
     .demand-media {background:#dbeafe;color:#16479a}
-    .demand-info {min-width:132px;line-height:1.4;white-space:normal}
-    .demand-info summary {cursor:pointer}
-    .demand-info summary small {display:block;font-size:12px;margin-top:3px}
-    .demand-info p {max-width:230px;margin:7px 0;font-size:12px;white-space:normal}
+    button.demand-level {border:0;cursor:pointer;line-height:1.55;font:inherit;font-size:12px;font-weight:700}
+    button.demand-level::after {content:" ⓘ";font-size:11px}
+    #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
+    #demand-dialog::backdrop {background:#060f21aa}
+    #demand-dialog h3 {color:inherit;margin:0;font-size:18px}
+    #demand-dialog small {display:block;color:#bed0ed;margin:5px 0 12px}
+    #demand-dialog dl {margin:12px 0;display:grid;grid-template-columns:1fr auto;gap:6px 12px}
+    #demand-dialog dt {font-weight:400;color:#d7e4fa}
+    #demand-dialog dd {margin:0;text-align:right;font-weight:700}
+    #demand-dialog summary {cursor:pointer;color:#9ec6ff}
+    #demand-dialog p {font-size:13px;margin:7px 0}
+    #demand-dialog button {float:right;cursor:pointer;border:0;color:white;background:#34486c;border-radius:8px;padding:4px 10px}
 </style>
     <link rel="stylesheet" href="/static/css/sidebar_glass.css?v=20260825-3">
     <script src="/static/js/app_theme_sync.js?v=20260825-1"></script>
@@ -4486,7 +4494,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><div class="mobile-cell-value"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</div></td>
-                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<details class="demand-info" onclick="event.stopPropagation()"><summary><span class="demand-level demand-{{ dp.key }}">{{ dp.label or 'Sin datos' }}</span><small>{{ dp.summary or 'Ver motivo' }}</small></summary><p>{{ dp.reason or 'Faltan datos para comparar.' }}</p></details></td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<button type="button" class="demand-level demand-{{ dp.key }}" aria-haspopup="dialog" aria-label="Prioridad {{ dp.label or 'Sin datos' }}. Ver criterio" title="{{ dp.summary or 'Ver criterio' }}" data-zone="{{ item.comuna | e }} · {{ item.tipo_propiedad | e }} · {{ item.operacion | e }}" data-metrics='{{ dp | tojson }}' onclick="event.stopPropagation();showDemand(this)">{{ dp.label or 'Sin datos' }}</button></td>
                             <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
                                 {% if item.extraction_generation == 'nueva' %}
                                 <div class="small text-success fw-semibold" title="Metodología actual o recuperación documentada; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
@@ -4760,7 +4768,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</td>
-                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<details class="demand-info" onclick="event.stopPropagation()"><summary><span class="demand-level demand-{{ dp.key }}">{{ dp.label or 'Sin datos' }}</span><small>{{ dp.summary or 'Ver motivo' }}</small></summary><p>{{ dp.reason or 'Faltan datos para comparar.' }}</p></details></td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<button type="button" class="demand-level demand-{{ dp.key }}" aria-haspopup="dialog" aria-label="Prioridad {{ dp.label or 'Sin datos' }}. Ver criterio" title="{{ dp.summary or 'Ver criterio' }}" data-zone="{{ item.comuna | e }} · {{ item.tipo_propiedad | e }} · {{ item.operacion | e }}" data-metrics='{{ dp | tojson }}' onclick="event.stopPropagation();showDemand(this)">{{ dp.label or 'Sin datos' }}</button></td>
                             <td data-label="Origen">{{ item.portal_label }}</td>
                             <td class="text-center" data-label="Precio">
                                 <div class="fw-bold">
@@ -5617,6 +5625,51 @@
             form.submit();
         }
     </script>
+<dialog id="demand-dialog" aria-labelledby="demand-title">
+  <form method="dialog"><button aria-label="Cerrar">×</button></form>
+  <h3 id="demand-title"></h3><small id="demand-zone"></small>
+  <strong id="demand-reason"></strong>
+  <dl id="demand-facts"></dl>
+  <details><summary>¿Cómo se calcula?</summary><div id="demand-rules"></div></details>
+</dialog>
+<script>
+function showDemand(button) {
+    const dialog = document.getElementById('demand-dialog');
+    const m = JSON.parse(button.dataset.metrics);
+    const set = (id, value) => {document.getElementById(id).textContent = value};
+    set('demand-title', 'Prioridad · ' + (m.label || 'Sin datos'));
+    set('demand-zone', button.dataset.zone);
+    set('demand-reason', m.reason || 'Faltan datos de comparación.');
+    const facts = document.getElementById('demand-facts');
+    const rules = document.getElementById('demand-rules');
+    facts.replaceChildren();rules.replaceChildren();
+    const details = dialog.querySelector('details');
+    details.open = false;details.hidden = !m.days;
+    if (m.days) {
+        const rent = m.days === 30, short = rent ? 7 : 14;
+        for (const [label, value] of [
+            ['Interesados en '+m.days+' días',m.leads],
+            ['En los '+m.days+' días anteriores',m.before],
+            ['En los últimos '+short+' días',m.fresh],
+            ['Semanas con consultas',m.weeks],
+            ['Disponibles en la red',m.stock]
+        ]) {
+            const dt=document.createElement('dt'),dd=document.createElement('dd');
+            dt.textContent=label;dd.textContent=value;facts.append(dt,dd);
+        }
+        for (const text of [
+            'Cada contacto cuenta una vez por comuna, tipo y operación. La cifra corresponde al grupo de propiedades.',
+            'Interés sostenido · Al menos '+(rent?'8 interesados en 30 días y 3 semanas':'12 interesados en 90 días y 5 semanas')+' con consultas.',
+            'Alta · Interés sostenido, al menos dos interesados por propiedad disponible y sin caída.',
+            'Media · Interés sostenido, al menos uno por propiedad y caída máxima del 20 %. También aplica con interés reciente de '+(rent?'3 en 7 días':'5 en 14 días')+' o más, si igualan o superan la oferta.',
+            'Normal · Interés sostenido con menor presión sobre la oferta o caída mayor del 20 %.',
+            'Por confirmar · Hay consultas, pero aún no alcanzan los mínimos.',
+            'Prop360 · '+m.other_exits+' bajas registradas en otras oficinas. Se excluyen del cálculo porque desconocemos el motivo.'
+        ]) {const p=document.createElement('p');p.textContent=text;rules.append(p)}
+    }
+    dialog.showModal();
+}
+</script>
 </body>
 
 </html>

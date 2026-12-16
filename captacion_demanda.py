@@ -13,8 +13,8 @@ from comuna_utils import normalize_commune_canonical
 
 CHILE = ZoneInfo("America/Santiago")
 WINDOWS = (30, 60, 90, 120)
-LABELS = {"alta": "Alta", "media": "Media", "normal": "Normal", "explorar": "Explorar", "insuficiente": "Muestra pequeña", "fuera": "Fuera de cobertura",
-          "sin_senal": "Sin señal", "sin_datos": "Sin datos"}
+LABELS = {"alta": "Alta", "media": "Media", "normal": "Normal",
+          "insuficiente": "Por confirmar", "sin_senal": "Sin consultas", "sin_datos": "Sin datos"}
 KINDS = {"depto": "departamento", "local comercial": "local_comercial",
          "local": "local_comercial", "sitio": "terreno"}
 _lock = threading.Lock()
@@ -85,7 +85,7 @@ def coverage(db):
 def priority(n, stock, days=30, *, weeks=0, before=0):
     # Conservative operational gates, not market estimates. Exits never count as sales.
     if not n:
-        return "explorar" if not stock else "sin_senal"
+        return "sin_senal"
     minimum, sustained = (8, 3) if days == 30 else (12, 5)
     if n < minimum or weeks < sustained:
         return "insuficiente"
@@ -107,16 +107,33 @@ def describe(snapshot, zone):
     r = snapshot["rows"].get(zone, {})
     n, stock = r.get("leads", 0), r.get("stock", 0)
     days = 30 if zone[2] == "arriendo" else 90
-    if zone[0] not in snapshot["coverage"]:
-        return {"key": "fuera", "label": LABELS["fuera"], "reason": "Sin cobertura activa del equipo en la Región Metropolitana"}
-    key = priority(n, stock, days, weeks=r.get("weeks", 0), before=r.get("before", 0))
-    return {"key": key, "label": LABELS[key],
-            "reason": f"{n} contactos en {days} días · {r.get('weeks', 0)} semanas con consultas · {stock} disponibles en Prop360 · misma comuna, tipo y operación"}
+    weeks, before, fresh = r.get("weeks", 0), r.get("before", 0), r.get("fresh", 0)
+    short, minimum = (7, 3) if days == 30 else (14, 5)
+    key = priority(n, stock, days, weeks=weeks, before=before)
+    recent_signal = key == "insuficiente" and fresh >= max(minimum, stock)
+    if recent_signal:
+        key = "media"
+    def contacts(count):
+        return "1 interesado" if count == 1 else f"{count} interesados"
+    if recent_signal:
+        why = "Interés reciente. Aún falta comprobar si se mantiene."
+    else:
+        why = {
+            "alta": "Interés sostenido, al menos dos interesados por oferta y sin caída frente al período anterior.",
+            "media": "Interés sostenido, al menos un interesado por oferta y caída de hasta 20 %.",
+            "normal": "Hay consultas sostenidas, pero hay más oferta que interesados o bajaron las consultas.",
+            "insuficiente": "Todavía hay pocos interesados o las consultas se concentran en pocas semanas.",
+            "sin_senal": "No registramos consultas para propiedades similares en este período.",
+        }[key]
+    summary = f"{contacts(fresh)} en {short} días" if recent_signal else f"{contacts(n)} en {days} días"
+    reason = (f"{why} Misma comuna, tipo y operación. {contacts(n)} en {days} días, "
+              f"{before} en los {days} anteriores. Oferta actual en Prop360: {stock}.")
+    return {"key": key, "label": LABELS[key], "summary": summary, "reason": reason}
 
 
-def build(db, now):
+def build(db, now, *, include_coverage=True):
     today = now.astimezone(CHILE).date()
-    areas = coverage(db)
+    areas = coverage(db) if include_coverage else set()
     inventory, portfolio = defaultdict(set), defaultdict(set)
     for prop in db.universo_cartera_prop360.find({}, {"codigo": 1, "ubicacion.comuna": 1,
             "tipo_operacion.tipo": 1, "tipo_operacion.venta": 1, "tipo_operacion.arriendo": 1, "disponible_prop360": 1}):
@@ -151,7 +168,7 @@ def build(db, now):
                     exits[z][code] = (age, event.get("oficina_id"))
         except (ValueError, KeyError, OverflowError):
             continue
-    counts = {w: defaultdict(lambda: [set(), set(), set(), set()]) for w in WINDOWS}
+    counts = {w: defaultdict(lambda: [set(), set(), set(), set(), set()]) for w in WINDOWS}
     recent, usable = defaultdict(set), defaultdict(set)
 
     def record(key, raw, zone, direct=False):
@@ -172,6 +189,8 @@ def build(db, now):
                 if age < w:
                     usable[w].add(key)
                     counts[w][zone][3].add(age // 7)
+                    if age < (7 if zone[2] == "arriendo" else 14):
+                        counts[w][zone][4].add(key)
                     if direct:
                         counts[w][zone][2].add(key)
 
@@ -186,7 +205,19 @@ def build(db, now):
         prospect = lead["prospecto"] if isinstance(lead.get("prospecto"), dict) else {}
         fallback = segment(prospect.get("comuna"), prospect.get("tipo"), prospect.get("operacion"))
         prospect_code = str(prospect.get("codigo") or "").strip()
-        for event in lead.get("source_events") or [{"contact_date": lead.get("created_at"), "property_code": code}]:
+        first = lead.get("created_at")
+        # Older CRM records can lack both dates. Only use the earliest inbound
+        # message for an unambiguous, matching listing. Never date by last activity.
+        if not first and not lead.get("source_events") and code and code == prospect_code and valid(base) and base == fallback:
+            dates = []
+            for msg in lead.get("messages") or []:
+                try:
+                    dt = datetime.fromisoformat(str(msg.get("timestamp")).replace("Z", "+00:00"))
+                    dates.append(dt if dt.tzinfo else dt.replace(tzinfo=CHILE))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            first = min(dates, default=None)
+        for event in lead.get("source_events") or [{"contact_date": first, "property_code": code}]:
             if not isinstance(event, dict):
                 continue
             ref = str(event.get("property_code") or "").strip()
@@ -207,10 +238,10 @@ def build(db, now):
     for w in WINDOWS:
         rows = {}
         for z in set(inventory) | set(counts[w]) | set(exits):
-            current, prior, direct, weeks = counts[w][z]
+            current, prior, direct, weeks, fresh = counts[w][z]
             out = [office for code, (age, office) in exits[z].items() if age < w and code not in changed]
             rows[z] = dict(stock=len(inventory[z]), leads=len(current), before=len(prior),
-                           direct=len(direct), weeks=len(weeks), exits=len(out),
+                           direct=len(direct), weeks=len(weeks), fresh=len(fresh), exits=len(out),
                            other_exits=sum(str(o) != "7" and o is not None for o in out))
         output[w] = dict(recent=len(recent[w]), usable=len(usable[w]), rows=rows, coverage=areas)
     return output
@@ -226,7 +257,7 @@ def snapshot(db):
     key = (id(db.client), db.name)
     with _lock:
         if _cache.get("key") != key or time.monotonic() >= _cache["until"]:
-            data = operational(build(db, datetime.now(timezone.utc)))
+            data = operational(build(db, datetime.now(timezone.utc), include_coverage=False))
             _cache.update(key=key, until=time.monotonic()+300, data=data)
         return _cache["data"]
 

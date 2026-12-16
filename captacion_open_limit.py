@@ -22,13 +22,27 @@ def _ids(value):
     return [value, ObjectId(value)] if ObjectId.is_valid(value) else [value]
 
 
-def opened(db, properties, actor, requested=None):
+def team_opened(db, properties, names, selected=""):
+    allowed = [name for name in names if name != "Sin asignar" and (not selected or selected == name)]
+    users = list(db["usuarios"].find({"rol": "agente", "is_active": True,
+                                      "nombre": {"$in": allowed}}, {"nombre": 1}).sort("nombre", 1))
+    by_id = {r["_id"]: r for r in db["captacion_open_limits"].find(
+        {"_id": {"$in": [str(u["_id"]) for u in users]}, "entries.0": {"$exists": True}})}
+    rows = []
+    for user in users:
+        uid = str(user["_id"])
+        state = opened(db, properties, uid, snapshot=by_id.get(uid, {}))
+        rows.append(dict(state, name=user["nombre"]))
+    return sorted(rows, key=lambda row: -row["count"])
+
+
+def opened(db, properties, actor, requested=None, *, snapshot=None):
     """Compare and swap a single small document, even across web processes."""
     uid = str(actor)
     key = str(requested) if requested is not None else None
     slots = db["captacion_open_limits"]
     for _ in range(12):
-        old = slots.find_one({"_id": uid}) or {}
+        old = snapshot if snapshot is not None else (slots.find_one({"_id": uid}) or {})
         entries = old.get("entries", [])
         ids = {item["id"] for item in entries}
         if key:
@@ -74,7 +88,7 @@ def opened(db, properties, actor, requested=None):
                 blocked = True
             else:
                 current.append(pending[key])
-        if current != entries:
+        if current != entries and snapshot is None:
             try:
                 saved = slots.update_one({"_id": uid, "revision": old.get("revision", 0)},
                     {"$set": {"entries": current, "revision": old.get("revision", 0)+1,

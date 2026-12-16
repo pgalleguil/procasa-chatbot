@@ -1368,7 +1368,7 @@
                             </div>
 
                             <div class="col-12">
-                                <label class="info-label">Notas de gestión{% if user_role == "agente" %} · obligatorias al cambiar el resultado{% endif %}</label>
+                                <label class="info-label">Notas de gestión · obligatorias al cambiar el resultado</label>
                                 <textarea class="form-control" id="notes" rows="3"
                                     placeholder="Agrega una nota sobre esta gestión..."></textarea>
                             </div>
@@ -1810,7 +1810,7 @@
                         next_followup: document.getElementById('proximo-contacto').value,
                         followup_token: followupContextToken || null
                     };
-                    {% if user_role == "agente" %}
+                    {% if manual_results %}
                     if (payload.status !== document.getElementById('statusSelect').querySelector('option[selected]')?.value && !payload.notes.trim()) {
                         btn.disabled = false;
                         btn.innerHTML = originalHtml;

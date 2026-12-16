@@ -1284,7 +1284,7 @@
                                 <label class="info-label">Teléfono</label>
                                 <div class="input-group">
                                     <input type="text" id="wa-telefono" class="form-control"
-                                        value="{{ prop.vendedor_telefono }}" placeholder="56912345678" />
+                                        value="{{ prop.vendedor_telefono or '' }}" placeholder="Sin teléfono registrado" />
                                     <button type="button" id="btn-call" class="btn btn-primary" title="Llamar"
                                         style="background: #4b5563; border-color: #4b5563;"
                                         onclick="startCallManagement(event)">
@@ -1305,7 +1305,7 @@
                                 <label class="info-label">Email</label>
                                 <div class="input-group">
                                     <input type="email" id="contact-email" class="form-control"
-                                        value="{{ prop.vendedor_email or '' }}" placeholder="email@propietario.cl" />
+                                        value="{{ prop.vendedor_email or '' }}" placeholder="Sin correo registrado" />
                                     <button type="button" id="btn-email" class="btn btn-primary" title="Enviar Email"
                                         data-bs-toggle="modal" data-bs-target="#commModal"
                                         onclick="openCommPanel('owner', 'email')">
@@ -1371,6 +1371,10 @@
                                 <label class="info-label">Notas de gestión · obligatorias al cambiar el resultado</label>
                                 <textarea class="form-control" id="notes" rows="3"
                                     placeholder="Agrega una nota sobre esta gestión..."></textarea>
+                                {% if user_role == "agente" %}
+                                <label class="small mt-2"><input type="checkbox" id="reviewCapture"> Solicitar revisión a jefatura para no captar</label>
+                                <div class="small text-secondary">Explica el motivo en las notas y guarda. La solicitud mantiene la ficha pendiente.</div>
+                                {% endif %}
                             </div>
 
                             <div class="col-12 mt-2">
@@ -1393,7 +1397,7 @@
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh" aria-label="Actualizar conversación"><i class="fa-solid fa-rotate me-1"></i> Actualizar</button>
                         </div>
                         <div class="small text-secondary mb-3">WhatsApp · Mensajes del ejecutivo y del propietario</div>
-                        <div id="capWaHistory" style="min-height:160px;max-height:480px;overflow:auto" aria-live="polite"></div>
+                        <button type="button" hidden class="btn btn-sm btn-outline-secondary mb-2" id="capEarlier">Ver mensajes anteriores</button><div id="capWaHistory" style="min-height:160px;max-height:480px;overflow:auto" aria-live="polite"></div>
                         <p id="capWaStatus" class="small text-secondary mt-2 mb-0" role="status">Cargando conversación…</p>
                     </section>
 
@@ -1477,6 +1481,23 @@
             <!-- MODALS -->
 
             <!-- CRM COMMUNICATION MODAL -->
+            <style>
+            .wa-composer-pilot .modal-dialog{max-width:min(920px,96vw);margin-inline:auto}
+            .wa-composer-pilot .modal-content{border-radius:20px;overflow:hidden;max-height:92dvh}
+            .wa-composer-pilot #modalHeader{background:#0b6357!important;color:#fff}
+            .wa-composer-pilot .modal-body{display:grid;grid-template-columns:minmax(195px,.85fr) minmax(0,1.8fr);gap:14px;overflow:auto;padding:18px}
+            .wa-composer-pilot #capWaModalStatus{grid-column:1/-1;margin:0!important}
+            .wa-composer-pilot .stage-tabs-wrapper,.wa-composer-pilot #templateContainer{grid-column:1;min-width:0;margin:0!important}
+            .wa-composer-pilot #commTabs,.wa-composer-pilot #templateList{display:flex;flex-direction:column;align-items:stretch;gap:6px}
+            .wa-composer-pilot #messageContainer{grid-column:2;grid-row:2/5;min-width:0}
+            .wa-composer-pilot #commMessage{border-radius:14px;min-height:110px}
+            #capWaHistory,#waPreview{background:#0b141a;padding:14px;border-radius:14px;overflow:auto}
+            #waPreview{display:none}.wa-composer-pilot #waPreview:not(:empty){display:block;max-height:30vh;margin-bottom:14px}
+            .capBubble{width:fit-content;max-width:88%;border-radius:3px 13px 13px;padding:10px 14px;margin:0 auto 10px 0;color:#e9edef;background:#202c33;text-align:left}
+            .capBubble.out{background:#005c4b;margin:0 0 10px auto;border-radius:13px 3px 13px 13px}
+            .capBubble small{display:block;color:#acd3cf;margin-bottom:4px;font-size:11px}
+            @media(max-width:720px){.wa-composer-pilot .modal-body{display:block}.wa-composer-pilot #commTabs{flex-direction:row;overflow:auto}.wa-composer-pilot #templateList{max-height:130px;overflow:auto}}
+            </style>
             <div class="modal fade" id="commModal" tabindex="-1" aria-hidden="true">
                 <div class="modal-dialog modal-lg modal-dialog-centered">
                     <div class="modal-content">
@@ -1508,7 +1529,7 @@
 
                             <!-- Message Area -->
                             <div id="messageContainer">
-                                <label class="info-label mb-2">MENSAJE:</label>
+                                <div id="waPreview"></div><label class="info-label mb-2">MENSAJE:</label>
                                 <textarea class="form-control modern-scrollbar" id="commMessage" rows="5"
                                     placeholder="Escribe tu mensaje aquí..."></textarea>
                                 <div class="d-flex justify-content-end mt-2">
@@ -1810,6 +1831,14 @@
                         next_followup: document.getElementById('proximo-contacto').value,
                         followup_token: followupContextToken || null
                     };
+                    if (document.getElementById('reviewCapture')?.checked) {
+                        if (!payload.notes.trim() || payload.status !== document.querySelector('#statusSelect option[selected]')?.value) {
+                            btn.disabled = false; btn.innerHTML = originalHtml;
+                            alert('Mantén el estado actual y explica por qué solicitas la revisión.');
+                            return;
+                        }
+                        payload.notes = '[Revisar captación] ' + payload.notes.trim();
+                    }
                     {% if manual_results %}
                     if (payload.status !== document.getElementById('statusSelect').querySelector('option[selected]')?.value && !payload.notes.trim()) {
                         btn.disabled = false;
@@ -2345,6 +2374,7 @@
                         currentCommTarget = target;
                         currentCommChannel = defaultChannel === 'whatsapp' ? 'wa' : defaultChannel;
 
+                        document.getElementById('commModal').classList.toggle('wa-composer-pilot', currentCommChannel === 'wa');
                         // Cargar plantillas personales antes de renderizar
                         await fetchPersonalTemplates();
 
@@ -2599,25 +2629,38 @@
                         modalStatus.hidden = currentCommChannel !== 'wa';
                         if (!modalStatus.hidden) modalStatus.textContent = message;
                     }
-                    async function load() {
+                    const earlier = document.getElementById('capEarlier');
+                    const preview = document.getElementById('waPreview');
+                    let cursor = '', expanded = false;
+                    earlier.onclick = () => load(true);
+                    async function load(older=false, quiet=false) {
+                        older = older === true;
                         const seq = ++version;
+                        earlier.disabled = true;
                         try {
-                            const response = await fetch(url, {cache:'no-store', credentials:'same-origin'});
+                            const response = await fetch(url + (older ? '?before='+encodeURIComponent(cursor) : ''), {cache:'no-store', credentials:'same-origin'});
                             const data = await response.json();
                             if (seq !== version) return;
                             if (!response.ok || !data.enabled) {
-                                list.replaceChildren();
+                                list.replaceChildren(); preview.replaceChildren(); earlier.hidden = true;
                                 notice(data.detail === 'guardar_telefono_primero' ? 'Guarda el teléfono para iniciar la conversación.' :
                                     'WhatsApp no disponible: verifica el teléfono guardado, la asignación y la sesión.');
                                 return;
                             }
-                            list.replaceChildren();
+                            const height = list.scrollHeight, top = list.scrollTop;
+                            const stick = height - top - list.clientHeight < 35;
+                            if (!older && !quiet) { list.replaceChildren(); expanded = false; }
+                            if (older) expanded = true;
+                            if (!quiet || !expanded) cursor = data.before || '';
+                            earlier.hidden = !cursor;
+                            const fragment = document.createDocumentFragment();
+                            const existing = new Set([...list.children].map(el=>el.dataset.mid));
                             for (const item of data.messages || []) {
+                                if (existing.has(item.id)) continue;
                                 const bubble = document.createElement('div');
-                                bubble.className = 'border rounded-3 p-3 my-2 ' + (item.from_me ? 'ms-4' : 'me-4');
-                                bubble.style.background = item.from_me ? 'rgba(16,185,129,.10)' : 'rgba(128,128,128,.08)';
-                                const header = document.createElement('div');
-                                header.className = 'small text-secondary';
+                                bubble.className = item.from_me ? 'capBubble out' : 'capBubble';
+                                bubble.dataset.mid = item.id;
+                                const header = document.createElement('small');
                                 const time = new Date(item.timestamp.endsWith('Z') || /[+-]\d\d:\d\d$/.test(item.timestamp) ? item.timestamp : item.timestamp + 'Z');
                                 header.textContent = (item.from_me ? 'Ejecutivo · ' : 'Propietario · ') + time.toLocaleString('es-CL', {timeZone:'America/Santiago'});
                                 const text = document.createElement('div');
@@ -2625,9 +2668,13 @@
                                 text.style.overflowWrap = 'anywhere';
                                 text.textContent = item.content;
                                 bubble.append(header,text);
-                                list.append(bubble);
+                                fragment.append(bubble);
                             }
-                            list.scrollTop = list.scrollHeight;
+                            list.querySelector('p')?.remove();
+                            if (older) list.prepend(fragment); else list.append(fragment);
+                            list.scrollTop = older ? top + list.scrollHeight-height : (quiet && !stick ? top : list.scrollHeight);
+                            preview.replaceChildren(...[...list.children].slice(-12).map(el=>el.cloneNode(true)));
+                            preview.scrollTop = preview.scrollHeight;
                             readOnly = !!data.read_only;
                             serverLocked = !!data.opt_out || !!data.send_locked;
                             if (!(data.messages || []).length) {
@@ -2636,12 +2683,14 @@
                                 empty.textContent = 'Todavía no hay mensajes registrados.';
                                 list.append(empty);
                             }
+                            if (quiet) return;
                             notice(readOnly ? 'Vista de supervisión (solo lectura).' :
                                 data.opt_out ? 'Contacto solicitó detener mensajes.' :
                                 data.send_locked ? 'Envío pendiente de verificación; no reenviar.' :
-                                data.linked ? 'Historial de los últimos 100 mensajes de texto.' :
+                                data.linked ? 'Mensajes registrados para esta asignación.' :
                                 'El diálogo se vinculará al enviar el primer mensaje.');
-                        } catch (_) { if (seq === version) notice('No se pudo cargar el historial.'); }
+                        } catch (_) { if (seq === version && !quiet) notice('No se pudo cargar el historial.'); }
+                        finally { if (seq === version) earlier.disabled = false; }
                     }
                     function resetAttempt() {
                         requestId = requestText = null;
@@ -2701,7 +2750,7 @@
                                 if (target.protocol !== 'https:' || target.hostname !== 'wa.me') throw new Error('invalid_url');
                                 if (popup) { popup.opener = null; popup.location.replace(target.href); opened = true; }
                                 else window.location.assign(target.href);
-                                notice('WhatsApp Web abierto. El envío debe confirmarse allí.');
+                                notice('Envía el mensaje en WhatsApp Web. La ficha sigue pendiente hasta que el CRM confirme el envío.');
                                 uncertain = true; capWaFallback = false;
                                 updateSendLink();
                             } else if (['retry','rejected','blocked','recipient_not_registered'].includes(data.status)) {
@@ -2724,6 +2773,11 @@
                     modal.addEventListener('shown.bs.modal', () => { if (currentCommChannel === 'wa') load(); else modalStatus.hidden = true; });
                     document.getElementById('capWaRefresh').addEventListener('click', load);
                     window.capWaRefreshHistory = load;
+                    window.addEventListener('focus', () => { if (!busy && !earlier.disabled) load(false,true); });
+                    setInterval(() => {
+                        if (!document.hidden && !busy && !earlier.disabled && !uncertain && !capWaFallback &&
+                            (modal.classList.contains('show') || (panel.getBoundingClientRect().top < innerHeight && panel.getBoundingClientRect().bottom > 0))) load(false,true);
+                    }, 30000);
                     load();
                 });
 

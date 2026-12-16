@@ -248,7 +248,7 @@ def capture_signed(db, session, phone, payload, lid=None):
     return "captacion_stored"
 
 
-def history(db, owner_id, property_id):
+def history(db, owner_id, property_id, before=None):
     _, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id, active=False)
     row = db[THREADS].find_one({"_id": _thread_key(session, phone)})
@@ -256,23 +256,31 @@ def history(db, owner_id, property_id):
         return {"enabled": True, "linked": False, "can_send": False, "messages": []}
     # Per-thread timestamp ordering is installed as a release prerequisite.
     # Never return raw provider payloads or credentials.
-    rows = list(db[MESSAGES].find({"thread_id": row["_id"], "property_id": doc["_id"],
-                                 "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)},
-                                 {"_id": 0, "timestamp": 1, "from_me": 1, "content": 1})
-                .sort("timestamp", -1).limit(100))
+    query = {"thread_id": row["_id"], "property_id": doc["_id"],
+             "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)}
+    if before:
+        marker = db[MESSAGES].find_one({**query, "_id": before}, {"timestamp": 1})
+        if not marker:
+            raise Blocked("mensaje_no_disponible")
+        query["$or"] = [{"timestamp": {"$lt": marker["timestamp"]}},
+                        {"timestamp": marker["timestamp"], "_id": {"$lt": before}}]
+    rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1})
+                .sort([("timestamp", -1), ("_id", -1)]).limit(101))
+    cursor = rows[99]["_id"] if len(rows) > 100 else None
+    rows = rows[:100]
     from .crm_executive_outbound import _enabled_session_ids
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
             "send_locked": bool(row.get("send_lock")),
             "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out")
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
-            "messages": [{"timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
+            "before": cursor, "messages": [{"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
                           "content": m["content"]} for m in reversed(rows)]}
 
 
-def supervisor_history(db, property_id):
+def supervisor_history(db, property_id, before=None):
     doc = _lookup_property(db, property_id)
     owner = str((doc.get("gestion") or {}).get("ejecutivo_id") or "")
-    result = history(db, owner, property_id)
+    result = history(db, owner, property_id, before)
     return {**result, "can_send": False, "read_only": True}
 
 
@@ -389,6 +397,17 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
         db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
     # Acceptance confirms an attempted management, not delivery/read/contact.
     if state == "accepted":
+        # Use the same unique identifier as the signed provider echo.
+        try:
+            db[MESSAGES].insert_one({"_id": _hash(session["session_id"], pid), "thread_id": key,
+                "property_id": doc["_id"], "executive_id": str(owner_id),
+                "assignment_cycle_id": _assignment_cycle(doc), "timestamp": result_at,
+                "from_me": True, "content": message})
+        except DuplicateKeyError:
+            pass
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("No se pudo registrar el mensaje aceptado en captación")
         result = _register_management(db, owner_id, doc["_id"], dispatch_id, _assignment_cycle(doc), result_at)
         return {"status": state, "management_registered": result["registered"],
                 "management_credited": result["credited"]}

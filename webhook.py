@@ -5848,7 +5848,7 @@ async def view_captacion_detail_route(
     return templates.TemplateResponse(request, "captacion_detail.html", {
         "request": request,
         "prop": data,
-        "manual_results": MANUAL_RESULTS,
+        "manual_results": MANUAL_RESULTS + (("Descartado",) if user_role in CAPTACION_PRIVILEGED_ROLES else ()),
         "open_limit": open_limit,
         "user_name": user_name,
         "user_role": user.get("rol", "agente"),
@@ -6002,7 +6002,10 @@ async def api_update_captacion(request: Request):
             raise HTTPException(status_code=403, detail="No autorizado para gestionar esta captación")
 
         try:
-            validate_result(status, captacion_doc.get("estado_captacion"), notes)
+            validate_result(status, captacion_doc.get("estado_captacion"), notes,
+                            supervisor=user_doc.get("rol") in CAPTACION_PRIVILEGED_ROLES)
+            if status == "Sin teléfono" and captacion_doc.get("vendedor_telefono") and status != captacion_doc.get("estado_captacion"):
+                raise ValueError("Hay un teléfono registrado. Revísalo antes de cerrar la ficha.")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _management_perf = {}

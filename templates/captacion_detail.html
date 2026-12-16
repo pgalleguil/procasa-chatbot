@@ -1080,7 +1080,7 @@
                 {'id': 'negotiate', 'label': 'Negociación', 'match': ['Contacto exitoso', 'Reunión agendada',
                 'INTERESADO EN TASACIÓN', 'TASACIÓN ENVIADA']},
                 {'id': 'close', 'label': 'Cierre', 'match': ['Captado', 'Descartado', 'Propiedad no disponible', 'No
-                interesado', 'Corredor', 'Publicación expirada', 'Duplicado']}
+                interesado', 'Sin teléfono', 'Corredor', 'Publicación expirada', 'Duplicado']}
                 ] %}
                 {% for s in stages %}
                 {% set is_active = prop.estado_captacion in s.match %}
@@ -1106,12 +1106,14 @@
             </div>
         </div>
 
+        {% if open_limit %}<a href="/captacion#fichas-abiertas" style="display:block;margin:10px 0;color:inherit">Ver fichas abiertas sin gestionar · {{ open_limit.count }} de {{ open_limit.limit }}</a>{% endif %}
         <!-- 2. HEADER SECTION (HERO CARD) -->
         <div class="card-custom hero-card mb-8">
             <!-- Photo Column -->
             <div class="hero-image-container">
                 {% if prop.enlaces_fotos and prop.enlaces_fotos|length > 0 %}
-                <img src="{{ prop.enlaces_fotos[0] }}" alt="Propiedad" />
+                <img src="{{ prop.enlaces_fotos[0] | e }}" alt="Propiedad" referrerpolicy="no-referrer" fetchpriority="high" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false" />
+                <span hidden>Foto no disponible en el portal</span>
                 {% else %}
                 <div class="h-100 w-100 d-flex align-items-center justify-content-center text-secondary">
                     <i class="fa-solid fa-camera fa-3x"></i>
@@ -1350,9 +1352,13 @@
                             </div>
 
                             <div class="col-md-6">
-                                <label class="info-label">Estado</label>
+                                <label class="info-label" for="statusSelect">Resultado</label>
                                 <select class="form-select" id="statusSelect">
-                                    {% for stage in prop.pipeline_stages %}
+                                    {% set choices = manual_results|default(prop.pipeline_stages) %}
+                                    {% if prop.estado_captacion not in choices %}
+                                    <option selected value="{{ prop.estado_captacion|e }}">Mantener estado actual</option>
+                                    {% endif %}
+                                    {% for stage in choices %}
                                     <option value="{{ stage }}" {% if prop.estado_captacion==stage %}selected{% endif
                                         %}>
                                         {{ stage }}
@@ -1362,7 +1368,7 @@
                             </div>
 
                             <div class="col-12">
-                                <label class="info-label">Notas de gestión (opcional)</label>
+                                <label class="info-label">Notas de gestión{% if user_role == "agente" %} · obligatorias al cambiar el resultado{% endif %}</label>
                                 <textarea class="form-control" id="notes" rows="3"
                                     placeholder="Agrega una nota sobre esta gestión..."></textarea>
                             </div>
@@ -1804,6 +1810,17 @@
                         next_followup: document.getElementById('proximo-contacto').value,
                         followup_token: followupContextToken || null
                     };
+                    {% if user_role == "agente" %}
+                    if (payload.status !== document.getElementById('statusSelect').querySelector('option[selected]')?.value && !payload.notes.trim()) {
+                        btn.disabled = false;
+                        btn.innerHTML = originalHtml;
+                        const notes = document.getElementById('notes');
+                        notes.setCustomValidity('Explica el resultado antes de guardar.');
+                        notes.oninput = () => notes.setCustomValidity('');
+                        notes.reportValidity();
+                        return;
+                    }
+                    {% endif %}
                     payload.operation_id = (
                         window.crypto && typeof window.crypto.randomUUID === 'function'
                             ? window.crypto.randomUUID()
@@ -2663,7 +2680,13 @@
                                 draft.value = ''; resetAttempt();
                                 await load();
                                 if (data.management_registered) {
+                                    const pendingLink = document.querySelector('a[href="/captacion#fichas-abiertas"]');
+                                    if (pendingLink) pendingLink.textContent = 'Ver fichas abiertas pendientes';
                                     const select = document.getElementById('statusSelect');
+                                    if (select && !Array.from(select.options).some(o => o.value === 'En gestión')) {
+                                        const current = select.querySelector('option[selected]');
+                                        if (current && current.value === 'Por contactar') current.value = 'En gestión';
+                                    }
                                     if (select && ['NUEVO','DETECTADO','','Por contactar'].includes(select.value)
                                         && Array.from(select.options).some(o => o.value === 'En gestión')) select.value = 'En gestión';
                                 }

@@ -593,6 +593,10 @@ def learn_broker_identity_from_management(
     event: dict[str, Any],
 ) -> dict[str, Any]:
     """Bridge a human ``Corredor`` outcome into the universal registry."""
+    details = property_doc.get("details") or {}
+    entered = str(details.get("publicador") or "").strip()
+    if entered and entered.casefold() not in {"propietario", "sin nombre", "n/a"}:
+        property_doc = {**property_doc, "publicador_visible": entered}
     return learn_broker_identity(
         db,
         document=property_doc,

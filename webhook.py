@@ -5333,11 +5333,15 @@ async def view_captaciones(
     current_classification = classification or ""
 
     _context_started = time.perf_counter()
+    open_limit = None
+    if user_role == "agente":
+        open_limit = await loop.run_in_executor(_WEB_THREAD_POOL, _open_limit_for, user_id, None)
     _template_context = {
         "request": request,
         "items": items,
         "total_count": total_count,
         "operational_cards": _operational_cards,
+        "open_limit": open_limit,
         "current_queue": current_queue,
         "queue_label": QUEUE_LABELS.get(current_queue, ""),
         "queue_urls": {
@@ -5741,6 +5745,22 @@ async def api_captacion_visibility_diagnostics(request: Request):
     })
 
 
+from captacion_open_limit import MANUAL_RESULTS, validate_result
+
+
+def _open_limit_for(uid, requested):
+    from chatbot.storage import get_db as sync_db
+    from captacion_open_limit import opened
+    try:
+        db = sync_db()
+        return opened(db, get_captacion_collection(db), uid, requested)
+    except Exception:
+        logger.exception("[CAPTACION] Error al verificar fichas abiertas")
+        if requested is None:
+            return None
+        raise HTTPException(status_code=503, detail="No pudimos comprobar tus fichas abiertas. Intenta de nuevo.")
+
+
 @app.get("/captacion/{obj_id}", response_class=HTMLResponse)
 async def view_captacion_detail_route(
     request: Request,
@@ -5804,14 +5824,20 @@ async def view_captacion_detail_route(
             )
             status_code = 403 if code in {"followup_actor_forbidden", "followup_access_denied"} else 410
             raise HTTPException(status_code=status_code, detail=code)
-    else:
-        await loop.run_in_executor(_WEB_THREAD_POOL, _record_unattributed_open)
 
-    # Ya no calculamos el matching aquí (se hace vía AJAX)
+    open_limit = None
+    if user_role == "agente":
+        open_limit = await loop.run_in_executor(_WEB_THREAD_POOL, _open_limit_for, str(user["_id"]), obj_id)
+        if open_limit["blocked"]:
+            return RedirectResponse(url="/captacion?error=limite_fichas#fichas-abiertas", status_code=303)
+    if not followup_token:
+        await loop.run_in_executor(_WEB_THREAD_POOL, _record_unattributed_open)
     
     return templates.TemplateResponse(request, "captacion_detail.html", {
         "request": request,
         "prop": data,
+        "manual_results": MANUAL_RESULTS if user_role == "agente" else data.get("pipeline_stages", []),
+        "open_limit": open_limit,
         "user_name": user_name,
         "user_role": user.get("rol", "agente"),
         "captacion_wa_enabled": __import__("chatbot.captacion_whatsapp", fromlist=["enabled"]).enabled(),
@@ -5963,6 +5989,11 @@ async def api_update_captacion(request: Request):
         if not user_doc or not can_manage_captacion(user_doc, captacion_doc):
             raise HTTPException(status_code=403, detail="No autorizado para gestionar esta captación")
 
+        if user_doc.get("rol", "agente") == "agente":
+            try:
+                validate_result(status, captacion_doc.get("estado_captacion"), notes)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         _management_perf = {}
 
         def _update_captacion_status_for_request():

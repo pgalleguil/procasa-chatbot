@@ -257,6 +257,9 @@ def _phone_from_document(property_doc: dict[str, Any]) -> str:
 
 
 def _seller_from_document(property_doc: dict[str, Any]) -> str:
+    entered = normalize_seller_name((property_doc.get("details") or {}).get("publicador"))
+    if entered and entered.casefold() not in {"propietario", "sin nombre", "n/a"}:
+        return entered
     for key in ("seller_name", "publisher_name", "contact_name", "publicador_visible", "listing_advertiser"):
         name = normalize_seller_name(property_doc.get(key))
         if name:
@@ -764,7 +767,6 @@ def _record_human_feedback_locked(
                         "$setOnInsert": {
                             "identity_key": identity_key,
                             "phone_normalized": phone,
-                            "seller_name_normalized": seller_name,
                             "first_seen_at": now,
                             "classification_version": IDENTITY_VERSION,
                             "sources": [portal],
@@ -772,6 +774,7 @@ def _record_human_feedback_locked(
                             "observed_portals": [portal],
                         },
                         "$set": {
+                            **({"seller_name_normalized": seller_name} if seller_name else {}),
                             "last_seen_at": now,
                             "last_human_confirmation_at": now,
                             "confirmed_by_human": True,

@@ -24,7 +24,7 @@ async def _run(action, *args):
 
 
 @router.get("/api/captacion/{property_id}/whatsapp")
-async def captacion_wa_history(request: Request, property_id: str):
+async def captacion_wa_history(request: Request, property_id: str, before: str = ""):
     from webhook import get_current_user_doc
     user = await get_current_user_doc(request)
     if not user:
@@ -32,10 +32,10 @@ async def captacion_wa_history(request: Request, property_id: str):
     if not service.enabled():
         return {"enabled": False}
     if user.get("rol") in CAPTACION_PRIVILEGED_ROLES:
-        return await _run(service.supervisor_history, property_id)
+        return await _run(service.supervisor_history, property_id, before)
     if user.get("rol") != "agente":
         raise HTTPException(status_code=403, detail="ejecutivo_no_autorizado")
-    return await _run(service.history, str(user.get("_id") or ""), property_id)
+    return await _run(service.history, str(user.get("_id") or ""), property_id, before)
 
 
 @router.post("/api/captacion/{property_id}/whatsapp")

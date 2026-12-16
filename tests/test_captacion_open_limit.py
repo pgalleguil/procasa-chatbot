@@ -75,3 +75,16 @@ def test_contact_form_exact_match_releases_slot(monkeypatch):
     assert result["known_broker_auto_match"] and result["message"]
     assert db.ads.find_one({"_id": "2"})["gestion"]["estado"] == "Corredor"
     assert opened(db, db.ads, "a")["count"] == 0
+
+
+def test_manual_progress_is_pending_until_verified_send():
+    db = fixture()
+    db.ads.update_one({"_id":"1"}, {"$set":{"gestion.estado":"En gestión",
+                                             "gestion.first_valid_action_at":"yesterday"}})
+    base = dict(property_id="1", actor_user_id="a", assignment_cycle_id="cycle", credited=True)
+    db.captacion_management_events.insert_one(dict(base, event_type="manual_decision_confirmed", result="in_progress"))
+    assert opened(db, db.ads, "a", "1")["count"] == 1
+    db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed", channel="wa", result="failed"))
+    assert opened(db, db.ads, "a", "1")["count"] == 1
+    db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed", channel="wa", result="message_sent"))
+    assert opened(db, db.ads, "a")["count"] == 0

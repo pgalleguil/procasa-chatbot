@@ -3996,33 +3996,48 @@
         </div>
 
         <section id="captacion-operational-dashboard" aria-label="Cartera y acciones de captación">
-            {% if team_limits is defined and team_limits is not none %}
-            <section id="fichas-abiertas" style="grid-column:1/-1;scroll-margin-top:100px;padding:16px;border:1px solid #6380a5;border-radius:12px;margin-bottom:12px">
-                <strong>Fichas abiertas sin gestionar · Equipo</strong>
-                <p style="margin:4px 0 12px">Cada ejecutivo puede abrir hasta 3 fichas nuevas. Selecciona una ficha para revisarla.</p>
-                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px">
-                {% for person in team_limits %}
-                    <div style="padding:12px;border:1px solid {{ '#f59e0b' if person.blocked or person.count >= person.limit else '#6380a5' }};border-radius:9px">
-                        <strong>{{ person.name|e }}</strong> · {{ person.count }} de {{ person.limit }}
-                        {% if person.count >= person.limit %}<b style="display:block">Límite alcanzado</b>{% endif %}
-                        {% for row in person['items'] %}
-                        <a href="/captacion/{{ row.id|urlencode }}?source=captacion_list" style="display:block;margin-top:6px;color:inherit;text-decoration:underline">{{ row.label|e }} · {{ row.id[-5:]|e }}</a>
-                        {% endfor %}
-                    </div>
-                {% else %}Sin ejecutivos para este filtro.{% endfor %}
+            <style>
+            #fichas-abiertas{grid-column:1/-1;scroll-margin-top:96px;margin:0 0 16px;padding:17px 20px;border-radius:18px;background:linear-gradient(115deg,#192942,#131f33);color:#eef4ff;box-shadow:inset 0 0 0 1px #ffffff12}
+            .pend-head,.pend-name,.pend-link{display:flex;align-items:center;gap:10px}
+            .pend-head{font-weight:700;font-size:16px;margin-bottom:12px}.pend-head>i{color:#95b9ff}
+            .pend-info{border:1px solid #7793b9;background:none;color:#bed5ff;border-radius:50%;width:23px;height:23px;cursor:pointer;font:700 15px Georgia;padding:0}
+            .pend-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px}
+            .pend-person{background:#ffffff08;padding:12px;border-radius:12px;min-width:0;font-size:14px}
+            .pend-name{flex-wrap:wrap}.pend-num{margin-left:auto;color:var(--tone);font-variant-numeric:tabular-nums;font-weight:700}
+            .pend-strip{display:flex;gap:4px;width:74px}.pend-strip b{flex:1;height:6px;border-radius:8px;background:#44536b}.pend-strip .used{background:var(--tone)}
+            .pend-link{border-top:1px solid #ffffff14;padding:11px 0 2px;margin-top:9px;color:#cbe0ff!important;text-decoration:none;overflow-wrap:anywhere}
+            .pend-link:hover{text-decoration:underline}.pend-link span{margin-left:auto;color:#a6c4ff;white-space:nowrap}
+            #pend-help{width:min(92vw,470px);border:1px solid #405170;border-radius:20px;color:#edf4ff;background:#18263b;padding:24px;margin:auto;line-height:1.5;font-size:15px}
+            #pend-help::backdrop{background:#020817bb}#pend-help button{float:right;padding:7px 16px;border-radius:12px;background:#4466cb;color:white;border:none}
+            </style>
+            {% set pending_people = team_limits if team_limits is not none else ([open_limit] if open_limit else []) %}
+            <section id="fichas-abiertas" aria-label="Fichas abiertas sin gestionar">
+              <div class="pend-head"><i class="fa-solid fa-layer-group"></i> Fichas abiertas sin gestionar
+                <button type="button" class="pend-info" aria-label="Cómo funciona el límite de tres fichas" onclick="document.getElementById('pend-help').showModal()">i</button>
+              </div>
+              <dialog id="pend-help" aria-labelledby="pend-title">
+                <h3 id="pend-title">¿Cómo libero una ficha?</h3>
+                <p>Al abrir una ficha nueva en el CRM ocupas uno de tres espacios. Puedes volver a abrirla sin sumar otra. Al llegar a tres, usa los enlaces para retomar una.</p>
+                <p>El espacio se libera cuando el CRM registra el envío de WhatsApp. Guardar el número, abrir el anuncio o WhatsApp Web y los envíos fallidos dejan la ficha pendiente.</p>
+                <p>Si falta el teléfono, es corredor, está duplicada o ya no está disponible, registra el resultado y explica el motivo. Una captación confirmada también cierra la ficha.</p>
+                <p>Si prefieres descartarla por ubicación u otro criterio, solicita revisión. Sigue pendiente hasta que jefatura decida.</p>
+                <form method="dialog"><button>Entendido</button></form>
+              </dialog>
+              <div class="pend-grid">
+              {% for person in pending_people %}
+                <div class="pend-person" style="--tone:{{ '#ffc47a' if person.count >= person.limit else '#91baff' if person.count else '#68e0be' }}">
+                  <div class="pend-name"><strong>{{ person.name|default('Mis fichas')|e }}</strong>
+                    <small style="color:var(--tone)">{{ 'Al día' if not person.count else 'Límite alcanzado' if person.count >= person.limit else 'Por resolver' }}</small>
+                    <span class="pend-num">{{ person.count }} de {{ person.limit }}</span>
+                    <span class="pend-strip" aria-hidden="true">{% for n in range(person.limit) %}<b class="{{ 'used' if n < person.count }}"></b>{% endfor %}</span>
+                  </div>
+                  {% for row in person['items'] %}
+                    <a class="pend-link" href="/captacion/{{ row.id|urlencode }}?source=captacion_list"><i class="fa-solid fa-house"></i>{{ row.label|e }} · {{ row.id[-5:]|e }} <span>{{ 'Revisión' if row.review else 'Retomar' }} →</span></a>
+                  {% endfor %}
                 </div>
+              {% else %}{{ 'Sin ejecutivos para este filtro.' if team_limits is not none else 'No se pudieron consultar las fichas pendientes.' }}{% endfor %}
+              </div>
             </section>
-            {% elif open_limit %}
-            <section id="fichas-abiertas" aria-label="Fichas pendientes" style="scroll-margin-top:100px;border:1px solid {{ '#f59e0b' if open_limit.count >= open_limit.limit else '#6380a5' }};border-radius:12px;padding:16px;margin-bottom:12px;grid-column:1/-1">
-                <progress aria-label="Fichas abiertas" style="accent-color:{{ '#f59e0b' if open_limit.count >= open_limit.limit else '#22bc99' }};width:90px;margin-right:10px" value="{{ open_limit.count }}" max="{{ open_limit.limit }}"></progress>
-                <strong>Fichas abiertas sin gestionar · {{ open_limit.count }} de {{ open_limit.limit }}</strong>
-                {% if open_limit.count >= open_limit.limit %}<div role="alert">Llegaste al límite. Gestiona una de estas fichas para abrir otra.</div>{% endif %}
-                <div>{% for row in open_limit['items'] %}<a href="/captacion/{{ row.id|urlencode }}?source=captacion_list" style="display:inline-block;margin:6px 14px 2px 0;color:inherit;text-decoration:underline">{{ loop.index }}. {{ row.label }} · {{ row.id[-5:] }}</a>{% endfor %}</div>
-                <small>Cuenta desde que abres una ficha nueva en el CRM. Puedes volver a las abiertas. Envía el WhatsApp desde el CRM o registra un resultado justificado para liberar una.</small>
-            </section>
-            {% elif team_limits is defined %}
-            <p role="alert">No se pudieron consultar las fichas pendientes. Actualiza el listado.</p>
-            {% endif %}
             <script>window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });</script>
 
             {% set m = operational_cards %}

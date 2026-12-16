@@ -8,10 +8,10 @@ LIMIT = 3
 MANUAL_RESULTS = ("Captado", "Corredor", "Sin teléfono", "Propiedad no disponible", "Duplicado")
 
 
-def validate_result(status, current, notes):
+def validate_result(status, current, notes, *, supervisor=False):
     if status == current:
         return
-    if status not in MANUAL_RESULTS:
+    if status not in MANUAL_RESULTS and not (supervisor and status == "Descartado"):
         raise ValueError("Elige un resultado de la lista actualizada.")
     if not str(notes or "").strip():
         raise ValueError("Explica el resultado en las notas para cerrar esta ficha.")
@@ -50,7 +50,7 @@ def opened(db, properties, actor, requested=None, *, snapshot=None):
         docs = {str(d["_id"]): d for d in properties.find(
             {"_id": {"$in": [v for pid in ids for v in _ids(pid)]}},
             {"gestion.ejecutivo_id": 1, "gestion.estado": 1, "gestion.estado_captacion": 1,
-             "gestion.first_valid_action_at": 1, "gestion.assignment_cycle_id": 1,
+             "gestion.notas": {"$slice": -1}, "operacion": 1, "gestion.assignment_cycle_id": 1,
              "gestion.fecha_asignacion": 1, "availability_status": 1, "comuna": 1,
              "tipo_propiedad": 1})} if ids else {}
         pending = {}
@@ -59,24 +59,30 @@ def opened(db, properties, actor, requested=None, *, snapshot=None):
             if str(g.get("ejecutivo_id") or "") != uid or doc.get("availability_status") == "DESACTIVADO":
                 continue
             states = (g.get("estado"), g.get("estado_captacion"))
-            if g.get("first_valid_action_at") or any(is_terminal_captacion_state(s) for s in states):
+            if any(is_terminal_captacion_state(s) for s in states):
                 continue
             cycle = str(g.get("assignment_cycle_id") or g.get("fecha_asignacion") or "")
             # A note, a saved phone or a status edit alone cannot clear a reservation.
             previous = next((r for r in entries if r["id"] == pid and r["cycle"] == cycle), None)
-            if previous or all(s in KPI_PENDING_STATES for s in states):
+            if previous or all(s in (*KPI_PENDING_STATES, "En gestión", "GESTION") for s in states):
                 pending[pid] = previous or {"id": pid, "cycle": cycle}
         if pending:
             events = list(db["captacion_management_events"].find({
                 "property_id": {"$in": [v for pid in pending for v in _ids(pid)]},
                 "actor_user_id": {"$in": _ids(uid)},
-                "event_type": {"$in": ["management_confirmed", "manual_decision_confirmed", "capture_confirmed", "known_broker_auto_match"]},
-                "$or": [{"credited": True}, {"commercially_valid": True}]},
-                {"property_id": 1, "assignment_cycle_id": 1, "event_id": 1}))
+                "event_type": {"$in": ["management_confirmed", "capture_confirmed", "known_broker_auto_match"]},
+                "$or": [{"credited": True}, {"commercially_valid": True},
+                        {"event_type": "management_confirmed", "channel": "wa", "result": "message_sent"}]},
+                {"property_id": 1, "assignment_cycle_id": 1, "event_id": 1, "event_type": 1, "channel": 1, "result": 1}))
             reversed_ids = {r["original_event_id"] for r in db["captacion_management_events"].find(
                 {"event_type": "management_reversed", "original_event_id": {"$in": [e["event_id"] for e in events if e.get("event_id")]}},
                 {"original_event_id": 1})} if events else set()
             for event in events:
+                if event.get("event_type") == "management_confirmed":
+                    if str(event.get("channel") or "").lower() not in ("wa", "whatsapp"):
+                        continue
+                    if event.get("result") not in (None, "message_sent"):
+                        continue
                 pid = str(event["property_id"])
                 if (pid in pending and event.get("event_id") not in reversed_ids and
                         event.get("assignment_cycle_id") and str(event["assignment_cycle_id"]) == pending[pid]["cycle"]):
@@ -97,7 +103,12 @@ def opened(db, properties, actor, requested=None, *, snapshot=None):
                 continue
             if not saved.matched_count and saved.upserted_id is None:
                 continue
+        def review(pid):
+            notes = (docs[pid].get("gestion") or {}).get("notas") or []
+            if isinstance(notes, list) and notes and isinstance(notes[-1], dict):
+                return str(notes[-1].get("content") or "").startswith("[Revisar captación]")
+            return False
         return {"blocked": blocked, "limit": LIMIT, "count": len(current),
-                "items": [{"id": r["id"], "label": " · ".join(str(docs[r["id"]].get(k) or "")
-                          for k in ("comuna", "tipo_propiedad")).strip(" ·") or "Ficha"} for r in current]}
+                "items": [{"id": r["id"], "review": review(r["id"]), "label": " · ".join(str(docs[r["id"]].get(k) or "")
+                          for k in ("comuna", "tipo_propiedad", "operacion")).strip(" ·") or "Ficha"} for r in current]}
     raise RuntimeError("Otras aperturas simultáneas. Vuelve a intentar.")

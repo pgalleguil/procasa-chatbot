@@ -115,20 +115,17 @@ def describe(snapshot, zone):
         key = "media"
     def contacts(count):
         return "1 interesado" if count == 1 else f"{count} interesados"
-    if recent_signal:
-        why = "Interés reciente. Aún falta comprobar si se mantiene."
-    else:
-        why = {
-            "alta": "Interés sostenido, al menos dos interesados por oferta y sin caída frente al período anterior.",
-            "media": "Interés sostenido, al menos un interesado por oferta y caída de hasta 20 %.",
-            "normal": "Hay consultas sostenidas, pero hay más oferta que interesados o bajaron las consultas.",
-            "insuficiente": "Todavía hay pocos interesados o las consultas se concentran en pocas semanas.",
-            "sin_senal": "No registramos consultas para propiedades similares en este período.",
-        }[key]
     summary = f"{contacts(fresh)} en {short} días" if recent_signal else f"{contacts(n)} en {days} días"
-    reason = (f"{why} Misma comuna, tipo y operación. {contacts(n)} en {days} días, "
-              f"{before} en los {days} anteriores. Oferta actual en Prop360: {stock}.")
-    return {"key": key, "label": LABELS[key], "summary": summary, "reason": reason}
+    why = {
+        "alta": "Interés sostenido y creciente." if n > before else "Interés sostenido y estable.",
+        "media": "Interés reciente." if recent_signal else "Interés sostenido frente a la oferta.",
+        "normal": "Más oferta que interesados." if stock > n else "Las consultas bajaron más del 20 %.",
+        "insuficiente": "Falta confirmar si el interés se mantiene.",
+        "sin_senal": "Sin consultas registradas en este período.",
+    }[key]
+    return {"key": key, "label": LABELS[key], "summary": summary, "reason": why,
+            "days": days, "leads": n, "stock": stock, "weeks": weeks, "before": before,
+            "fresh": fresh, "other_exits": r.get("other_exits", 0)}
 
 
 def build(db, now, *, include_coverage=True):

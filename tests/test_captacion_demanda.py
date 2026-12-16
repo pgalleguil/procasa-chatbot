@@ -97,3 +97,17 @@ def test_priority_independent_of_coverage_and_first_inbound_only():
     assert demand.describe(data, zone) == result
     assert "cobertura" not in str(demand.LABELS).lower()
     assert demand.describe(data, ("puente-alto","casa","venta"))["key"] == "sin_senal"
+
+
+def test_rotation_requires_full_exposure_and_does_not_count_as_leads():
+    db = mongomock.MongoClient().crm
+    now = datetime(2026, 12, 16, 15, tzinfo=timezone.utc)
+    for i in range(6):
+        db.universo_cartera_prop360.insert_one(dict(codigo=str(i), ubicacion={"comuna":"Maipú"},
+            tipo_operacion={"tipo":"casa","arriendo":True}, disponible_prop360=i>=3))
+        for action, days in [("alta", 20 if i<5 else 2)] + ([("baja", 10)] if i<3 else []):
+            db.universo_cartera_prop360_historial.insert_one(dict(codigo=str(i),oficina_id=2,
+                tipo_evento=action, fecha=(now-timedelta(days=days)).isoformat()))
+    data = demand.build(db, now)[30]["rows"][("maipu","casa","arriendo")]
+    assert (data["leads"], data["entries"], data["observed"], data["quick"]) == (0,6,5,3)
+    assert data["fast_turnover"]

@@ -1106,12 +1106,14 @@
             </div>
         </div>
 
+        {% if open_limit %}<a href="/captacion#fichas-abiertas" style="display:block;margin:10px 0;color:inherit">Ver fichas abiertas sin gestionar · {{ open_limit.count }} de {{ open_limit.limit }}</a>{% endif %}
         <!-- 2. HEADER SECTION (HERO CARD) -->
         <div class="card-custom hero-card mb-8">
             <!-- Photo Column -->
             <div class="hero-image-container">
                 {% if prop.enlaces_fotos and prop.enlaces_fotos|length > 0 %}
-                <img src="{{ prop.enlaces_fotos[0] }}" alt="Propiedad" />
+                <img src="{{ prop.enlaces_fotos[0] | e }}" alt="Propiedad" referrerpolicy="no-referrer" fetchpriority="high" decoding="async" onerror="this.hidden=true;this.nextElementSibling.hidden=false" />
+                <span hidden>Foto no disponible en el portal</span>
                 {% else %}
                 <div class="h-100 w-100 d-flex align-items-center justify-content-center text-secondary">
                     <i class="fa-solid fa-camera fa-3x"></i>

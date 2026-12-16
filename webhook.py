@@ -5333,11 +5333,15 @@ async def view_captaciones(
     current_classification = classification or ""
 
     _context_started = time.perf_counter()
+    open_limit = None
+    if user_role == "agente":
+        open_limit = await loop.run_in_executor(_WEB_THREAD_POOL, _open_limit_for, user_id, None)
     _template_context = {
         "request": request,
         "items": items,
         "total_count": total_count,
         "operational_cards": _operational_cards,
+        "open_limit": open_limit,
         "current_queue": current_queue,
         "queue_label": QUEUE_LABELS.get(current_queue, ""),
         "queue_urls": {
@@ -5741,6 +5745,19 @@ async def api_captacion_visibility_diagnostics(request: Request):
     })
 
 
+def _open_limit_for(uid, requested):
+    from chatbot.storage import get_db as sync_db
+    from captacion_open_limit import opened
+    try:
+        db = sync_db()
+        return opened(db, get_captacion_collection(db), uid, requested)
+    except Exception:
+        logger.exception("[CAPTACION] Error al verificar fichas abiertas")
+        if requested is None:
+            return None
+        raise HTTPException(status_code=503, detail="No pudimos comprobar tus fichas abiertas. Intenta de nuevo.")
+
+
 @app.get("/captacion/{obj_id}", response_class=HTMLResponse)
 async def view_captacion_detail_route(
     request: Request,
@@ -5807,11 +5824,17 @@ async def view_captacion_detail_route(
     else:
         await loop.run_in_executor(_WEB_THREAD_POOL, _record_unattributed_open)
 
+    open_limit = None
+    if user_role == "agente":
+        open_limit = await loop.run_in_executor(_WEB_THREAD_POOL, _open_limit_for, str(user["_id"]), obj_id)
+        if open_limit["blocked"]:
+            return RedirectResponse(url="/captacion?error=limite_fichas#fichas-abiertas", status_code=303)
     # Ya no calculamos el matching aquí (se hace vía AJAX)
     
     return templates.TemplateResponse(request, "captacion_detail.html", {
         "request": request,
         "prop": data,
+        "open_limit": open_limit,
         "user_name": user_name,
         "user_role": user.get("rol", "agente"),
         "captacion_wa_enabled": __import__("chatbot.captacion_whatsapp", fromlist=["enabled"]).enabled(),

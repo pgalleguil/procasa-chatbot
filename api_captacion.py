@@ -144,6 +144,9 @@ def normalize_captacion_document(doc):
     fotos = first("images", "enlaces_fotos", "details.enlaces_fotos", "image_urls") or []
     if not fotos and isinstance(doc.get("main_image_url"), str) and doc["main_image_url"]:
         fotos = [doc["main_image_url"]]
+    if isinstance(fotos, list):
+        fotos = [url for url in fotos if isinstance(url, str) and url.startswith(("https://", "http://"))
+                 and not url.lower().startswith(("https://p.tgtag.io/", "http://p.tgtag.io/"))]
     if isinstance(fotos, int):
         fotos = []
     
@@ -2162,6 +2165,14 @@ def update_contact_info(obj_id, nombre=None, telefono=None, email=None, notas=No
         for key in ("telefono_normalizado", "phone_normalized", "whatsapp_phone", "contact_phone", "telefono"):
             lookup_doc[key] = normalized_phone
         contact_identity = get_contact_identity_evidence(db, lookup_doc)
+        if not contact_identity and normalized_phone:
+            from broker_registry import resolve_broker_identity
+            broker = resolve_broker_identity(db, {"phone_normalized": normalized_phone}, include_alias=False)
+            identity = broker.get("identity") or {}
+            if (broker.get("match_type") == "EXACT_PHONE" and identity.get("active") is True
+                    and any(e.get("source") == "EXECUTIVE" for e in broker.get("evidence", []))):
+                contact_identity = {"status": "CORREDOR_CONFIRMED", "phone_normalized": normalized_phone,
+                                    "identity_key": "phone:" + normalized_phone, "_id": broker["broker_identity_id"]}
         if contact_identity and str(contact_identity.get("status") or "").upper() == "CORREDOR_CONFIRMED":
             from captacion_management import record_known_broker_auto_match
             known_broker_match = record_known_broker_auto_match(

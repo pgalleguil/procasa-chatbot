@@ -1,0 +1,78 @@
+"""Atomic per-executive reservations for opened, unworked captaciones."""
+from bson import ObjectId
+from pymongo.errors import DuplicateKeyError
+from datetime import datetime, timezone
+from captacion_kpis import KPI_PENDING_STATES, is_terminal_captacion_state
+
+LIMIT = 3
+
+
+def _ids(value):
+    return [value, ObjectId(value)] if ObjectId.is_valid(value) else [value]
+
+
+def opened(db, properties, actor, requested=None):
+    """Compare and swap a single small document, even across web processes."""
+    uid = str(actor)
+    key = str(requested) if requested is not None else None
+    slots = db["captacion_open_limits"]
+    for _ in range(12):
+        old = slots.find_one({"_id": uid}) or {}
+        entries = old.get("entries", [])
+        ids = {item["id"] for item in entries}
+        if key:
+            ids.add(key)
+        docs = {str(d["_id"]): d for d in properties.find(
+            {"_id": {"$in": [v for pid in ids for v in _ids(pid)]}},
+            {"gestion.ejecutivo_id": 1, "gestion.estado": 1, "gestion.estado_captacion": 1,
+             "gestion.first_valid_action_at": 1, "gestion.assignment_cycle_id": 1,
+             "gestion.fecha_asignacion": 1, "availability_status": 1, "comuna": 1,
+             "tipo_propiedad": 1})} if ids else {}
+        pending = {}
+        for pid, doc in docs.items():
+            g = doc.get("gestion") or {}
+            if str(g.get("ejecutivo_id") or "") != uid or doc.get("availability_status") == "DESACTIVADO":
+                continue
+            states = (g.get("estado"), g.get("estado_captacion"))
+            if g.get("first_valid_action_at") or any(is_terminal_captacion_state(s) for s in states):
+                continue
+            cycle = str(g.get("assignment_cycle_id") or g.get("fecha_asignacion") or "")
+            # A note, a saved phone or a status edit alone cannot clear a reservation.
+            previous = next((r for r in entries if r["id"] == pid and r["cycle"] == cycle), None)
+            if previous or all(s in KPI_PENDING_STATES for s in states):
+                pending[pid] = previous or {"id": pid, "cycle": cycle}
+        if pending:
+            events = list(db["captacion_management_events"].find({
+                "property_id": {"$in": [v for pid in pending for v in _ids(pid)]},
+                "actor_user_id": {"$in": _ids(uid)},
+                "event_type": {"$in": ["management_confirmed", "manual_decision_confirmed", "capture_confirmed", "known_broker_auto_match"]},
+                "$or": [{"credited": True}, {"commercially_valid": True}]},
+                {"property_id": 1, "assignment_cycle_id": 1, "event_id": 1}))
+            reversed_ids = {r["original_event_id"] for r in db["captacion_management_events"].find(
+                {"event_type": "management_reversed", "original_event_id": {"$in": [e["event_id"] for e in events if e.get("event_id")]}},
+                {"original_event_id": 1})} if events else set()
+            for event in events:
+                pid = str(event["property_id"])
+                if (pid in pending and event.get("event_id") not in reversed_ids and
+                        event.get("assignment_cycle_id") and str(event["assignment_cycle_id"]) == pending[pid]["cycle"]):
+                    pending.pop(pid)
+        current = [r for r in entries if pending.get(r["id"]) == r]
+        blocked = False
+        if key in pending and pending[key] not in current:
+            if len(current) >= LIMIT:
+                blocked = True
+            else:
+                current.append(pending[key])
+        if current != entries:
+            try:
+                saved = slots.update_one({"_id": uid, "revision": old.get("revision", 0)},
+                    {"$set": {"entries": current, "revision": old.get("revision", 0)+1,
+                              "updated_at": datetime.now(timezone.utc)}}, upsert=not old)
+            except DuplicateKeyError:
+                continue
+            if not saved.matched_count and saved.upserted_id is None:
+                continue
+        return {"blocked": blocked, "limit": LIMIT, "count": len(current),
+                "items": [{"id": r["id"], "label": " · ".join(str(docs[r["id"]].get(k) or "")
+                          for k in ("comuna", "tipo_propiedad")).strip(" ·") or "Ficha"} for r in current]}
+    raise RuntimeError("Otras aperturas simultáneas. Vuelve a intentar.")

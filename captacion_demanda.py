@@ -143,10 +143,11 @@ def build(db, now, *, include_coverage=True):
                     portfolio[code].add(z)
                     if prop.get("disponible_prop360") is True:
                         inventory[z].add(code)
+    entries = defaultdict(dict)
     exits = defaultdict(dict)
     changed = set()
     history = db.universo_cartera_prop360_historial
-    for event in history.find({"tipo_evento": {"$in": ["baja", "reactivacion", "cambio_operacion"]}},
+    for event in history.find({"tipo_evento": {"$in": ["alta", "baja", "reactivacion", "cambio_operacion"]}},
                               {"codigo": 1, "fecha": 1, "tipo_evento": 1, "oficina_id": 1}):
         code = str(event.get("codigo") or "").strip()
         if len(portfolio.get(code, ())) != 1:
@@ -155,14 +156,15 @@ def build(db, now, *, include_coverage=True):
         if event["tipo_evento"] == "cambio_operacion":
             changed.add(code)
             continue
-        if event["tipo_evento"] != "baja" or code in inventory[z]:
+        if event["tipo_evento"] == "baja" and code in inventory[z]:
             continue
         try:
             dt = datetime.fromisoformat(str(event["fecha"]).replace("Z", "+00:00"))
             if dt.tzinfo and dt <= now:
                 age = (today - dt.astimezone(CHILE).date()).days
-                if age < exits[z].get(code, (999,))[0]:
-                    exits[z][code] = (age, event.get("oficina_id"))
+                bucket = exits if event["tipo_evento"] == "baja" else entries
+                if age < bucket[z].get(code, (999,))[0]:
+                    bucket[z][code] = (age, event.get("oficina_id"))
         except (ValueError, KeyError, OverflowError):
             continue
     counts = {w: defaultdict(lambda: [set(), set(), set(), set(), set()]) for w in WINDOWS}
@@ -234,12 +236,22 @@ def build(db, now, *, include_coverage=True):
     output = {}
     for w in WINDOWS:
         rows = {}
-        for z in set(inventory) | set(counts[w]) | set(exits):
+        for z in set(inventory) | set(counts[w]) | set(exits) | set(entries):
             current, prior, direct, weeks, fresh = counts[w][z]
             out = [office for code, (age, office) in exits[z].items() if age < w and code not in changed]
+            # Equal observation time: recent entries without a full horizon are not failures.
+            horizon = 14 if z[2] == "arriendo" else 45
+            starts = {k: a for k, (a, o) in entries[z].items()
+                      if a < w and k not in changed and o is not None and str(o) != "7"}
+            eligible = {k: a for k, a in starts.items() if a >= horizon}
+            quick = sum(1 for k, a in eligible.items() if k in exits[z]
+                        and entries[z][k][1] == exits[z][k][1] and 0 < a-exits[z][k][0] <= horizon)
             rows[z] = dict(stock=len(inventory[z]), leads=len(current), before=len(prior),
                            direct=len(direct), weeks=len(weeks), fresh=len(fresh), exits=len(out),
                            other_exits=sum(str(o) != "7" and o is not None for o in out))
+            if starts:
+                rows[z].update(entries=len(starts), observed=len(eligible), quick=quick,
+                               fast_turnover=len(eligible) >= 5 and quick * 2 >= len(eligible))
         output[w] = dict(recent=len(recent[w]), usable=len(usable[w]), rows=rows, coverage=areas)
     return output
 

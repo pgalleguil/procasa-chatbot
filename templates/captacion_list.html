@@ -3996,6 +3996,15 @@
         </div>
 
         <section id="captacion-operational-dashboard" aria-label="Cartera y acciones de captación">
+            {% if open_limit %}
+            <div id="fichas-abiertas" style="border:1px solid #6380a5;border-radius:12px;padding:12px;margin-bottom:12px">
+                <strong>Fichas abiertas sin gestionar · {{ open_limit.count }} de {{ open_limit.limit }}</strong>
+                {% if open_limit.count >= open_limit.limit %}<div role="alert">Llegaste al límite. Gestiona una de estas fichas para abrir otra.</div>{% endif %}
+                <div>{% for row in open_limit['items'] %}<a href="/captacion/{{ row.id|urlencode }}?source=captacion_list" style="display:inline-block;margin:6px 14px 2px 0;color:inherit;text-decoration:underline">{{ loop.index }}. {{ row.label }} · {{ row.id[-5:] }}</a>{% endfor %}</div>
+                <small>Abrir una ficha nueva suma una. Reabrirla no suma. Se libera al confirmar el envío por WhatsApp desde el CRM o registrar una gestión válida.</small>
+            </div>
+            {% endif %}
+
             {% set m = operational_cards %}
             <div class="captacion-card-scope">
                 {{ current_ejecutivo if current_ejecutivo else (user_name if user_role == 'agente' else 'Todo el equipo') }} · {{ {'nueva': 'Nueva extracción', 'anterior': 'Extracción anterior', 'todos': 'Todas las extracciones'}.get(current_extraccion) }} · Cartera actual

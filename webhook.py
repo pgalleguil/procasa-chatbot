@@ -4795,6 +4795,7 @@ async def view_captaciones(
     classification: str = Query(None),
     extraccion: str = Query(None),
     cola: str = Query(None),
+    demanda: str = Query(None),
     orden: str = Query(None),
     meta_semana: str = Query(None),
     gestion_fecha: str = Query(None),
@@ -4871,6 +4872,8 @@ async def view_captaciones(
     )
     _captacion_diag["actor_resolution_ms"] = round((time.perf_counter() - _perf["auth"]) * 1000, 1)
     
+    from captacion_demanda import LABELS as demand_labels
+    current_demanda = demanda if demanda in demand_labels else ""
     current_extraccion = extraccion if extraccion in ("nueva", "anterior", "todos") else "nueva"
     from captacion_operational import QUEUE_LABELS
     current_queue = cola if cola in QUEUE_LABELS else ""
@@ -4951,6 +4954,7 @@ async def view_captaciones(
                 property_type_filter=selected_property_type,
                 classification_filter=classification,
                 extraction_filter=current_extraccion,
+                demand_filter=current_demanda,
                 price_currency=selected_price_currency,
                 price_min=monto_desde,
                 price_max=monto_hasta,
@@ -5099,6 +5103,7 @@ async def view_captaciones(
             "portal": current_portal,
             "extraccion": current_extraccion,
             "cola": current_queue,
+            "demanda": current_demanda,
             "moneda": selected_price_currency if (monto_desde or monto_hasta) else "",
             "monto_desde": monto_desde or "",
             "monto_hasta": monto_hasta or "",
@@ -5376,6 +5381,7 @@ async def view_captaciones(
         "invalid_price_range": invalid_price_range,
         "current_portal": current_portal,
         "current_extraccion": current_extraccion,
+        "current_demanda": current_demanda, "demand_labels": demand_labels,
         "available_portals": available_portals,
         "available_property_types": available_property_types,
         "current_order": current_order,

@@ -3924,7 +3924,11 @@
                 right: 0;
             }
         }
-    </style>
+        .demand-level {display:inline-block;white-space:nowrap;padding:3px 8px;border-radius:10px;font-size:12px;font-weight:600;background:#e8edf4;color:#38465b}
+    .demand-alta {background:#ffedd5;color:#92320c}
+    .demand-media {background:#dbeafe;color:#16479a}
+    .demand-explorar {background:#ede9fe;color:#5b21b6}
+</style>
     <link rel="stylesheet" href="/static/css/sidebar_glass.css?v=20260825-3">
     <script src="/static/js/app_theme_sync.js?v=20260825-1"></script>
 </head>
@@ -4226,7 +4230,7 @@
 
         <div class="table-container">
             <div id="captacion-filter-toolbar" class="captacion-filter-toolbar">
-            {% set captacion_advanced_open = current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion == 'anterior' or current_estado or current_ejecutivo or current_sorts or (current_order and current_order not in ['prioridad', 'recientes']) %}
+            {% set captacion_advanced_open = current_demanda or current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion == 'anterior' or current_estado or current_ejecutivo or current_sorts or (current_order and current_order not in ['prioridad', 'recientes']) %}
             <form action="/captacion" method="GET" class="filter-bar{% if captacion_advanced_open %} show-advanced{% endif %}" onsubmit="return submitCaptacionFilters(this)">
                 <div class="captacion-primary-filter-row">
                 <div class="filter-control filter-control-phone {{ 'is-active' if current_telefono else '' }}">
@@ -4321,6 +4325,15 @@
                         {% endfor %}
                     </select>
                 </div>
+                <div class="filter-control {{ 'is-active' if current_demanda else '' }}">
+                    <label class="filter-control-label" for="captacion-demanda">Prioridad por demanda</label>
+                    <select id="captacion-demanda" name="demanda">
+                        <option value="">Todas las prioridades</option>
+                        {% for key, label in (demand_labels or {}).items() %}
+                        <option value="{{ key }}" {% if current_demanda == key %}selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
                 <div class="filter-control {{ 'is-active' if current_extraccion else '' }}">
                     <label class="filter-control-label" for="captacion-extraccion">Extracción</label>
                     <select id="captacion-extraccion" name="extraccion" aria-label="Filtrar por metodología de extracción">
@@ -4367,7 +4380,7 @@
                 {% endif %}
             </form>
 
-            {% set has_active_filters = current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
+            {% set has_active_filters = current_demanda or current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
             {% set has_any_filters = has_active_filters or temporal_filter_kind or current_queue %}
             <div class="filter-toolbar-meta">
                 {% if has_any_filters %}
@@ -4412,6 +4425,9 @@
                     {% endif %}
                     {% endfor %}
                     {% endif %}
+                    {% if current_demanda %}
+                    <button type="button" class="active-filter-chip" data-filter-param="demanda" onclick="clearCaptacionFilter(this)">Demanda · {{ demand_labels[current_demanda] }} ×</button>
+                    {% endif %}
                     {% if current_extraccion in ['nueva', 'anterior'] %}
                     <button type="button" class="active-filter-chip" data-filter-param="extraccion" onclick="clearCaptacionFilter(this)" title="Quitar filtro de extracción">
                         {{ 'Nueva extracción' if current_extraccion == 'nueva' else 'Extracción anterior' }} <span class="chip-close" aria-hidden="true">×</span>
@@ -4450,6 +4466,7 @@
                         <tr>
                             {% set comuna_sort = current_sorts.get('comuna') %}
                             <th class="sortable" data-col="comuna" title="{{ 'Orden actual: ascendente.' if comuna_sort and comuna_sort.direction == 'asc' else 'Orden actual: descendente.' if comuna_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Comuna {% if comuna_sort %}<span class="sort-direction">{{ '↑ asc.' if comuna_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
+                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad</th>
                             <th>Origen</th>
                             <th>Operación</th>
                             <th>Tipo</th>
@@ -4466,6 +4483,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><div class="mobile-cell-value"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</div></td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<span class="demand-level demand-{{ dp.key }}" title="{{ dp.reason }}">{{ dp.label or 'Sin datos' }}</span></td>
                             <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
                                 {% if item.extraction_generation == 'nueva' %}
                                 <div class="small text-success fw-semibold" title="Metodología actual o recuperación documentada; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
@@ -4724,6 +4742,7 @@
                         <tr>
                             {% set comuna_sort = current_sorts.get('comuna') %}
                             <th class="sortable" data-col="comuna" title="Clic: agregar, cambiar dirección o quitar este criterio." style="cursor:pointer;user-select:none;">Comuna <i class="fa-solid {{ 'fa-sort-up' if comuna_sort and comuna_sort.direction == 'asc' else 'fa-sort-down' if comuna_sort else 'fa-sort' }} ms-1"></i>{% if comuna_sort %}<span class="sort-priority">{{ comuna_sort.priority }}</span>{% endif %}</th>
+                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad</th>
                             <th>Origen</th>
                             <th class="text-center">Precio</th>
                             {% if has_new_yapo_items %}
@@ -4738,6 +4757,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<span class="demand-level demand-{{ dp.key }}" title="{{ dp.reason }}">{{ dp.label or 'Sin datos' }}</span></td>
                             <td data-label="Origen">{{ item.portal_label }}</td>
                             <td class="text-center" data-label="Precio">
                                 <div class="fw-bold">
@@ -5493,7 +5513,7 @@
 
         function clearCaptacionFilters() {
             const params = new URLSearchParams(window.location.search);
-            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana', 'cola'].forEach(parameter => params.delete(parameter));
+            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'demanda', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana', 'cola'].forEach(parameter => params.delete(parameter));
             params.set('page', '1');
             window.location.search = params.toString();
         }

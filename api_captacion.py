@@ -906,7 +906,7 @@ def _captacion_filter_catalogs(coll, db, query, facet_conditions, *,
     return result
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None):
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None, demand_filter=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -1125,6 +1125,16 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     elif extraction_filter == "anterior":
         add_condition({"$nor": [captacion_new_extraction_query()]}, "extraction")
 
+    from captacion_demanda import LABELS, describe, doc_segment, matching_ids, snapshot
+    try:
+        demand_data = snapshot(db)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning("Demanda no disponible (%s)", type(exc).__name__)
+        demand_data = None
+    if demand_filter in LABELS:
+        add_condition({"_id": {"$in": matching_ids(coll, query, demand_data, demand_filter)}})
+
     # Catálogos cruzados: misma visibilidad, RBAC y filtros de la consulta;
     # cada faceta excluye exclusivamente su propio criterio.
     catalogs = _captacion_filter_catalogs(
@@ -1252,6 +1262,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "gestion.estado": 1,
         "gestion.ejecutivo_asignado": 1,
         "gestion.ejecutivo_id": 1,
+        "gestion.asignacion_comuna_slug": 1,
         "gestion.intent_count": 1,
         "gestion.fecha_ultima_gestion": 1,
         "classification.state": 1,
@@ -1432,6 +1443,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "owner_probability_title": norm["owner_probability_title"],
             "classification_state_label": format_captacion_classification_label(norm["classification_state"]),
             "yapo_classification_indicator": norm["yapo_classification_indicator"],
+            "demand_priority": describe(demand_data, doc_segment(doc)),
             "extraction_generation": norm["extraction_generation"],
             "extraction_date_display": extraction_date_display(doc),
             "availability_display": availability_display,

@@ -1586,7 +1586,7 @@ def get_captacion_detail(obj_id):
     pipeline_stages = [
         "Por contactar", "En gestión", "Contacto exitoso", "Sin respuesta", "Teléfono inválido",
         "Corredor", "Propiedad no disponible", "Publicación expirada", "No interesado",
-        "Reunión agendada", "Captado", "Descartado", "Duplicado"
+        "Reunión agendada", "Captado", "Descartado", "Duplicado", "Sin teléfono"
     ]
     
     estado_actual = gestion.get("estado_captacion") or gestion.get("estado") or "Por contactar"

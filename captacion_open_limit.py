@@ -5,6 +5,17 @@ from datetime import datetime, timezone
 from captacion_kpis import KPI_PENDING_STATES, is_terminal_captacion_state
 
 LIMIT = 3
+MANUAL_RESULTS = ("Captado", "Corredor", "Sin teléfono", "Propiedad no disponible", "Duplicado")
+
+
+def validate_result(status, current, notes):
+    if status == current:
+        return
+    if status not in MANUAL_RESULTS:
+        raise ValueError("Elige un resultado de la lista actualizada.")
+    if not str(notes or "").strip():
+        raise ValueError("Explica el resultado en las notas para cerrar esta ficha.")
+
 
 
 def _ids(value):

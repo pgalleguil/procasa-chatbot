@@ -26,6 +26,7 @@ KPI_PENDING_STATES = tuple(dict.fromkeys(AVAILABLE_STATES + ("Por contactar",)))
 CAPTURED_STATES = ("Captado", "CAPTADO")
 DISCARDED_STATES = (
     "Corredor",
+    "Sin teléfono",
     "Teléfono inválido",
     "Telefono invalido",
     "Descartado",

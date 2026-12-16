@@ -3996,7 +3996,23 @@
         </div>
 
         <section id="captacion-operational-dashboard" aria-label="Cartera y acciones de captación">
-            {% if open_limit %}
+            {% if team_limits is defined and team_limits is not none %}
+            <section id="fichas-abiertas" style="grid-column:1/-1;scroll-margin-top:100px;padding:16px;border:1px solid #6380a5;border-radius:12px;margin-bottom:12px">
+                <strong>Fichas abiertas sin gestionar · Equipo</strong>
+                <p style="margin:4px 0 12px">Cada ejecutivo puede abrir hasta 3 fichas nuevas. Selecciona una ficha para revisarla.</p>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px">
+                {% for person in team_limits %}
+                    <div style="padding:12px;border:1px solid {{ '#f59e0b' if person.blocked or person.count >= person.limit else '#6380a5' }};border-radius:9px">
+                        <strong>{{ person.name|e }}</strong> · {{ person.count }} de {{ person.limit }}
+                        {% if person.count >= person.limit %}<b style="display:block">Límite alcanzado</b>{% endif %}
+                        {% for row in person['items'] %}
+                        <a href="/captacion/{{ row.id|urlencode }}?source=captacion_list" style="display:block;margin-top:6px;color:inherit;text-decoration:underline">{{ row.label|e }} · {{ row.id[-5:]|e }}</a>
+                        {% endfor %}
+                    </div>
+                {% else %}Sin ejecutivos para este filtro.{% endfor %}
+                </div>
+            </section>
+            {% elif open_limit %}
             <section id="fichas-abiertas" aria-label="Fichas pendientes" style="scroll-margin-top:100px;border:1px solid {{ '#f59e0b' if open_limit.count >= open_limit.limit else '#6380a5' }};border-radius:12px;padding:16px;margin-bottom:12px;grid-column:1/-1">
                 <progress aria-label="Fichas abiertas" style="accent-color:{{ '#f59e0b' if open_limit.count >= open_limit.limit else '#22bc99' }};width:90px;margin-right:10px" value="{{ open_limit.count }}" max="{{ open_limit.limit }}"></progress>
                 <strong>Fichas abiertas sin gestionar · {{ open_limit.count }} de {{ open_limit.limit }}</strong>
@@ -4004,8 +4020,10 @@
                 <div>{% for row in open_limit['items'] %}<a href="/captacion/{{ row.id|urlencode }}?source=captacion_list" style="display:inline-block;margin:6px 14px 2px 0;color:inherit;text-decoration:underline">{{ loop.index }}. {{ row.label }} · {{ row.id[-5:] }}</a>{% endfor %}</div>
                 <small>Cuenta desde que abres una ficha nueva en el CRM. Puedes volver a las abiertas. Envía el WhatsApp desde el CRM o registra un resultado justificado para liberar una.</small>
             </section>
-            <script>window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });</script>
+            {% elif team_limits is defined %}
+            <p role="alert">No se pudieron consultar las fichas pendientes. Actualiza el listado.</p>
             {% endif %}
+            <script>window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });</script>
 
             {% set m = operational_cards %}
             <div class="captacion-card-scope">

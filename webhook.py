@@ -5334,14 +5334,26 @@ async def view_captaciones(
 
     _context_started = time.perf_counter()
     open_limit = None
+    team_limits = None
     if user_role == "agente":
         open_limit = await loop.run_in_executor(_WEB_THREAD_POOL, _open_limit_for, user_id, None)
+    elif user_role in CAPTACION_PRIVILEGED_ROLES:
+        def _team_limits():
+            from chatbot.storage import get_db
+            from captacion_open_limit import team_opened
+            db = get_db()
+            return team_opened(db, get_captacion_collection(db), executives, current_ejecutivo)
+        try:
+            team_limits = await loop.run_in_executor(_WEB_THREAD_POOL, _team_limits)
+        except Exception:
+            logger.exception("[CAPTACION] No se pudieron consultar las fichas del equipo")
     _template_context = {
         "request": request,
         "items": items,
         "total_count": total_count,
         "operational_cards": _operational_cards,
         "open_limit": open_limit,
+        "team_limits": team_limits,
         "current_queue": current_queue,
         "queue_label": QUEUE_LABELS.get(current_queue, ""),
         "queue_urls": {
@@ -5836,7 +5848,7 @@ async def view_captacion_detail_route(
     return templates.TemplateResponse(request, "captacion_detail.html", {
         "request": request,
         "prop": data,
-        "manual_results": MANUAL_RESULTS if user_role == "agente" else data.get("pipeline_stages", []),
+        "manual_results": MANUAL_RESULTS,
         "open_limit": open_limit,
         "user_name": user_name,
         "user_role": user.get("rol", "agente"),
@@ -5989,11 +6001,10 @@ async def api_update_captacion(request: Request):
         if not user_doc or not can_manage_captacion(user_doc, captacion_doc):
             raise HTTPException(status_code=403, detail="No autorizado para gestionar esta captación")
 
-        if user_doc.get("rol", "agente") == "agente":
-            try:
-                validate_result(status, captacion_doc.get("estado_captacion"), notes)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            validate_result(status, captacion_doc.get("estado_captacion"), notes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         _management_perf = {}
 
         def _update_captacion_status_for_request():

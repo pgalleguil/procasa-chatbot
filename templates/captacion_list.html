@@ -3927,7 +3927,10 @@
         .demand-level {display:inline-block;white-space:nowrap;padding:3px 8px;border-radius:10px;font-size:12px;font-weight:600;background:#e8edf4;color:#38465b}
     .demand-alta {background:#ffedd5;color:#92320c}
     .demand-media {background:#dbeafe;color:#16479a}
-    .demand-explorar {background:#ede9fe;color:#5b21b6}
+    .demand-info {min-width:132px;line-height:1.4;white-space:normal}
+    .demand-info summary {cursor:pointer}
+    .demand-info summary small {display:block;font-size:12px;margin-top:3px}
+    .demand-info p {max-width:230px;margin:7px 0;font-size:12px;white-space:normal}
 </style>
     <link rel="stylesheet" href="/static/css/sidebar_glass.css?v=20260825-3">
     <script src="/static/js/app_theme_sync.js?v=20260825-1"></script>
@@ -4326,7 +4329,7 @@
                     </select>
                 </div>
                 <div class="filter-control {{ 'is-active' if current_demanda else '' }}">
-                    <label class="filter-control-label" for="captacion-demanda">Prioridad por demanda</label>
+                    <label class="filter-control-label" for="captacion-demanda">Prioridad según consultas</label>
                     <select id="captacion-demanda" name="demanda">
                         <option value="">Todas las prioridades</option>
                         {% for key, label in (demand_labels or {}).items() %}
@@ -4466,7 +4469,7 @@
                         <tr>
                             {% set comuna_sort = current_sorts.get('comuna') %}
                             <th class="sortable" data-col="comuna" title="{{ 'Orden actual: ascendente.' if comuna_sort and comuna_sort.direction == 'asc' else 'Orden actual: descendente.' if comuna_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Comuna {% if comuna_sort %}<span class="sort-direction">{{ '↑ asc.' if comuna_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
-                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad</th>
+                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad por demanda</th>
                             <th>Origen</th>
                             <th>Operación</th>
                             <th>Tipo</th>
@@ -4483,7 +4486,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><div class="mobile-cell-value"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</div></td>
-                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<span class="demand-level demand-{{ dp.key }}" title="{{ dp.reason }}">{{ dp.label or 'Sin datos' }}</span></td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<details class="demand-info" onclick="event.stopPropagation()"><summary><span class="demand-level demand-{{ dp.key }}">{{ dp.label or 'Sin datos' }}</span><small>{{ dp.summary or 'Ver motivo' }}</small></summary><p>{{ dp.reason or 'Faltan datos para comparar.' }}</p></details></td>
                             <td data-label="Origen"><div class="mobile-cell-value">{{ item.portal_label }}
                                 {% if item.extraction_generation == 'nueva' %}
                                 <div class="small text-success fw-semibold" title="Metodología actual o recuperación documentada; no garantiza disponibilidad ni identidad del anunciante">Nueva extracción</div>
@@ -4742,7 +4745,7 @@
                         <tr>
                             {% set comuna_sort = current_sorts.get('comuna') %}
                             <th class="sortable" data-col="comuna" title="Clic: agregar, cambiar dirección o quitar este criterio." style="cursor:pointer;user-select:none;">Comuna <i class="fa-solid {{ 'fa-sort-up' if comuna_sort and comuna_sort.direction == 'asc' else 'fa-sort-down' if comuna_sort else 'fa-sort' }} ms-1"></i>{% if comuna_sort %}<span class="sort-priority">{{ comuna_sort.priority }}</span>{% endif %}</th>
-                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad</th>
+                            <th title="Demanda y oferta Prop360 · Arriendo 30 días · Venta 90 días">Prioridad por demanda</th>
                             <th>Origen</th>
                             <th class="text-center">Precio</th>
                             {% if has_new_yapo_items %}
@@ -4757,7 +4760,7 @@
                         {% for item in items %}
                         <tr onclick="location.href='/captacion/{{ item.id }}?source=captacion_list'">
                             <td data-label="Comuna"><i class="fa-solid fa-location-dot me-1 opacity-50"></i>{{ item.comuna }}</td>
-                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<span class="demand-level demand-{{ dp.key }}" title="{{ dp.reason }}">{{ dp.label or 'Sin datos' }}</span></td>
+                            <td data-label="Prioridad">{% set dp = item.demand_priority or {} %}<details class="demand-info" onclick="event.stopPropagation()"><summary><span class="demand-level demand-{{ dp.key }}">{{ dp.label or 'Sin datos' }}</span><small>{{ dp.summary or 'Ver motivo' }}</small></summary><p>{{ dp.reason or 'Faltan datos para comparar.' }}</p></details></td>
                             <td data-label="Origen">{{ item.portal_label }}</td>
                             <td class="text-center" data-label="Precio">
                                 <div class="fw-bold">

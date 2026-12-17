@@ -81,3 +81,26 @@ def test_foreign_listing_and_review_filter():
         ads.insert_one(ad)
     for key in audit.FILTER_LABELS:
         assert ads.count_documents(audit.google_review_query(key)) == (4 if key=="reviewed" else 1)
+
+def test_chile_only_and_optional_broker_note():
+    from captacion_open_limit import validate_result
+    validate_result("Corredor", "Nuevo", "")
+    with pytest.raises(ValueError):
+        validate_result("Captado", "Nuevo", "")
+    for host in ("broker.com", "broker.cl.mx", "broker.pe"):
+        row = dict(title="Ana Perez Soto corredora de propiedades", link="https://" + host)
+        assert audit.evaluate("Ana Perez Soto", {"organic":[row]}, "INCIERTO")["result"] == "unknown"
+
+
+def test_manual_broker_phone_yapo(monkeypatch):
+    import api_captacion as crm
+    from broker_registry import learn_broker_identity_from_management
+    db = mongomock.MongoClient().test
+    monkeypatch.setattr(crm, "get_db", lambda: db)
+    monkeypatch.setattr(crm, "get_captacion_collection", lambda db: db.ads)
+    monkeypatch.setattr(crm, "phone_learning_enabled", lambda: False)
+    learn_broker_identity_from_management(db, property_doc=dict(listing_id="1", publicador_visible="Ana Perez Soto", phone_normalized="56912345678"), event={})
+    for key, phone, expected in [("2","912345679",False), ("3","+56 9 1234 5678",True)]:
+        db.ads.insert_one(dict(_id=key, listing_id=key, origen="yapo", gestion={"estado":"NUEVO"}))
+        result = crm.update_contact_info(key, nombre="Ana Perez Soto", telefono=phone, user_id=42, return_details=True)
+        assert result["known_broker_auto_match"] == expected

@@ -127,7 +127,7 @@ def evaluate(name, data, state):
         snippet = " " + " ".join(words(row.get("description") or row.get("snippet") or "")) + " "
         if exact not in title and exact not in snippet:
             continue
-        if host.endswith((".ar", ".mx", ".es", ".co", ".uy", ".pe")) or foreign.search(title):
+        if not (host.endswith(".cl") or host == "cl.linkedin.com") or foreign.search(title + snippet):
             ambiguous = True
             continue
         matched = True
@@ -156,7 +156,7 @@ def evaluate(name, data, state):
     if not matched or (not sources and (ambiguous or data.get("spelling"))):
         result = "unknown"
         reason = "Los resultados no permiten vincular un perfil profesional con este anunciante."
-    return dict(query_version=5, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
+    return dict(query_version=6, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
                 detail=f"{now:%d/%m/%Y} · {reason} " + ", ".join(sorted(sources)[:5]))
 
 
@@ -164,7 +164,7 @@ def lookup(name, *, retry=False):
     import requests
     terms = 'corredor de propiedades Chile' if retry else 'propiedades Chile'
     query = urlencode(dict(q=f'{name} {terms}',
-                           gl="cl", hl="es", brd_json=1))
+                           gl="cl", cr="countryCL", hl="es", brd_json=1))
     response = requests.post("https://api.brightdata.com/request", timeout=35,
         headers={"Authorization": "Bearer " + os.environ["BRIGHTDATA_API_KEY"]},
         json=dict(zone=os.environ["BRIGHTDATA_SERP_ZONE"], format="raw",

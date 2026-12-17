@@ -51,20 +51,17 @@
 
 .yapo-google-review {
     display: block;
-    width: fit-content;
-    max-width: 235px;
-    margin: .35rem auto 0;
-    padding: .18rem .46rem;
-    border-radius: .45rem;
+    margin: .22rem auto 0;
+    font-size: .69rem;
+    font-weight: 500;
     line-height: 1.3;
-    font-size: .75rem;
-    font-weight: 600;
     text-align: center;
     white-space: normal;
-    color: #334155;
-    background: #e2e8f0;
+    color: #b6c4d7;
     cursor: help;
 }
-.yapo-google-review--text-success { color: #14532d; background: #dcfce7; }
-.yapo-google-review--text-warning { color: #78350f; background: #fef3c7; }
-.yapo-google-review--text-danger { color: #881337; background: #ffe4e6; }
+.yapo-google-review--text-warning { color: #fcd38d; }
+.yapo-google-review--text-danger { color: #fda4af; }
+[data-theme="light"] .yapo-google-review { color: #52627a; }
+[data-theme="light"] .yapo-google-review--text-warning { color: #905600; }
+[data-theme="light"] .yapo-google-review--text-danger { color: #b42340; }

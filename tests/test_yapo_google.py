@@ -28,7 +28,7 @@ def test_review(monkeypatch):
 def test_homonyms():
     rows = [{"title":"Ana Pérez Soto - Corredora de propiedades","link":"https://"+host}
             for host in ["a.cl","b.cl"]]
-    for name, expected in [("Ana Pérez","weak"),("Ana Pérez Soto","risk"),("Ana Paz","unknown")]:
+    for name, expected in [("Ana Pérez","unknown"),("Ana Pérez Soto","risk"),("Ana Paz","unknown")]:
         assert audit.evaluate(name, {"organic":rows}, "INCIERTO")["result"] == expected
     with pytest.raises(ValueError):
         audit.evaluate("Ana Paz", {"error":"timeout"}, "INCIERTO")
@@ -63,6 +63,21 @@ def test_google_result_inside_advertiser_cell():
 def test_broker_with_real_estate_company():
     row = {"title": "Ana Pérez Soto - Broker en Capitalizarme.com", "link": "https://cl.linkedin.com/in/test"}
     assert audit.evaluate("Ana Pérez Soto", {"organic": [row]}, "INCIERTO")["result"] == "risk"
+    assert audit.evaluate("Ana Pérez", {"organic": [row]}, "INCIERTO")["result"] == "unknown"
+    row["title"] = "Ana Pérez - Corredora de propiedades"
     assert audit.evaluate("Ana Pérez", {"organic": [row]}, "INCIERTO")["result"] == "weak"
     row["title"] = "Ana Pérez Soto - Broker de seguros"
-    assert audit.evaluate("Ana Pérez Soto", {"organic": [row]}, "INCIERTO")["result"] == "weak"
+    assert audit.evaluate("Ana Pérez Soto", {"organic": [row]}, "INCIERTO")["result"] == "unknown"
+
+
+def test_foreign_listing_and_review_filter():
+    row = {"title":"8 Ana Pérez - Propiedades e inmuebles en Argentina", "link":"https://zonaprop.com.ar"}
+    assert audit.evaluate("Ana Pérez", {"organic":[row]}, "INCIERTO")["result"] == "unknown"
+    ads = mongomock.MongoClient().test.ads
+    for key in audit.LABELS:
+        ad = {"classification":{"state":"INCIERTO"}}
+        if key != "pending":
+            ad["google_audit"] = {"result":key}
+        ads.insert_one(ad)
+    for key in audit.FILTER_LABELS:
+        assert ads.count_documents(audit.google_review_query(key)) == (4 if key=="reviewed" else 1)

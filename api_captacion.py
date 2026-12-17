@@ -868,7 +868,7 @@ def _captacion_filter_catalogs(coll, db, query, facet_conditions, *,
     return result
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None, demand_filter=None):
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None, demand_filter=None, google_filter=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -1082,6 +1082,11 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     # Un filtro explícito jamás se ignora aunque tenga cero coincidencias.
     if portal_filter:
         add_condition({"origen": portal_filter}, "portal")
+    from yapo_google import google_review_query
+    review_filter = google_review_query(google_filter)
+    if review_filter:
+        add_condition(review_filter)
+        add_condition(captacion_new_extraction_query())
     if extraction_filter == "nueva":
         add_condition(captacion_new_extraction_query(), "extraction")
     elif extraction_filter == "anterior":

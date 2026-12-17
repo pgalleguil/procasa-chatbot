@@ -114,6 +114,8 @@ def evaluate(name, data, state):
     profiles = set()
     role = re.compile(r"\b(?:corredora? de propiedades|agente inmobiliari[ao]|broker inmobiliari[ao]|"
                       r"asesor[a]? inmobiliari[ao]|broker (?:en|at) capitalizarme|real estate broker)\b")
+    ambiguous = False
+    foreign = re.compile(r"\b(?:argentina|buenos aires|mexico|espana|colombia|uruguay|peru)\b")
     for row in rows:
         if not isinstance(row, dict) or not row.get("title") or not row.get("link"):
             raise ValueError("Resultado incompleto")
@@ -125,25 +127,36 @@ def evaluate(name, data, state):
         snippet = " " + " ".join(words(row.get("description") or row.get("snippet") or "")) + " "
         if exact not in title and exact not in snippet:
             continue
+        if host.endswith((".ar", ".mx", ".es", ".co", ".uy", ".pe")) or foreign.search(title):
+            ambiguous = True
+            continue
         matched = True
-        if re.search(r"\b(corredor(?:a|es|as)?|corretaje|broker|propiedades|inmobiliari[ao]s?|bienes raices|real estate)\b", title + snippet):
-            sources.add(host)
-        if exact in title and role.search(title):
-            professional.add(host)
-            sources.add(host)
-            if title.startswith(exact) and role.match(title[len(exact):]):
-                profiles.add(host)
+        for fragment in (title, snippet):
+            if exact not in fragment:
+                continue
+            before, _, after = fragment.partition(exact)
+            adjacent = role.match(after) or any(
+                not before[m.end():].strip() for m in role.finditer(before)
+            )
+            if adjacent:
+                sources.add(host)
+                if fragment == title:
+                    professional.add(host)
+                    if title.startswith(exact):
+                        profiles.add(host)
+            elif re.search(r"\b(?:broker|corredor[a]?|corretaje|propiedades|inmobiliari[ao]s?)\b", fragment):
+                ambiguous = True
     parts = [w for w in words(name) if len(w) > 1 and w not in {"de", "del", "la", "los"}]
     risk = len(parts) >= 3 and (bool(profiles) or len(professional) >= 2)
     result = "risk" if risk else "weak" if sources else "clear"
     now = datetime.now(timezone.utc)
     reason = ("Nombre completo y cargo inmobiliario en el título. Posible homónimo." if risk else
-              "Nombre en contexto inmobiliario. Identidad sin confirmar." if sources else
+              "El nombre figura junto a un cargo inmobiliario. Identidad sin confirmar." if sources else
               "Sin coincidencias inmobiliarias claras. No confirma propiedad.")
-    if not matched or (not sources and data.get("spelling")):
+    if not matched or (not sources and (ambiguous or data.get("spelling"))):
         result = "unknown"
-        reason = "Sin coincidencia exacta o búsqueda corregida por Google. Identidad sin verificar."
-    return dict(query_version=4, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
+        reason = "Los resultados no permiten vincular un perfil profesional con este anunciante."
+    return dict(query_version=5, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
                 detail=f"{now:%d/%m/%Y} · {reason} " + ", ".join(sorted(sources)[:5]))
 
 
@@ -212,3 +225,23 @@ if __name__ == "__main__":
         print("Revisados" if args.apply else "Candidatos sin consultar",
               run(db, db[Config.CAPTACION_COLLECTION_NAME],
                   args.apply, args.limit))
+
+FILTER_LABELS = {"reviewed": "Revisados", **{key: value[0] for key, value in LABELS.items()}}
+
+
+def google_review_query(choice):
+    if choice not in FILTER_LABELS:
+        return {}
+    if choice == "pending":
+        condition = {"$nin": ["clear", "weak", "risk", "unknown"]}
+    elif choice == "reviewed":
+        condition = {"$in": ["clear", "weak", "risk", "unknown"]}
+    else:
+        condition = choice
+    return {
+        "google_audit.result": condition,
+        "classification.state": {"$in": sorted(STATES)},
+        "gestion.estado": {"$not": re.compile("corredor", re.I)},
+        "yapo_batch_classification.state": {"$not": re.compile("^(corredor|broker)", re.I)},
+        "classification.effective_state": {"$not": re.compile("^(corredor|broker)", re.I)},
+    }

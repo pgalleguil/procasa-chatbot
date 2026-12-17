@@ -10,7 +10,7 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="/static/css/yapo-classification-indicator.css?v=20261217-2">
+    <link rel="stylesheet" href="/static/css/yapo-classification-indicator.css?v=20261217-3">
 
     <style>
         :root {
@@ -3924,11 +3924,29 @@
                 right: 0;
             }
         }
-        .demand-level {display:inline-block;white-space:nowrap;padding:3px 8px;border-radius:10px;font-size:12px;font-weight:600;background:#e8edf4;color:#38465b}
-    .demand-alta {background:#ffedd5;color:#92320c}
-    .demand-media {background:#dbeafe;color:#16479a}
-    button.demand-level {border:0;cursor:pointer;line-height:1.55;font:inherit;font-size:12px;font-weight:700}
-    button.demand-level::after {content:" ⓘ";font-size:11px}
+    button.demand-level {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.5;
+        cursor: pointer;
+        color: #c1ccdb;
+        background: rgb(148 163 184 / 10%);
+        border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+    }
+    button.demand-alta { color: #99f6e4; background: rgb(20 184 166 / 13%); }
+    button.demand-media { color: #bfdbfe; background: rgb(96 165 250 / 13%); }
+    [data-theme="light"] button.demand-level { color: #475569; }
+    [data-theme="light"] button.demand-alta { color: #0f665d; }
+    [data-theme="light"] button.demand-media { color: #245697; }
+    button.demand-level::after { content: "ⓘ"; font-size: 11px; }
+    button.demand-level:hover { border-color: currentColor; }
     #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
     #demand-dialog::backdrop {background:#060f21aa}
     #demand-dialog h3 {color:inherit;margin:0;font-size:18px}

@@ -21,7 +21,7 @@ def test_review(monkeypatch):
     assert len(calls) == 3
     doc = db.ads.find_one({"_id":0})
     assert doc["gestion"] == {"estado":"NUEVO"} and doc["classification_state"] == "INCIERTO"
-    assert indicator(doc)["google"]["label"] == "Sin indicios de corredor"
+    assert indicator(doc)["google"]["label"] == "Sin señales"
     db.google_audit_usage.update_one({}, {"$set":{"used":4500}})
     assert not audit.reserve(db)
 
@@ -43,10 +43,10 @@ def test_google_result_inside_advertiser_cell():
     start = source.index('<td class="text-center" data-label="Anunciante / indicador"')
     cell = Environment(autoescape=True).from_string(source[start:source.index("</td>",start)+5])
     for state, result, expected in [
-        ("INCIERTO", "weak", "Google · Coincidencia dudosa"),
-        ("DUEÑO_PROBABLE", "unknown", "Google · Sin resultados concluyentes"),
-        ("DUEÑO_SEGURO", "clear", "Google · Sin indicios de corredor"),
-        ("INCIERTO", None, "Google · Sin revisar · nombre insuficiente"),
+        ("INCIERTO", "weak", "Google · Dudoso"),
+        ("DUEÑO_PROBABLE", "unknown", "Google · Inconcluso"),
+        ("DUEÑO_SEGURO", "clear", "Google · Sin señales"),
+        ("INCIERTO", None, "Google · Sin revisar"),
         ("CORREDOR_SEGURO", None, None),
     ]:
         doc = dict(origen="yapo",classification_state=state)
@@ -59,3 +59,10 @@ def test_google_result_inside_advertiser_cell():
             assert expected in html
         else:
             assert "Google ·" not in html
+
+def test_broker_with_real_estate_company():
+    row = {"title": "Ana Pérez Soto - Broker en Capitalizarme.com", "link": "https://cl.linkedin.com/in/test"}
+    assert audit.evaluate("Ana Pérez Soto", {"organic": [row]}, "INCIERTO")["result"] == "risk"
+    assert audit.evaluate("Ana Pérez", {"organic": [row]}, "INCIERTO")["result"] == "weak"
+    row["title"] = "Ana Pérez Soto - Broker de seguros"
+    assert audit.evaluate("Ana Pérez Soto", {"organic": [row]}, "INCIERTO")["result"] == "weak"

@@ -8,10 +8,10 @@ from urllib.parse import urlencode, urlsplit
 
 STATES = {"DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"}
 LABELS = {
-    "clear": ("Sin indicios de corredor", "text-success"),
-    "weak": ("Coincidencia dudosa", "text-warning"),
+    "clear": ("Sin señales", "text-secondary"),
+    "weak": ("Dudoso", "text-warning"),
     "risk": ("Posible corredor", "text-danger"),
-    "unknown": ("Sin resultados concluyentes", "text-secondary"),
+    "unknown": ("Inconcluso", "text-secondary"),
     "pending": ("Sin revisar", "text-secondary"),
 }
 
@@ -72,7 +72,7 @@ def badge(doc, state, batch):
     audit = doc.get("google_audit")
     audit = audit if isinstance(audit, dict) else {}
     if not audit and (not publisher(doc) or len(publisher(doc).split()) < 2):
-        return dict(label="Sin revisar · nombre insuficiente",color="text-secondary",
+        return dict(label="Sin revisar",color="text-secondary",
                     detail="No se envió el nombre a Google porque no permite identificar al anunciante.")
     label, color = LABELS.get(audit.get("result"), LABELS["pending"])
     return dict(label=label, color=color, detail=audit.get("detail") or "Sin consulta completada")
@@ -111,6 +111,9 @@ def evaluate(name, data, state):
     matched = False
     sources = set()
     professional = set()
+    profiles = set()
+    role = re.compile(r"\b(?:corredora? de propiedades|agente inmobiliari[ao]|broker inmobiliari[ao]|"
+                      r"asesor[a]? inmobiliari[ao]|broker (?:en|at) capitalizarme|real estate broker)\b")
     for row in rows:
         if not isinstance(row, dict) or not row.get("title") or not row.get("link"):
             raise ValueError("Resultado incompleto")
@@ -123,20 +126,24 @@ def evaluate(name, data, state):
         if exact not in title and exact not in snippet:
             continue
         matched = True
-        if re.search(r"\b(corredor(?:a|es|as)?|corretaje|propiedades|inmobiliari[ao]s?|bienes raices|real estate)\b", title + snippet):
+        if re.search(r"\b(corredor(?:a|es|as)?|corretaje|broker|propiedades|inmobiliari[ao]s?|bienes raices|real estate)\b", title + snippet):
             sources.add(host)
-        if exact in title and re.search(r"\b(corredora? de propiedades|agente inmobiliari[ao]|broker inmobiliario|asesor inmobiliario)\b", title):
+        if exact in title and role.search(title):
             professional.add(host)
-    risk = len([w for w in words(name) if len(w)>1 and w not in {"de","del","la","los"}]) >= 3 and len(professional) >= 2
+            sources.add(host)
+            if title.startswith(exact) and role.match(title[len(exact):]):
+                profiles.add(host)
+    parts = [w for w in words(name) if len(w) > 1 and w not in {"de", "del", "la", "los"}]
+    risk = len(parts) >= 3 and (bool(profiles) or len(professional) >= 2)
     result = "risk" if risk else "weak" if sources else "clear"
     now = datetime.now(timezone.utc)
-    reason = ("Perfil profesional en varios sitios. Puede haber homónimos." if risk else
+    reason = ("Nombre completo y cargo inmobiliario en el título. Posible homónimo." if risk else
               "Nombre en contexto inmobiliario. Identidad sin confirmar." if sources else
               "Sin coincidencias inmobiliarias claras. No confirma propiedad.")
     if not matched or (not sources and data.get("spelling")):
         result = "unknown"
         reason = "Sin coincidencia exacta o búsqueda corregida por Google. Identidad sin verificar."
-    return dict(query_version=3, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
+    return dict(query_version=4, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
                 detail=f"{now:%d/%m/%Y} · {reason} " + ", ".join(sorted(sources)[:5]))
 
 

@@ -13,7 +13,7 @@ def validate_result(status, current, notes, *, supervisor=False):
         return
     if status not in MANUAL_RESULTS and not (supervisor and status == "Descartado"):
         raise ValueError("Elige un resultado de la lista actualizada.")
-    if not str(notes or "").strip():
+    if status != "Corredor" and not str(notes or "").strip():
         raise ValueError("Explica el resultado en las notas para cerrar esta ficha.")
 
 

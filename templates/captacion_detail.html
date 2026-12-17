@@ -1145,7 +1145,10 @@
                                 title="{{ prop.yapo_classification_indicator.title }}">
                                 {{ prop.yapo_classification_indicator.label }}
                             </span>
-                            {% set google = prop.yapo_classification_indicator.google %}
+                            {% if prop.yapo_classification_indicator.watermark %}
+                                <div class="yapo-google-review yapo-google-review--text-danger" title="Marca repetida en fotos distintas. Verifica la identidad.">Posible corredor · {{ prop.yapo_classification_indicator.watermark }}</div>
+                                {% endif %}
+                                {% set google = prop.yapo_classification_indicator.google %}
                             {% if google and prop.extraction_generation == 'nueva' %}
                             <div class="yapo-google-review yapo-google-review--{{ google.color }}" tabindex="0"
                                  title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
@@ -1367,7 +1370,7 @@
                             </div>
 
                             <div class="col-12">
-                                <label class="info-label">Notas de gestión · obligatorias al cambiar el resultado</label>
+                                <label class="info-label">Notas de gestión · opcionales para Corredor</label>
                                 <textarea class="form-control" id="notes" rows="3"
                                     placeholder="Agrega una nota sobre esta gestión..."></textarea>
                                 {% if user_role == "agente" %}
@@ -1560,6 +1563,9 @@
             <script src="https://cdn.jsdelivr.net/npm/flatpickr" defer></script>
             <script>
                 const followupContextToken = new URLSearchParams(window.location.search).get('followup_token') || '';
+                document.getElementById('statusSelect')?.addEventListener('change', () => {
+                    document.getElementById('notes').setCustomValidity('');
+                });
                 const PHONE_LEARNING_BROKER_MESSAGE = 'Teléfono identificado como corredor previamente. El dato fue marcado como Corredor y no requiere continuar la gestión.';
                 const PHONE_LEARNING_CAN_REVIEW = {{ 'true' if user_role in ['supervisor', 'admin', 'jefatura'] else 'false' }};
                 let phoneLearningBrokerLocked = {{ 'true' if prop.gestion.known_broker_auto_match else 'false' }};
@@ -1839,7 +1845,7 @@
                         payload.notes = '[Revisar captación] ' + payload.notes.trim();
                     }
                     {% if manual_results %}
-                    if (payload.status !== document.getElementById('statusSelect').querySelector('option[selected]')?.value && !payload.notes.trim()) {
+                    if (payload.status !== 'Corredor' && payload.status !== document.getElementById('statusSelect').querySelector('option[selected]')?.value && !payload.notes.trim()) {
                         btn.disabled = false;
                         btn.innerHTML = originalHtml;
                         const notes = document.getElementById('notes');

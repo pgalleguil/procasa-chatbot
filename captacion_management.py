@@ -539,7 +539,7 @@ def record_known_broker_auto_match(
     now=None,
 ) -> dict:
     """Credit a visible phone lookup, never as a real contact attempt."""
-    if not phone_learning_enabled():
+    if not phone_learning_enabled() and not (property_doc.get("origen") == "yapo" and identity.get("executive_registry_match") is True):
         return {"matched": False, "credited": False, "reason": "global_lookup_disabled"}
     if str(identity.get("status") or "").upper() != "CORREDOR_CONFIRMED":
         return {"matched": False, "credited": False, "reason": "identity_not_human_broker"}

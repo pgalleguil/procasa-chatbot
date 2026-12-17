@@ -296,6 +296,7 @@ def build_yapo_classification_indicator(document):
         "visible": True,
         "state": state,
         "google": badge(document, state, batch_state),
+        "watermark": (document.get("watermark_review") or {}).get("brand"),
         "effective_state": effective_state,
         "batch_state": batch_state,
         "label": label,
@@ -1183,6 +1184,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "email": 1,
         "vendedor_email": 1,
         "google_audit": 1,
+        "watermark_review": 1,
         "publicador_visible": 1,
         "details.publicador_visible": 1,
         "details.seller_name": 1,
@@ -2124,7 +2126,7 @@ def update_contact_info(obj_id, nombre=None, telefono=None, email=None, notas=No
             except Exception as e:
                 logger.error(f"Error logging register phone event: {e}")
 
-    if telefono and phone_learning_enabled():
+    if telefono and (phone_learning_enabled() or current_doc.get("origen") == "yapo"):
         lookup_doc = dict(current_doc)
         lookup_details = dict(details)
         lookup_doc["details"] = lookup_details
@@ -2132,7 +2134,7 @@ def update_contact_info(obj_id, nombre=None, telefono=None, email=None, notas=No
         lookup_details["whatsapp_phone"] = normalized_phone
         for key in ("telefono_normalizado", "phone_normalized", "whatsapp_phone", "contact_phone", "telefono"):
             lookup_doc[key] = normalized_phone
-        contact_identity = get_contact_identity_evidence(db, lookup_doc)
+        contact_identity = get_contact_identity_evidence(db, lookup_doc) if phone_learning_enabled() else None
         if not contact_identity and normalized_phone:
             from broker_registry import resolve_broker_identity
             broker = resolve_broker_identity(db, {"phone_normalized": normalized_phone}, include_alias=False)
@@ -2140,6 +2142,7 @@ def update_contact_info(obj_id, nombre=None, telefono=None, email=None, notas=No
             if (broker.get("match_type") == "EXACT_PHONE" and identity.get("active") is True
                     and any(e.get("source") == "EXECUTIVE" for e in broker.get("evidence", []))):
                 contact_identity = {"status": "CORREDOR_CONFIRMED", "phone_normalized": normalized_phone,
+                                    "executive_registry_match": True,
                                     "identity_key": "phone:" + normalized_phone, "_id": broker["broker_identity_id"]}
         if contact_identity and str(contact_identity.get("status") or "").upper() == "CORREDOR_CONFIRMED":
             from captacion_management import record_known_broker_auto_match

@@ -3947,7 +3947,7 @@
     [data-theme="light"] button.demand-media { color: #245697; }
     button.demand-level::after { content: "ⓘ"; font-size: 11px; }
     button.demand-level:hover { border-color: currentColor; }
-    #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
+    #google-help, #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
     #demand-dialog::backdrop {background:#060f21aa}
     #demand-dialog h3 {color:inherit;margin:0;font-size:18px}
     #demand-dialog small {display:block;color:#bed0ed;margin:5px 0 12px}
@@ -4558,7 +4558,11 @@
                             {% set precio_sort = current_sorts.get('precio') %}
                             <th class="text-center sortable" data-col="precio" title="{{ 'Orden actual: ascendente.' if precio_sort and precio_sort.direction == 'asc' else 'Orden actual: descendente.' if precio_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Precio {% if precio_sort %}<span class="sort-direction">{{ '↑ asc.' if precio_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             {% set probability_sort = current_sorts.get('owner_probability') %}
-                            <th class="text-center sortable" data-col="owner_probability" title="Clasificación del anunciante; el valor puede ser una probabilidad calculada o un puntaje heurístico identificado. {{ 'Orden actual: ascendente.' if probability_sort and probability_sort.direction == 'asc' else 'Orden actual: descendente.' if probability_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Anunciante / indicador {% if probability_sort %}<span class="sort-direction">{{ '↑ asc.' if probability_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
+                            <th class="text-center sortable" data-col="owner_probability" title="Clasificación del anunciante; el valor puede ser una probabilidad calculada o un puntaje heurístico identificado. {{ 'Orden actual: ascendente.' if probability_sort and probability_sort.direction == 'asc' else 'Orden actual: descendente.' if probability_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Anunciante / indicador
+                                <button type="button" aria-label="Criterios de revisión en Google" aria-haspopup="dialog"
+                                    title="Ver criterios de Google" style="background:transparent;color:inherit;border:0;padding:2px 4px"
+                                    onclick="event.stopPropagation();document.getElementById('google-help').showModal()">ⓘ</button>
+                                {% if probability_sort %}<span class="sort-direction">{{ '↑ asc.' if probability_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             <th class="text-center">Gestión</th>
                             {% set antiguedad_sort = current_sorts.get('antiguedad') %}
                             <th class="text-center sortable" data-col="antiguedad" title="Fecha de extracción para la metodología nueva; fecha histórica para los demás datos. {{ 'Orden actual: ascendente.' if antiguedad_sort and antiguedad_sort.direction == 'asc' else 'Orden actual: descendente.' if antiguedad_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Fecha / antigüedad {% if antiguedad_sort %}<span class="sort-direction">{{ '↑ asc.' if antiguedad_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
@@ -4608,7 +4612,10 @@
                                         title="{{ item.yapo_classification_indicator.title }}">
                                         {{ item.yapo_classification_indicator.label }}
                                     </span>
-                                    {% set google = item.yapo_classification_indicator.google %}
+                                    {% if item.yapo_classification_indicator.watermark %}
+                                <div class="yapo-google-review yapo-google-review--text-danger" title="Marca repetida en fotos distintas. Verifica la identidad.">Posible corredor · {{ item.yapo_classification_indicator.watermark }}</div>
+                                {% endif %}
+                                {% set google = item.yapo_classification_indicator.google %}
                                     {% if google and item.extraction_generation == 'nueva' %}
                                     <div class="yapo-google-review yapo-google-review--{{ google.color }}" tabindex="0"
                                          title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
@@ -5704,6 +5711,17 @@
             form.submit();
         }
     </script>
+<dialog id="google-help" aria-labelledby="google-help-title">
+    <h5 id="google-help-title">Revisión en Google Chile</h5>
+    <dl>
+        <dt>Sin señales</dt><dd>El nombre coincide y no aparecen indicios comerciales.</dd>
+        <dt>Dudoso</dt><dd>El nombre aparece junto a un cargo inmobiliario. Falta confirmar la identidad.</dd>
+        <dt>Posible corredor</dt><dd>El nombre completo coincide con un perfil profesional inmobiliario.</dd>
+        <dt>Inconcluso</dt><dd>Hay homónimos, resultados extranjeros o evidencia insuficiente.</dd>
+        <dt>Sin revisar</dt><dd>Consulta pendiente o nombre insuficiente.</dd>
+    </dl>
+    <form method="dialog"><button class="btn btn-primary" autofocus>Cerrar</button></form>
+</dialog>
 <dialog id="demand-dialog" aria-labelledby="demand-title">
   <form method="dialog"><button aria-label="Cerrar">×</button></form>
   <h3 id="demand-title"></h3><small id="demand-zone"></small>

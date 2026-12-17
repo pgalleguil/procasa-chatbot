@@ -4578,6 +4578,11 @@
                                         title="{{ item.yapo_classification_indicator.title }}">
                                         {{ item.yapo_classification_indicator.label }}
                                     </span>
+                                    {% set google = item.yapo_classification_indicator.google %}
+                                    {% if google %}
+                                    <div class="small mt-1 fw-semibold {{ google.color }}" tabindex="0"
+                                         title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
+                                    {% endif %}
                                     {% if item.yapo_classification_indicator.comparison_label %}
                                     <div class="small text-warning-emphasis mt-1"
                                         title="{{ item.yapo_classification_indicator.title }}">

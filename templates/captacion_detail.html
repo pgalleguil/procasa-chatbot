@@ -1146,13 +1146,8 @@
                                 {{ prop.yapo_classification_indicator.label }}
                             </span>
                             {% if prop.yapo_classification_indicator.watermark %}
-                                <div class="yapo-google-review yapo-google-review--text-danger" title="Marca repetida en fotos distintas. Verifica la identidad.">Posible corredor · {{ prop.yapo_classification_indicator.watermark }}</div>
+                                <div class="yapo-watermark-review" title="Marca comercial detectada en una foto del aviso.">Marca de agua · {{ prop.yapo_classification_indicator.watermark }}</div>
                                 {% endif %}
-                                {% set google = prop.yapo_classification_indicator.google %}
-                            {% if google and prop.extraction_generation == 'nueva' %}
-                            <div class="yapo-google-review yapo-google-review--{{ google.color }}" tabindex="0"
-                                 title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
-                            {% endif %}
                             {% if prop.yapo_classification_indicator.comparison_label %}
                             <div class="small text-warning-emphasis mt-1"
                                 title="{{ prop.yapo_classification_indicator.title }}">

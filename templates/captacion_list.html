@@ -3947,7 +3947,7 @@
     [data-theme="light"] button.demand-media { color: #245697; }
     button.demand-level::after { content: "ⓘ"; font-size: 11px; }
     button.demand-level:hover { border-color: currentColor; }
-    #google-help, #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
+    #demand-dialog {width:min(370px,92vw);padding:20px;border:1px solid #405170;border-radius:16px;background:#17233a;color:#f4f7ff;box-shadow:0 15px 70px #03091966;text-align:left;font:14px/1.45 system-ui}
     #demand-dialog::backdrop {background:#060f21aa}
     #demand-dialog h3 {color:inherit;margin:0;font-size:18px}
     #demand-dialog small {display:block;color:#bed0ed;margin:5px 0 12px}
@@ -4303,7 +4303,7 @@
 
         <div class="table-container">
             <div id="captacion-filter-toolbar" class="captacion-filter-toolbar">
-            {% set captacion_advanced_open = current_google or current_demanda or current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion == 'anterior' or current_estado or current_ejecutivo or current_sorts or (current_order and current_order not in ['prioridad', 'recientes']) %}
+            {% set captacion_advanced_open = current_demanda or current_tipo or current_monto_desde or current_monto_hasta or current_portal or current_extraccion == 'anterior' or current_estado or current_ejecutivo or current_sorts or (current_order and current_order not in ['prioridad', 'recientes']) %}
             <form action="/captacion" method="GET" class="filter-bar{% if captacion_advanced_open %} show-advanced{% endif %}" onsubmit="return submitCaptacionFilters(this)">
                 <div class="captacion-primary-filter-row">
                 <div class="filter-control filter-control-phone {{ 'is-active' if current_telefono else '' }}">
@@ -4398,15 +4398,6 @@
                         {% endfor %}
                     </select>
                 </div>
-                <div class="filter-control {{ 'is-active' if current_google else '' }}">
-                    <label class="filter-control-label" for="captacion-google">Revisión en Google</label>
-                    <select id="captacion-google" name="google">
-                        <option value="">Todos</option>
-                        {% for key, label in (google_labels or {}).items() %}
-                        <option value="{{ key }}" {% if current_google == key %}selected{% endif %}>{{ label }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
                 <div class="filter-control {{ 'is-active' if current_demanda else '' }}">
                     <label class="filter-control-label" for="captacion-demanda">Prioridad según consultas</label>
                     <select id="captacion-demanda" name="demanda">
@@ -4462,7 +4453,7 @@
                 {% endif %}
             </form>
 
-            {% set has_active_filters = current_google or current_demanda or current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
+            {% set has_active_filters = current_demanda or current_telefono or current_comunas or current_operacion or current_tipo or current_portal or current_extraccion in ['nueva', 'anterior'] or current_estado or current_ejecutivo or current_monto_desde or current_monto_hasta %}
             {% set has_any_filters = has_active_filters or temporal_filter_kind or current_queue %}
             <div class="filter-toolbar-meta">
                 {% if has_any_filters %}
@@ -4506,9 +4497,6 @@
                     </button>
                     {% endif %}
                     {% endfor %}
-                    {% endif %}
-                    {% if current_google %}
-                    <button type="button" class="active-filter-chip" data-filter-param="google" onclick="clearCaptacionFilter(this)">Google · {{ google_labels[current_google] }} ×</button>
                     {% endif %}
                     {% if current_demanda %}
                     <button type="button" class="active-filter-chip" data-filter-param="demanda" onclick="clearCaptacionFilter(this)">Demanda · {{ demand_labels[current_demanda] }} ×</button>
@@ -4559,9 +4547,6 @@
                             <th class="text-center sortable" data-col="precio" title="{{ 'Orden actual: ascendente.' if precio_sort and precio_sort.direction == 'asc' else 'Orden actual: descendente.' if precio_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Precio {% if precio_sort %}<span class="sort-direction">{{ '↑ asc.' if precio_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             {% set probability_sort = current_sorts.get('owner_probability') %}
                             <th class="text-center sortable" data-col="owner_probability" title="Clasificación del anunciante; el valor puede ser una probabilidad calculada o un puntaje heurístico identificado. {{ 'Orden actual: ascendente.' if probability_sort and probability_sort.direction == 'asc' else 'Orden actual: descendente.' if probability_sort else 'Haz clic para ordenar.' }}" style="cursor:pointer;user-select:none;">Anunciante / indicador
-                                <button type="button" aria-label="Criterios de revisión en Google" aria-haspopup="dialog"
-                                    title="Ver criterios de Google" style="background:transparent;color:inherit;border:0;padding:2px 4px"
-                                    onclick="event.stopPropagation();document.getElementById('google-help').showModal()">ⓘ</button>
                                 {% if probability_sort %}<span class="sort-direction">{{ '↑ asc.' if probability_sort.direction == 'asc' else '↓ desc.' }}</span>{% else %}<span class="sort-direction-neutral">↕</span>{% endif %}</th>
                             <th class="text-center">Gestión</th>
                             {% set antiguedad_sort = current_sorts.get('antiguedad') %}
@@ -4613,13 +4598,8 @@
                                         {{ item.yapo_classification_indicator.label }}
                                     </span>
                                     {% if item.yapo_classification_indicator.watermark %}
-                                <div class="yapo-google-review yapo-google-review--text-danger" title="Marca repetida en fotos distintas. Verifica la identidad.">Posible corredor · {{ item.yapo_classification_indicator.watermark }}</div>
+                                <div class="yapo-watermark-review" title="Marca comercial detectada en una foto del aviso.">Marca de agua · {{ item.yapo_classification_indicator.watermark }}</div>
                                 {% endif %}
-                                {% set google = item.yapo_classification_indicator.google %}
-                                    {% if google and item.extraction_generation == 'nueva' %}
-                                    <div class="yapo-google-review yapo-google-review--{{ google.color }}" tabindex="0"
-                                         title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
-                                    {% endif %}
                                     {% if item.yapo_classification_indicator.comparison_label %}
                                     <div class="small text-warning-emphasis mt-1"
                                         title="{{ item.yapo_classification_indicator.title }}">
@@ -5610,7 +5590,7 @@
 
         function clearCaptacionFilters() {
             const params = new URLSearchParams(window.location.search);
-            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'demanda', 'google', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana', 'cola'].forEach(parameter => params.delete(parameter));
+            ['telefono', 'comuna', 'operacion', 'tipo', 'tipo_propiedad', 'portal', 'extraccion', 'demanda', 'estado', 'ejecutivo', 'classification', 'moneda', 'monto_desde', 'monto_hasta', 'gestion_fecha', 'gestion_semana', 'cola'].forEach(parameter => params.delete(parameter));
             params.set('page', '1');
             window.location.search = params.toString();
         }
@@ -5711,17 +5691,6 @@
             form.submit();
         }
     </script>
-<dialog id="google-help" aria-labelledby="google-help-title">
-    <h5 id="google-help-title">Revisión en Google Chile</h5>
-    <dl>
-        <dt>Sin señales</dt><dd>El nombre coincide y no aparecen indicios comerciales.</dd>
-        <dt>Dudoso</dt><dd>El nombre aparece junto a un cargo inmobiliario. Falta confirmar la identidad.</dd>
-        <dt>Posible corredor</dt><dd>El nombre completo coincide con un perfil profesional inmobiliario.</dd>
-        <dt>Inconcluso</dt><dd>Hay homónimos, resultados extranjeros o evidencia insuficiente.</dd>
-        <dt>Sin revisar</dt><dd>Consulta pendiente o nombre insuficiente.</dd>
-    </dl>
-    <form method="dialog"><button class="btn btn-primary" autofocus>Cerrar</button></form>
-</dialog>
 <dialog id="demand-dialog" aria-labelledby="demand-title">
   <form method="dialog"><button aria-label="Cerrar">×</button></form>
   <h3 id="demand-title"></h3><small id="demand-zone"></small>

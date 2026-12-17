@@ -112,6 +112,25 @@
             
         }
 
+        #sidebar {
+            scrollbar-width: none;
+        }
+
+        #sidebar::-webkit-scrollbar {
+            display: none;
+        }
+
+        @media (max-height: 650px) {
+            #sidebar {
+                padding-top: 12px;
+            }
+
+            #sidebar .brand {
+                height: 54px;
+                min-height: 54px;
+            }
+        }
+
         .sidebar:hover {
             width: var(--sidebar-width);
             box-shadow: 20px 0 40px rgba(0, 0, 0, 0.2);

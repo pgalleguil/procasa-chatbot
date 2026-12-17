@@ -67,7 +67,13 @@ def classification_states(document):
 def badge(doc, state, batch):
     if state not in STATES or batch.startswith("CORREDOR"):
         return None
-    audit = doc.get("google_audit") or {}
+    if "corredor" in str((doc.get("gestion") or {}).get("estado") or "").casefold():
+        return None
+    audit = doc.get("google_audit")
+    audit = audit if isinstance(audit, dict) else {}
+    if not audit and (not publisher(doc) or len(publisher(doc).split()) < 2):
+        return dict(label="Sin revisar · nombre insuficiente",color="text-secondary",
+                    detail="No se envió el nombre a Google porque no permite identificar al anunciante.")
     label, color = LABELS.get(audit.get("result"), LABELS["pending"])
     return dict(label=label, color=color, detail=audit.get("detail") or "Sin consulta completada")
 

@@ -8,7 +8,7 @@ def test_review(monkeypatch):
     calls = []
     def search(name):
         calls.append(name)
-        return {"organic": [{"title":"Otro aviso", "link":"https://a.cl"}]}
+        return {"organic": [{"title":"Ana Pérez · Perfil personal", "link":"https://a.cl"}]}
     monkeypatch.setattr(audit, "lookup", search)
     for i, state in enumerate(["INCIERTO", "CORREDOR_SEGURO", "CORREDOR_PROBABLE", "DUEÑO_PROBABLE", "DUEÑO_SEGURO"]):
         db.ads.insert_one(dict(_id=i, origen="Yapo", classification_state=state,
@@ -28,7 +28,7 @@ def test_review(monkeypatch):
 def test_homonyms():
     rows = [{"title":"Ana Pérez Soto - Corredora de propiedades","link":"https://"+host}
             for host in ["a.cl","b.cl"]]
-    for name, expected in [("Ana Pérez","weak"),("Ana Pérez Soto","risk"),("Ana Paz","clear")]:
+    for name, expected in [("Ana Pérez","weak"),("Ana Pérez Soto","risk"),("Ana Paz","unknown")]:
         assert audit.evaluate(name, {"organic":rows}, "INCIERTO")["result"] == expected
     with pytest.raises(ValueError):
         audit.evaluate("Ana Paz", {"error":"timeout"}, "INCIERTO")

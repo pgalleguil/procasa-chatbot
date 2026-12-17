@@ -11,6 +11,7 @@ LABELS = {
     "clear": ("Sin indicios de corredor", "text-success"),
     "weak": ("Coincidencia dudosa", "text-warning"),
     "risk": ("Posible corredor", "text-danger"),
+    "unknown": ("Sin resultados concluyentes", "text-secondary"),
     "pending": ("Sin revisar", "text-secondary"),
 }
 
@@ -95,9 +96,13 @@ def publisher(doc):
 
 def evaluate(name, data, state):
     rows = data.get("organic") if isinstance(data, dict) and not data.get("error") else None
-    if not isinstance(rows, list) or not rows:
+    if isinstance(data,dict) and not data.get("error") and data.get("general") and "organic" not in data:
+        if data.get("spelling") or str(data["general"].get("results_cnt")) == "0":
+            rows = []
+    if not isinstance(rows, list) or (not rows and not data.get("general")):
         raise ValueError("Respuesta sin resultados orgánicos válidos")
     exact = " " + " ".join(words(name)) + " "
+    matched = False
     sources = set()
     professional = set()
     for row in rows:
@@ -111,29 +116,36 @@ def evaluate(name, data, state):
         snippet = " " + " ".join(words(row.get("description") or row.get("snippet") or "")) + " "
         if exact not in title and exact not in snippet:
             continue
-        if re.search(r"\b(corredor[a]?s?|propiedades|inmobiliari[ao]|arriendo|venta|agente inmobiliario)\b", title + snippet):
+        matched = True
+        if re.search(r"\b(corredor(?:a|es|as)?|corretaje|propiedades|inmobiliari[ao]s?|bienes raices|real estate)\b", title + snippet):
             sources.add(host)
-        if exact in title and re.search(r"\b(corredora? de propiedades|agente inmobiliari[ao]|broker inmobiliario)\b", title):
+        if exact in title and re.search(r"\b(corredora? de propiedades|agente inmobiliari[ao]|broker inmobiliario|asesor inmobiliario)\b", title):
             professional.add(host)
-    risk = len(words(name)) >= 3 and len(professional) >= 2
+    risk = len([w for w in words(name) if len(w)>1 and w not in {"de","del","la","los"}]) >= 3 and len(professional) >= 2
     result = "risk" if risk else "weak" if sources else "clear"
     now = datetime.now(timezone.utc)
     reason = ("Perfil profesional en varios sitios. Puede haber homónimos." if risk else
               "Nombre en contexto inmobiliario. Identidad sin confirmar." if sources else
               "Sin coincidencias inmobiliarias claras. No confirma propiedad.")
-    return dict(result=result, checked_at=now, initial_state=state, sources=sorted(sources),
+    if not matched or (not sources and data.get("spelling")):
+        result = "unknown"
+        reason = "Sin coincidencia exacta o búsqueda corregida por Google. Identidad sin verificar."
+    return dict(query_version=3, result=result, checked_at=now, initial_state=state, sources=sorted(sources),
                 detail=f"{now:%d/%m/%Y} · {reason} " + ", ".join(sorted(sources)[:5]))
 
 
-def lookup(name):
+def lookup(name, *, retry=False):
     import requests
-    query = urlencode(dict(q=f'"{name}" ("corredor de propiedades" OR inmobiliaria OR propiedades) Chile',
+    terms = 'corredor de propiedades Chile' if retry else 'propiedades Chile'
+    query = urlencode(dict(q=f'{name} {terms}',
                            gl="cl", hl="es", brd_json=1))
     response = requests.post("https://api.brightdata.com/request", timeout=35,
         headers={"Authorization": "Bearer " + os.environ["BRIGHTDATA_API_KEY"]},
         json=dict(zone=os.environ["BRIGHTDATA_SERP_ZONE"], format="raw",
                   url="https://www.google.com/search?" + query))
     response.raise_for_status()
+    if not response.content or response.headers.get("x-brd-error"):
+        raise ValueError("Bright Data no devolvió resultados válidos")
     return response.json()
 
 
@@ -155,6 +167,8 @@ def run(db, collection, apply=False, limit=100):
         effective, batch = classification_states(doc)
         state = effective or batch
         name = publisher(doc)
+        if "corredor" in str((doc.get("gestion") or {}).get("estado") or "").casefold():
+            continue
         if not badge(doc, state, batch) or not name:
             continue
         if apply:

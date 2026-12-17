@@ -80,7 +80,7 @@ def publisher(doc):
     details = doc.get("details") if isinstance(doc.get("details"), dict) else {}
     name = (doc.get("publicador_visible") or details.get("publicador_visible")
             or details.get("publicador") or doc.get("publicador")
-            or details.get("vendedor_nombre") or doc.get("seller_name") or "")
+            or details.get("vendedor_nombre") or doc.get("seller_name") or details.get("seller_name") or "")
     if not isinstance(name, str) or not re.fullmatch(r"[^\W\d_][^\d_]{2,79}", name):
         return ""
     if not all(c.isalpha() or c in " -'’" for c in name):

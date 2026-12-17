@@ -1568,7 +1568,19 @@ async def lifespan(app: FastAPI):
                 logger.exception("[PRICE_DROP_V10_RECOVERY] blocked, no automatic retry")
         price_drop_exec_recovery_task = asyncio.create_task(_run_v10_exec_recovery())
 
-    yield
+    office_task = None
+    if Config.WASENDER_TOKEN:
+        from chatbot.office_session_health import monitor
+        office_task = asyncio.create_task(monitor(
+            background_tasks_status.setdefault("office_whatsapp", {}),
+            Config.WASENDER_BASE_URL, Config.WASENDER_TOKEN,
+        ))
+    try:
+        yield
+    finally:
+        if office_task is not None:
+            office_task.cancel()
+            await asyncio.gather(office_task, return_exceptions=True)
     
     # Shutdown logic
     if v2_price_drop_test_task is not None:
@@ -4280,6 +4292,13 @@ async def webhook(
         return JSONResponse({"ok": True}, status_code=200)
 
     event_name = str(data.get("event") or "").strip().lower()
+    if event_name == "session.status":
+        from chatbot.office_session_health import record
+        payload = data.get("data")
+        if isinstance(payload, dict) and Config.WASENDER_TOKEN and data.get("sessionId") == Config.WASENDER_TOKEN:
+            record(background_tasks_status.setdefault("office_whatsapp", {}),
+                   payload.get("status"), "webhook")
+        return JSONResponse({"ok": True})
     if _is_non_inbound_send_event(event_name):
         # Provider send acknowledgements are observability/delivery events,
         # never customer inbound.  They must not enter the durable queue or
@@ -4393,6 +4412,11 @@ async def webhook(
                 logger.warning(f"[SAFETY] Ignorando mensaje MUY antiguo de {diff}s (Remitente: {phone}).")
                 return JSONResponse({"status": "very old message ignored", "diff": diff}, status_code=200)
             
+            if not from_me and diff > 60 and "@g.us" not in str(key.get("remoteJid")):
+                background_tasks_status.setdefault("office_whatsapp", {}).update(
+                    last_delayed_at=webhook_received_at.isoformat(), last_delay_seconds=diff,
+                )
+                logger.warning("[OFFICE_WA] late_inbound delay_seconds=%d", diff)
             if diff > 60:
                 logger.info(f"[SAFETY] Procesando mensaje con retraso detectado de {diff}s...")
         except Exception as te:

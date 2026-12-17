@@ -1,4 +1,5 @@
 from config import Config
+from yapo_google import badge, classification_states
 from datetime import datetime, timezone, timedelta
 import pytz
 from chatbot.constants import CHILE_TZ
@@ -233,15 +234,6 @@ def format_captacion_classification_label(value):
     return labels.get(state, "Sin información")
 
 
-_YAPO_CLASSIFICATION_STATE_ALIASES = {
-    "OWNER_CONFIRMED": "DUEÑO_SEGURO",
-    "OWNER_PROBABLE": "DUEÑO_PROBABLE",
-    "BROKER_CONFIRMED": "CORREDOR_SEGURO",
-    "BROKER_PROBABLE": "CORREDOR_PROBABLE",
-    "UNCERTAIN": "INCIERTO",
-    "INCONCLUSIVE": "INCIERTO",
-    "CORREDOR_CONFIRMED": "CORREDOR_SEGURO",
-}
 _YAPO_CLASSIFICATION_INDICATOR_CLASSES = {
     "DUEÑO_SEGURO": "yapo-classification-indicator--owner-safe",
     "DUEÑO_PROBABLE": "yapo-classification-indicator--owner-probable",
@@ -249,15 +241,6 @@ _YAPO_CLASSIFICATION_INDICATOR_CLASSES = {
     "CORREDOR_PROBABLE": "yapo-classification-indicator--broker-probable",
     "CORREDOR_SEGURO": "yapo-classification-indicator--broker-safe",
 }
-_EMPTY_CLASSIFICATION_STATES = {"", "N/A", "S/I", "NO DISPONIBLE", "NULL", "NONE"}
-
-
-def _classification_state_for_indicator(value):
-    state = str(value or "").strip().upper().replace("DUENO", "DUEÑO")
-    state = re.sub(r"[\s-]+", "_", state)
-    return _YAPO_CLASSIFICATION_STATE_ALIASES.get(state, state)
-
-
 def normalize_extraction_filter(value):
     return value if value in ("nueva", "anterior", "todos") else "nueva"
 
@@ -281,32 +264,7 @@ def build_yapo_classification_indicator(document):
     if not visible:
         return {"visible": False, "state": "", "label": "", "css_class": "", "title": ""}
 
-    classification = document.get("classification") if isinstance(document.get("classification"), dict) else {}
-    batch_classification = (
-        document.get("yapo_batch_classification")
-        if isinstance(document.get("yapo_batch_classification"), dict) else {}
-    )
-    details = document.get("details") if isinstance(document.get("details"), dict) else {}
-
-    effective_state = ""
-    effective_values = (
-        classification.get("effective_state"),
-        classification.get("final_state"),
-        classification.get("final"),
-        classification.get("canonical_final"),
-        classification.get("state"),
-        document.get("classification_state"),
-        details.get("classification_state"),
-    )
-    for value in effective_values:
-        state = _classification_state_for_indicator(value)
-        if state not in _EMPTY_CLASSIFICATION_STATES:
-            effective_state = state
-            break
-
-    batch_state = _classification_state_for_indicator(batch_classification.get("state"))
-    if batch_state in _EMPTY_CLASSIFICATION_STATES:
-        batch_state = ""
+    effective_state, batch_state = classification_states(document)
     state = effective_state or batch_state
     conflict = bool(effective_state and batch_state and effective_state != batch_state)
     label = (
@@ -337,6 +295,7 @@ def build_yapo_classification_indicator(document):
     return {
         "visible": True,
         "state": state,
+        "google": badge(document, state, batch_state),
         "effective_state": effective_state,
         "batch_state": batch_state,
         "label": label,
@@ -1218,6 +1177,10 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "telefono": 1,
         "email": 1,
         "vendedor_email": 1,
+        "google_audit": 1,
+        "publicador_visible": 1,
+        "details.publicador_visible": 1,
+        "details.seller_name": 1,
         "seller_name": 1,
         "publicador": 1,
         "origen": 1,

@@ -20,7 +20,7 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" />
     <!-- npmcdn.com era obsoleto y muy lento; reemplazado por jsdelivr -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css" />
-    <link rel="stylesheet" href="/static/css/yapo-classification-indicator.css?v=20261211-1" />
+    <link rel="stylesheet" href="/static/css/yapo-classification-indicator.css?v=20261217-2" />
 
     <style>
         :root {
@@ -837,25 +837,15 @@
 
         /* COMM MODAL STYLES */
         #commModal .stage-tabs-wrapper {
-            overflow-x: auto;
-            white-space: nowrap;
+            white-space: normal;
             padding-bottom: 12px;
             margin-bottom: 15px;
             border-bottom: 1px solid rgba(255, 255, 255, 0.05);
         }
 
-        /* Visual scrollbar for tabs */
-        #commModal .stage-tabs-wrapper::-webkit-scrollbar {
-            height: 6px;
-            display: block;
-        }
-
-        #commModal .stage-tabs-wrapper::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.2);
-            border-radius: 10px;
-        }
-
         #commModal .comm-stage-tabs {
+            flex-wrap: wrap;
+            max-width: 100%;
             display: inline-flex;
             gap: 10px;
             padding: 5px;
@@ -889,22 +879,7 @@
             display: flex;
             flex-direction: column;
             gap: 12px;
-            max-height: 320px;
-            /* Reduced for better scroll trigger */
-            overflow-y: auto;
-            padding-right: 10px;
             margin-bottom: 20px;
-        }
-
-        /* Visual scrollbar for templates */
-        #commModal .templates-list::-webkit-scrollbar {
-            width: 6px;
-            display: block;
-        }
-
-        #commModal .templates-list::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.2);
-            border-radius: 10px;
         }
 
         #commModal .template-card {
@@ -1151,6 +1126,11 @@
                                 title="{{ prop.yapo_classification_indicator.title }}">
                                 {{ prop.yapo_classification_indicator.label }}
                             </span>
+                            {% set google = prop.yapo_classification_indicator.google %}
+                            {% if google and prop.extraction_generation == 'nueva' %}
+                            <div class="yapo-google-review yapo-google-review--{{ google.color }}" tabindex="0"
+                                 title="{{ google.detail }}" aria-label="Google · {{ google.label }}. {{ google.detail }}">Google · {{ google.label }}</div>
+                            {% endif %}
                             {% if prop.yapo_classification_indicator.comparison_label %}
                             <div class="small text-warning-emphasis mt-1"
                                 title="{{ prop.yapo_classification_indicator.title }}">
@@ -1496,7 +1476,7 @@
             .capBubble{width:fit-content;max-width:88%;border-radius:3px 13px 13px;padding:10px 14px;margin:0 auto 10px 0;color:#e9edef;background:#202c33;text-align:left}
             .capBubble.out{background:#005c4b;margin:0 0 10px auto;border-radius:13px 3px 13px 13px}
             .capBubble small{display:block;color:#acd3cf;margin-bottom:4px;font-size:11px}
-            @media(max-width:720px){.wa-composer-pilot .modal-body{display:block}.wa-composer-pilot #commTabs{flex-direction:row;overflow:auto}.wa-composer-pilot #templateList{max-height:130px;overflow:auto}}
+            @media(max-width:720px){.wa-composer-pilot .modal-body{display:block}.wa-composer-pilot #commTabs{flex-direction:row;flex-wrap:wrap}}
             </style>
             <div class="modal fade" id="commModal" tabindex="-1" aria-hidden="true">
                 <div class="modal-dialog modal-lg modal-dialog-centered">
@@ -1516,7 +1496,7 @@
                             </div>
 
                             <div id="templateContainer" class="mb-4">
-                                <div class="templates-list modern-scrollbar" id="templateList">
+                                <div class="templates-list" id="templateList">
                                     <!-- Filled by JS -->
                                 </div>
                             </div>

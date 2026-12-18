@@ -4817,6 +4817,7 @@
 
                 if (!propReason) missing = "Detalle Propietario";
                 else if (!isOptional && (followUpRequired || followUpEnabled) && !date) missing = "Programar Seguimiento";
+                else if (!isOptional && (followUpRequired || followUpEnabled) && !detailLeadQuickDateIsValid(date)) missing = "Fecha al menos 1 minuto a futuro";
                 else isValid = true;
             }
 
@@ -4876,6 +4877,13 @@
 
             if (!selectedRadio) return;
             const category = selectedRadio.value;
+            // A new response must not silently inherit a previous category's date.
+            document.getElementById('resultado_gestion').value = '';
+            const followUpToggle = document.getElementById('ownerFollowUpToggle');
+            if (followUpToggle) followUpToggle.checked = false;
+            document.getElementById('fecha_global').value = '';
+            globalDatePicker?.clear();
+            dateFieldTouched = false;
             reasonSelect.innerHTML = '<option value="" selected disabled>Seleccione detalle específico...</option>';
             if (category === 'prop_otro') {
                 document.getElementById('resultado_gestion').value = 'owner_otro';
@@ -5272,6 +5280,30 @@
             validateState();
         }
 
+        function collectLegacyManagementDetails(elements, interaction) {
+            const details = {};
+            const excludeFields = ['resultado_gestion', 'interaction_type', 'notas_manuales', 'fecha_global', 'estado_actual'];
+            for (const el of elements) {
+                if (!['INPUT', 'SELECT'].includes(el.tagName) || el.type === 'hidden' || el.disabled) continue;
+                if (['checkbox', 'radio'].includes(el.type) && !el.checked) continue;
+                if (!el.value || excludeFields.includes(el.id) || excludeFields.includes(el.name)) continue;
+                if (el.id || el.name) details[el.id || el.name] = el.value;
+                // Preserve historical per-element keys, but send the stable group
+                // name expected by the server for owner and closing categories.
+                if (['owner_cat_radio', 'close_cat_radio'].includes(el.name)) details[el.name] = el.value;
+            }
+            if (interaction === 'invalid' && (details.rd_wrong_num || details.rd_disconnected)) {
+                details.close_reason = 'contacto_invalido';
+            }
+            return details;
+        }
+
+        function legacyManagementNextDate(interaction, ownerCategory, followUp, date) {
+            if (['invalid', 'descartado'].includes(interaction)) return '';
+            if (interaction === 'propietario' && (!followUp || ownerCategory === 'prop_no_autoriza')) return '';
+            return date;
+        }
+
         async function saveGestion(e) {
             e.preventDefault();
 
@@ -5341,20 +5373,9 @@
             btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin me-2"></i> Guardando...`;
             btn.disabled = true;
 
-            const detailsJSON = {};
-            const elements = document.getElementById('crmForm').elements;
-            const excludeFields = ['resultado_gestion', 'interaction_type', 'notas_manuales', 'fecha_global', 'estado_actual'];
-
-            for (let i = 0; i < elements.length; i++) {
-                const el = elements[i];
-                if ((el.tagName === 'INPUT' || el.tagName === 'SELECT') && el.type !== 'hidden') {
-                    if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
-                    if (!el.value) continue;
-                    if (!excludeFields.includes(el.id) && !excludeFields.includes(el.name)) {
-                        detailsJSON[el.id || el.name] = el.value;
-                    }
-                }
-            }
+            const detailsJSON = collectLegacyManagementDetails(
+                document.getElementById('crmForm').elements, currentInteraction
+            );
 
             const managementPayload = {
                 phone: currentPhone,
@@ -5363,7 +5384,11 @@
                 interaction_type: document.querySelector('input[name="interaction_type"]:checked')?.value,
                 notas: document.getElementById('notas_manuales').value,
                 action_label: currentActionLabel + (currentResultLabel ? " / " + currentResultLabel : ""),
-                next_action_date: document.getElementById('fecha_global').value,
+                next_action_date: legacyManagementNextDate(
+                    currentInteraction, detailsJSON.owner_cat_radio,
+                    Boolean(document.getElementById('ownerFollowUpToggle')?.checked),
+                    document.getElementById('fecha_global').value
+                ),
                 details_json: detailsJSON
             };
             // The request id identifies this user action, not its commercial payload.

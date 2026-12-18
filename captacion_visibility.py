@@ -265,6 +265,13 @@ def apply_captacion_visibility(base_query: dict | None = None) -> dict:
     return {
         "$and": [
             base,
+            # A conflicting batch broker decision is held out of the
+            # operational portfolio until the identity has been reconciled.
+            {"$nor": [{
+                "origen": "yapo",
+                "yapo_batch_classification.state": {"$in": ["CORREDOR_SEGURO", "CORREDOR_PROBABLE"]},
+                "classification.state": {"$in": ["DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO"]},
+            }]},
             {
                 "$or": [
                     {"$nor": [cohort]},

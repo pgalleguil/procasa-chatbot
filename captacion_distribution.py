@@ -145,6 +145,7 @@ ACTIVE_WORKABLE_BACKLOG_PROJECTION = {
     "gestion.estado": 1,
     "gestion.semantic_review_hold": 1,
     "gestion.exclude_from_assignment": 1,
+    "yapo_batch_classification.state": 1,
     "classification.state": 1,
     "classification.final": 1,
     "classification.final_state": 1,

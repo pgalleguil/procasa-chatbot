@@ -274,7 +274,12 @@ def build_yapo_classification_indicator(document):
     )
     comparison_label = ""
     if conflict:
-        comparison_label = f"Lote YAPO: {batch_state}"
+        if batch_state in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"} and state in {
+            "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
+        }:
+            comparison_label = "No asignable · lote Yapo indica corredor"
+        else:
+            comparison_label = f"Lote YAPO: {batch_state}"
     elif not effective_state and batch_state:
         comparison_label = "Fuente: clasificación del lote YAPO"
 
@@ -3004,6 +3009,7 @@ DISTRIBUTION_CANDIDATE_PROJECTION = {
     "email": 1, "email_contact": 1, "contact_email": 1,
     "domain": 1, "seller_domain": 1, "website": 1, "seller_website": 1,
     "structural_signals": 1, "manual_review_required": 1,
+    "yapo_batch_classification.state": 1,
     "classification.state": 1, "classification.final": 1,
     "classification.final_state": 1, "classification.canonical_final": 1,
     "classification.assignment_ready": 1, "classification.exclude_from_assignment": 1,

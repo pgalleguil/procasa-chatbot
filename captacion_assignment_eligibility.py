@@ -88,6 +88,12 @@ def _legacy_assignment_eligibility(doc: dict[str, Any]) -> tuple[bool, list[str]
     gestion = doc.get("gestion") or {}
     reasons: list[str] = []
     state = normalize_classification_state(cls.get("state") or cls.get("final_state"))
+    if str(doc.get("source_portal") or doc.get("origen") or "").strip().lower() == "yapo":
+        batch_state = normalize_classification_state((doc.get("yapo_batch_classification") or {}).get("state"))
+        if batch_state in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"} and state in {
+            "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
+        }:
+            reasons.append("yapo_batch_broker_conflict")
     hard_broker_signal = detect_hard_broker_signal(doc, extracted=doc)
     toctoc_id_type = _toctoc_id_type(doc)
     if toctoc_id_type == "2":

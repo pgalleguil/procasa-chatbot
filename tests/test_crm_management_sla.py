@@ -396,3 +396,217 @@ def test_followup_alarm_is_optional_and_explicit_date_is_preserved():
         record(db, result, next_at=local(21, 10))
         assert len(db["crm_tasks"].docs) == 1
         assert db["crm_tasks"].docs[0]["execute_at"] == local(21, 10)
+
+
+# These payloads mirror the actual detail-page serializer: historical
+# browser tabs use element IDs while new deployments include the radio name.
+def test_every_owner_detail_option_uses_canonical_result(monkeypatch):
+    import re
+    from pathlib import Path
+    from chatbot import crm_management as management
+
+    template = (Path(__file__).resolve().parents[1] / "templates" / "crm_lead_detail.html").read_text(encoding="utf-8")
+    owner_options = template.split("const ownerReasons = {", 1)[1].split("};", 1)[0]
+    expected = {
+        "prop_autoriza": {
+            "autoriza_visita": "EFFECTIVE_CONTACT",
+            "confirma_disponibilidad": "EFFECTIVE_CONTACT",
+            "autoriza_con_condiciones": "EFFECTIVE_CONTACT",
+        },
+        "prop_no_responde": {
+            "no_logra_contacto": "CALL_NO_ANSWER",
+            "no_responde_llamada": "CALL_NO_ANSWER",
+            "no_responde_whatsapp": "MESSAGE_SENT_WAITING_RESPONSE",
+            "contactar_otro_horario": "FOLLOW_UP_REQUESTED",
+        },
+        "prop_no_autoriza": {
+            "no_quiere_mostrar": "NOT_INTERESTED",
+            "no_baja_precio": "NOT_INTERESTED",
+            "condiciones_no_aceptadas": "NOT_INTERESTED",
+        },
+        "prop_tecnico": {
+            "no_regularizada": "FOLLOW_UP_REQUESTED",
+            "doc_incompleta": "FOLLOW_UP_REQUESTED",
+            "rol_incorrecto": "FOLLOW_UP_REQUESTED",
+            "problema_titulo": "FOLLOW_UP_REQUESTED",
+            "reparaciones_pendientes": "FOLLOW_UP_REQUESTED",
+        },
+        "prop_no_disponible": {
+            "propietario_retiro": "PROPERTY_UNAVAILABLE",
+            "vendio_fuera": "PROPERTY_UNAVAILABLE",
+            "no_disponible_temporal": "PROPERTY_UNAVAILABLE",
+            "no_autoriza_gestion": "PROPERTY_UNAVAILABLE",
+        },
+    }
+    actual = {cat: set(re.findall(r"val: '([^']+)'", options))
+              for cat, options in re.findall(r"'(prop_[^']+)':\s*\[(.*?)\]", owner_options, re.S)}
+    assert actual == {cat: set(options) for cat, options in expected.items()}
+    def writer(db, **kwargs):
+        return kwargs
+    monkeypatch.setattr(management, "record_management_result", writer)
+    for cat, options in expected.items():
+        for raw, result_type in options.items():
+            for legacy in (True, False):
+                for date in (None, "2099-01-01T12:00"):
+                    details = {"oc_" + cat.removeprefix("prop_"): cat, "sel_prop_detalle": raw}
+                    if not legacy:
+                        details["owner_cat_radio"] = cat
+                    record = management.record_legacy_management_result(
+                        None, lead={"_id": "test"}, actor_user_id="agent",
+                        actor_can_manage_any_cycle=False, assignment_cycle_id="cycle",
+                        data={"interaction_type": "propietario", "resultado_gestion": raw,
+                              "management_request_id": "unique", "details_json": details,
+                              "next_action_date": date},
+                    )
+                    expected_type = ("FOLLOW_UP_REQUESTED" if date and result_type in
+                                     {"PROPERTY_UNAVAILABLE", "EFFECTIVE_CONTACT"} else result_type)
+                    assert record["result_type"] == expected_type, (cat, raw, legacy, date)
+                    assert record["details_json"]["reason"] == raw
+                    assert record["details_json"]["owner_cat_radio"] == cat
+                    assert record["stage_override"] == ("CLOSED_LOST" if cat == "prop_no_autoriza" else "CONTACTED")
+                    assert record["next_follow_up_at"] == (None if cat == "prop_no_autoriza" else date)
+
+
+def test_owner_unavailable_old_browser_payload_is_saved_and_stops_sla(monkeypatch):
+    from chatbot import crm_management as management
+    db, lead, _ = fixture("COLD")
+    monkeypatch.setattr(management, "utc_now", lambda: local(20, 10))
+    payload = {
+        "resultado_gestion": "vendio_fuera", "interaction_type": "propietario",
+        "management_request_id": "old-browser",
+        "details_json": {"oc_no_disponible": "prop_no_disponible", "sel_prop_detalle": "vendio_fuera"},
+    }
+    result = management.record_legacy_management_result(
+        db, lead=lead, actor_user_id="user-1", actor_can_manage_any_cycle=False,
+        assignment_cycle_id="cycle-1", data=payload,
+    )
+    assert result["result_type"] == "PROPERTY_UNAVAILABLE"
+    assert result["new_state"] == "CONTACTED"
+    updated, cycle = refreshed(db)
+    assert updated["pipeline_stage"] == "CONTACTED"
+    assert cycle["sla_first_management_status"] == "completed"
+    assert db["crm_events"].docs[0]["result"] == "PROPERTY_UNAVAILABLE"
+    assert db["crm_events"].docs[0]["meta"]["reason"] == "vendio_fuera"
+    assert not result["next_action_date"]
+
+
+def test_closing_reason_legacy_radio_ids_and_invalid_number(monkeypatch):
+    import re
+    from pathlib import Path
+    from chatbot import crm_management as management
+
+    monkeypatch.setattr(management, "record_management_result", lambda db, **kwargs: kwargs)
+    template = (Path(__file__).resolve().parents[1] / "templates" / "crm_lead_detail.html").read_text(encoding="utf-8")
+    closing_options = template.split("const closingReasons = {", 1)[1].split("};", 1)[0]
+    for cat, options in re.findall(r"'([^']+)':\s*\[(.*?)\]", closing_options, re.S):
+        for reason in re.findall(r"val: '([^']+)'", options):
+            for legacy in (True, False):
+                details = {"cc_" + cat: cat, "close_reason": reason}
+                if not legacy:
+                    details["close_cat_radio"] = cat
+                result = management.record_legacy_management_result(
+                    None, lead={"_id": "test"}, actor_user_id="agent",
+                    actor_can_manage_any_cycle=False, assignment_cycle_id="cycle",
+                    data={"interaction_type": "descartado", "resultado_gestion": "lead_cerrado",
+                          "management_request_id": "unique", "details_json": details},
+                )
+                expected = "CLOSED_WON" if cat == "ganado" else "INVALID_NUMBER" if reason == "contacto_invalido" else "CLOSED_LOST"
+                assert result["result_type"] == expected
+                assert result["details_json"]["reason"] == reason
+    result = management.record_legacy_management_result(
+        None, lead={"_id": "test"}, actor_user_id="agent",
+        actor_can_manage_any_cycle=False, assignment_cycle_id="cycle",
+        data={"interaction_type": "invalid", "resultado_gestion": "lead_cerrado",
+              "management_request_id": "invalid", "details_json": {"rd_wrong_num": "on"}},
+    )
+    assert result["result_type"] == "INVALID_NUMBER"
+
+
+def test_owner_category_mismatch_or_missing_detail_is_not_saved(monkeypatch):
+    import pytest
+    from chatbot import crm_management as management
+    def writer(db, **kwargs):
+        pytest.fail("invalid response reached canonical writer")
+    monkeypatch.setattr(management, "record_management_result", writer)
+    for details, raw in [
+        ({"oc_autoriza": "prop_autoriza", "sel_prop_detalle": "vendio_fuera"}, "vendio_fuera"),
+        ({"owner_cat_radio": "prop_autoriza", "oc_no_disponible": "prop_no_disponible"}, "vendio_fuera"),
+        ({"owner_cat_radio": "prop_otro", "owner_other_detail": " "}, "owner_otro"),
+        ({"owner_cat_radio": "prop_no_disponible", "sel_prop_detalle": "propietario_retiro"}, "vendio_fuera"),
+    ]:
+        with pytest.raises(ValueError):
+            management.record_legacy_management_result(
+                None, lead={"_id": "test"}, actor_user_id="agent",
+                actor_can_manage_any_cycle=False, assignment_cycle_id="cycle",
+                data={"interaction_type": "propietario", "resultado_gestion": raw,
+                      "management_request_id": "invalid", "details_json": details},
+            )
+
+
+def test_detail_serializer_emits_stable_groups_and_excludes_hidden_followup():
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("Node.js unavailable for browser serializer regression")
+    template = (Path(__file__).resolve().parents[1] / "templates" / "crm_lead_detail.html").read_text(encoding="utf-8")
+    source = "function collectLegacyManagementDetails(" + template.split(
+        "function collectLegacyManagementDetails(", 1
+    )[1].split("async function saveGestion", 1)[0]
+    js = source + """
+const assert = require('node:assert/strict');
+const owner = collectLegacyManagementDetails([
+    {tagName:'INPUT', type:'radio', id:'oc_no_disponible', name:'owner_cat_radio', value:'prop_no_disponible', checked:true},
+    {tagName:'INPUT', type:'radio', id:'oc_autoriza', name:'owner_cat_radio', value:'prop_autoriza', checked:false},
+    {tagName:'SELECT', type:'select-one', id:'sel_prop_detalle', value:'vendio_fuera'},
+    {tagName:'SELECT', type:'select-one', id:'close_reason', value:'otra_propiedad', disabled:true}
+], 'propietario');
+assert.equal(owner.owner_cat_radio, 'prop_no_disponible');
+assert.equal(owner.oc_no_disponible, 'prop_no_disponible');
+assert.equal(owner.sel_prop_detalle, 'vendio_fuera');
+assert.equal(owner.close_reason, undefined);
+const close = collectLegacyManagementDetails([
+    {tagName:'INPUT', type:'radio', id:'cc_producto', name:'close_cat_radio', value:'producto', checked:true},
+    {tagName:'SELECT', type:'select-one', id:'close_reason', value:'prop_no_disponible'}
+], 'descartado');
+assert.equal(close.close_cat_radio, 'producto');
+assert.equal(close.close_reason, 'prop_no_disponible');
+const invalid = collectLegacyManagementDetails([
+    {tagName:'INPUT', type:'radio', id:'rd_wrong_num', value:'on', checked:true}
+], 'invalid');
+assert.equal(invalid.close_reason, 'contacto_invalido');
+const date = '2099-01-01T12:00';
+assert.equal(legacyManagementNextDate('propietario', 'prop_no_disponible', false, date), '');
+assert.equal(legacyManagementNextDate('propietario', 'prop_no_disponible', true, date), date);
+assert.equal(legacyManagementNextDate('propietario', 'prop_no_autoriza', true, date), '');
+assert.equal(legacyManagementNextDate('descartado', '', false, date), '');
+"""
+    proc = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_owner_other_and_scheduled_unavailable_write_followup_once(monkeypatch):
+    from chatbot import crm_management as management
+    monkeypatch.setattr(management, "utc_now", lambda: local(20, 10))
+    for raw, details, date, expected in [
+        ("owner_otro", {"oc_otro": "prop_otro", "owner_other_detail": "Solicita conversar mañana"}, None, "OTHER_EXPLICIT"),
+        ("owner_otro", {"oc_otro": "prop_otro", "owner_other_detail": "Solicita conversar mañana"}, local(21, 10), "FOLLOW_UP_REQUESTED"),
+        ("vendio_fuera", {"oc_no_disponible": "prop_no_disponible", "sel_prop_detalle": "vendio_fuera"}, local(21, 10), "FOLLOW_UP_REQUESTED"),
+        ("no_responde_whatsapp", {"oc_no_responde": "prop_no_responde", "sel_prop_detalle": "no_responde_whatsapp"}, local(21, 10), "MESSAGE_SENT_WAITING_RESPONSE"),
+    ]:
+        db, lead, _ = fixture("COLD")
+        data = {"resultado_gestion": raw, "interaction_type": "propietario",
+                "management_request_id": "owner-retry", "next_action_date": date, "details_json": details}
+        for _ in range(2):
+            result = management.record_legacy_management_result(
+                db, lead=lead, actor_user_id="user-1", actor_can_manage_any_cycle=False,
+                assignment_cycle_id="cycle-1", data=data,
+            )
+            assert result["result_type"] == expected
+            assert result["new_state"] == "CONTACTED"
+        assert len(db["crm_events"].docs) == 1
+        assert db["crm_events"].docs[0]["type"] == "CONTACT_RESULT"
+        assert len(db["crm_management_results"].docs) == 1
+        assert len(db["crm_tasks"].docs) == int(date is not None)
+        assert refreshed(db)[1]["sla_first_management_status"] == "completed"

@@ -363,8 +363,12 @@ def record_management_result(db, *, lead_id, assignment_cycle_id, actor_user_id,
         )
     except KeyError:  # lightweight legacy test adapters may omit this collection
         pass
-    event_type = {"MESSAGE_SENT_WAITING_RESPONSE": "SEND_WA_LEAD", "EMAIL_SENT": "SEND_EMAIL_LEAD",
-                  "CALL_NO_ANSWER": "CALL_COMPLETED_LEAD"}.get(result_type, "CONTACT_RESULT")
+    # A response from the property owner is not an outbound message/call
+    # to the lead. Preserve its canonical result without mislabeling the event.
+    event_type = "CONTACT_RESULT" if details.get("interaction_type") == "propietario" else {
+        "MESSAGE_SENT_WAITING_RESPONSE": "SEND_WA_LEAD", "EMAIL_SENT": "SEND_EMAIL_LEAD",
+        "CALL_NO_ANSWER": "CALL_COMPLETED_LEAD",
+    }.get(result_type, "CONTACT_RESULT")
     lead_for_event = db["leads"].find_one({"_id": lead_id}) or {}
     event = {"_id": f"crm_event:{idempotency_key}", "lead_id": lead_id,
              "phone": lead_for_event.get("phone"),
@@ -400,6 +404,89 @@ def _legacy_idempotency_key(*, data):
     return str(supplied).strip()
 
 
+
+# Owner outcomes have their own meaning; do not use historical lead-closure
+# aliases for a response from the owner. Keep these codes aligned with ownerReasons.
+_OWNER_DETAIL_RESULTS = {
+    "prop_autoriza": {
+        "autoriza_visita": "EFFECTIVE_CONTACT",
+        "confirma_disponibilidad": "EFFECTIVE_CONTACT",
+        "autoriza_con_condiciones": "EFFECTIVE_CONTACT",
+    },
+    "prop_no_responde": {
+        "no_logra_contacto": "CALL_NO_ANSWER",
+        "no_responde_llamada": "CALL_NO_ANSWER",
+        "no_responde_whatsapp": "MESSAGE_SENT_WAITING_RESPONSE",
+        "contactar_otro_horario": "FOLLOW_UP_REQUESTED",
+    },
+    "prop_no_autoriza": {
+        "no_quiere_mostrar": "NOT_INTERESTED",
+        "no_baja_precio": "NOT_INTERESTED",
+        "condiciones_no_aceptadas": "NOT_INTERESTED",
+    },
+    "prop_tecnico": {
+        "no_regularizada": "FOLLOW_UP_REQUESTED",
+        "doc_incompleta": "FOLLOW_UP_REQUESTED",
+        "rol_incorrecto": "FOLLOW_UP_REQUESTED",
+        "problema_titulo": "FOLLOW_UP_REQUESTED",
+        "reparaciones_pendientes": "FOLLOW_UP_REQUESTED",
+    },
+    "prop_no_disponible": {
+        "propietario_retiro": "PROPERTY_UNAVAILABLE",
+        "vendio_fuera": "PROPERTY_UNAVAILABLE",
+        "no_disponible_temporal": "PROPERTY_UNAVAILABLE",
+        "no_autoriza_gestion": "PROPERTY_UNAVAILABLE",
+    },
+    "prop_otro": {"owner_otro": "OTHER_EXPLICIT"},
+}
+_CLOSE_CATEGORIES = {"ganado", "precio", "producto", "cliente", "competencia", "tecnico"}
+
+
+def _legacy_radio_category(details, group, options, prefix):
+    """Accept the named field and the id-keyed payload from already-open pages."""
+    candidates = set()
+    named = str(details.get(group) or "").strip().lower()
+    if named:
+        candidates.add(named)
+    for category in options:
+        element_id = prefix + (category.removeprefix("prop_") if prefix == "oc_" else category)
+        if str(details.get(element_id) or "").strip().lower() == category:
+            candidates.add(category)
+    if len(candidates) > 1 or candidates - set(options):
+        raise ValueError("Selecciona una sola categoría de respuesta válida")
+    return next(iter(candidates), "")
+
+
+def _legacy_owner_response(details, raw_result, interaction, next_date):
+    """Resolve every visible owner option before applying lead-level aliases."""
+    category = _legacy_radio_category(details, "owner_cat_radio", _OWNER_DETAIL_RESULTS, "oc_")
+    if interaction != "propietario" and not category and raw_result != "owner_otro":
+        return None
+    # Older clients may have sent only the selected detail, not the radio name.
+    if not category:
+        category = next((key for key, values in _OWNER_DETAIL_RESULTS.items() if raw_result in values), "")
+    if not category or raw_result not in _OWNER_DETAIL_RESULTS[category]:
+        raise ValueError("Selecciona un motivo válido para la respuesta del propietario")
+    detail = str(details.get("sel_prop_detalle") or "").strip().lower()
+    if category != "prop_otro" and detail and detail != raw_result:
+        raise ValueError("El motivo no coincide con la respuesta del propietario")
+    result_type = _OWNER_DETAIL_RESULTS[category][raw_result]
+    details = {**details, "owner_cat_radio": category}
+    if category == "prop_otro":
+        owner_detail = str(details.get("owner_other_detail") or "").strip()
+        if not owner_detail:
+            raise ValueError("Describe brevemente la respuesta del propietario")
+        details["outcome"] = owner_detail
+    else:
+        details.update({"sel_prop_detalle": raw_result, "reason": raw_result})
+    if category == "prop_no_autoriza":
+        # This is the explicitly terminal owner option; never schedule a hidden date.
+        next_date = None
+    elif next_date and result_type in {"PROPERTY_UNAVAILABLE", "OTHER_EXPLICIT", "EFFECTIVE_CONTACT"}:
+        result_type = "FOLLOW_UP_REQUESTED"
+    return result_type, details, next_date
+
+
 def record_legacy_management_result(db, *, lead, actor_user_id, actor_can_manage_any_cycle,
                                     assignment_cycle_id, data) -> dict:
     """Adapt the existing detail payload into the one canonical result service."""
@@ -414,7 +501,15 @@ def record_legacy_management_result(db, *, lead, actor_user_id, actor_can_manage
     details = data.get("details_json") if isinstance(data.get("details_json"), dict) else {}
     stage_override = None
     legacy_stage = None
-    if raw_normalized in {"intento_fallido", "no_respondio", "ocupado"}:
+    interaction = str(data.get("interaction_type") or "").strip().lower()
+    owner_response = _legacy_owner_response(details, raw_normalized, interaction, next_date)
+    if owner_response is not None:
+        result_type, details, next_date = owner_response
+        if result_type == "NOT_INTERESTED":
+            stage_override, legacy_stage = PipelineStage.CLOSED_LOST.value, "cerrado"
+        else:
+            stage_override, legacy_stage = PipelineStage.CONTACTED.value, "gestion"
+    elif raw_normalized in {"intento_fallido", "no_respondio", "ocupado"}:
         result_type = "CALL_NO_ANSWER"
         stage_override, legacy_stage = PipelineStage.NEW.value, "new"
     elif raw_normalized == "visita_agendada":
@@ -423,8 +518,18 @@ def record_legacy_management_result(db, *, lead, actor_user_id, actor_can_manage
     elif raw_normalized in {"requiere_seguimiento", "lead_pausado"}:
         stage_override, legacy_stage = PipelineStage.CONTACTED.value, "gestion"
     elif raw_normalized == "lead_cerrado":
-        close_category = str(details.get("close_cat_radio") or "").strip().lower()
+        close_category = _legacy_radio_category(details, "close_cat_radio", _CLOSE_CATEGORIES, "cc_")
         close_reason = str(details.get("close_reason") or "").strip().lower()
+        if interaction == "invalid" and not close_reason and (
+            details.get("rd_wrong_num") or details.get("rd_disconnected")
+        ):
+            close_reason = "contacto_invalido"
+        if not close_reason:
+            raise ValueError("Selecciona el motivo de cierre")
+        details = {**details, "close_reason": close_reason, "reason": close_reason}
+        next_date = None
+        if close_category:
+            details["close_cat_radio"] = close_category
         if close_category == "ganado":
             result_type = "CLOSED_WON"
         elif close_reason == "contacto_invalido":
@@ -435,22 +540,6 @@ def record_legacy_management_result(db, *, lead, actor_user_id, actor_can_manage
             raise ValueError("close category is required for lead_cerrado")
         close_stage = PipelineStage.CLOSED_WON if result_type == "CLOSED_WON" else PipelineStage.CLOSED_LOST
         stage_override, legacy_stage = close_stage.value, "cerrado"
-    elif raw_normalized == "owner_otro":
-        owner_detail = str(details.get("owner_other_detail") or "").strip()
-        if not owner_detail:
-            raise ValueError("owner other detail is required")
-        details = {**details, "outcome": owner_detail}
-        result_type = "EFFECTIVE_CONTACT" if next_date else "OTHER_EXPLICIT"
-        stage_override, legacy_stage = PipelineStage.CONTACTED.value, "gestion"
-    # En la interfaz del propietario, los problemas técnico-legales piden
-    # fecha de seguimiento. Deben conservar esa semántica y crear una tarea,
-    # no terminar como un cierre sin recordatorio.
-    elif str(details.get("owner_cat_radio") or "").strip().lower() == "prop_no_disponible":
-        # La propiedad puede no estar disponible, pero el lead sigue abierto
-        # para recomendar alternativas. Si se agenda seguimiento, convertirlo
-        # en una tarea pendiente en vez de tratarlo como cierre perdido.
-        result_type = "FOLLOW_UP_REQUESTED" if next_date else "PROPERTY_UNAVAILABLE"
-        stage_override, legacy_stage = PipelineStage.CONTACTED.value, "gestion"
     elif raw_normalized in {
         "no_regularizada", "doc_incompleta", "rol_incorrecto",
         "problema_titulo", "reparaciones_pendientes",

@@ -6,6 +6,7 @@ messages, other webhook types and executive sessions never enter this path.
 import re
 import hmac
 from urllib.parse import quote
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -14,6 +15,8 @@ from chatbot.phone_utils import has_real_phone, normalize_phone_strict
 HELD_COLLECTION = "chatbot_office_lid_review"
 JOB_COLLECTION = "chatbot_inbound_jobs"
 MAX_FRESH_SECONDS = 300
+# Slow provider lookups cannot occupy the shared web or worker pools.
+OFFICE_LID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="office_lid")
 _LID = re.compile(r"^[0-9]{8,25}@lid$")
 _PN = re.compile(r"^\+?([0-9]{8,15})(?:@s\.whatsapp\.net)?$")
 
@@ -41,7 +44,7 @@ def office_session_verified(*, signature_enabled, session_id, token):
     """The caller must already have validated the webhook signature."""
     return bool(signature_enabled and isinstance(token, str) and token
                 and isinstance(session_id, str)
-                and hmac.compare_digest(session_id, token))
+                and hmac.compare_digest(session_id.encode("utf-8"), token.encode("utf-8")))
 
 
 def resolve_phone(lid, token):

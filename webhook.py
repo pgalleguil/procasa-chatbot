@@ -4434,6 +4434,42 @@ async def webhook(
     
     phone = str(phone or "").strip()
 
+    # Recover only authenticated office inbound LID peers. No other channel or
+    # normal PN message changes; held events never enter the sending pipeline.
+    if not phone and not from_me:
+        from chatbot.office_lid_inbound import (
+            candidate_lid, office_session_verified, prepare_inbound,
+        )
+        lid = candidate_lid(event=event_name, key=key, msg=msg_obj, phone=phone)
+        if lid and office_session_verified(
+            signature_enabled=bool(Config.WASENDER_WEBHOOK_SECRET),
+            session_id=data.get("sessionId"), token=Config.WASENDER_TOKEN,
+        ):
+            from chatbot.storage import get_db as _lid_db
+            lid_text = (
+                msg_obj.get("messageBody") or
+                msg_obj.get("message", {}).get("conversation") or
+                msg_obj.get("message", {}).get("extendedTextMessage", {}).get("text", "") or ""
+            ).strip()
+            try:
+                lid_status, resolved_phone = await loop.run_in_executor(
+                    _WEB_THREAD_POOL,
+                    lambda: prepare_inbound(
+                        _lid_db(), lid=lid, token=Config.WASENDER_TOKEN,
+                        provider_id=provider_message_id, provider_at=provider_message_at,
+                        received_at=webhook_received_at, text=lid_text,
+                    ),
+                )
+            except Exception:
+                logger.error("[OFFICE_WA] lid intake persistence unavailable")
+                raise HTTPException(status_code=503, detail="Office inbound persistence unavailable")
+            logger.info("[OFFICE_WA] lid intake disposition=%s", lid_status)
+            if lid_status == "missing_provider_id":
+                raise HTTPException(status_code=422, detail="Inbound provider message id required")
+            if lid_status != "resolved" or not resolved_phone:
+                return JSONResponse({"status": "office_lid_" + lid_status}, status_code=200)
+            phone = resolved_phone
+
     # --- FILTRO DE EJECUTIVOS (Solicitado por usuario) ---
     # Si quien escribe es un ejecutivo (excepto Pablo Galleguillos), 
     # forzamos from_me=True para que el bot no responda.

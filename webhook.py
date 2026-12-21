@@ -4438,7 +4438,7 @@ async def webhook(
     # normal PN message changes; held events never enter the sending pipeline.
     if not phone and not from_me:
         from chatbot.office_lid_inbound import (
-            candidate_lid, office_session_verified, prepare_inbound,
+            candidate_lid, office_session_verified, prepare_inbound, OFFICE_LID_EXECUTOR,
         )
         lid = candidate_lid(event=event_name, key=key, msg=msg_obj, phone=phone)
         if lid and office_session_verified(
@@ -4453,7 +4453,7 @@ async def webhook(
             ).strip()
             try:
                 lid_status, resolved_phone = await loop.run_in_executor(
-                    _WEB_THREAD_POOL,
+                    OFFICE_LID_EXECUTOR,
                     lambda: prepare_inbound(
                         _lid_db(), lid=lid, token=Config.WASENDER_TOKEN,
                         provider_id=provider_message_id, provider_at=provider_message_at,
@@ -4463,7 +4463,10 @@ async def webhook(
             except Exception:
                 logger.error("[OFFICE_WA] lid intake persistence unavailable")
                 raise HTTPException(status_code=503, detail="Office inbound persistence unavailable")
-            logger.info("[OFFICE_WA] lid intake disposition=%s", lid_status)
+            if lid_status == "held":
+                logger.warning("[OFFICE_WA] lid inbound held for review")
+            else:
+                logger.info("[OFFICE_WA] lid intake disposition=%s", lid_status)
             if lid_status == "missing_provider_id":
                 raise HTTPException(status_code=422, detail="Inbound provider message id required")
             if lid_status != "resolved" or not resolved_phone:

@@ -200,6 +200,8 @@ jobs:
           - suite: Captación and phone learning
             tests: >-
               tests/test_captacion_management.py
+              tests/test_captacion_open_limit.py
+              tests/test_captacion_update_e2e.py
               tests/test_captacion_redistribution.py
               tests/test_captacion_goals.py
               tests/test_phone_learning.py

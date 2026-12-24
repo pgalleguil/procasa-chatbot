@@ -22,7 +22,8 @@ def test_parallel_reopen_and_valid_action():
     db.ads.update_one({"_id":pid},{"$set":{"gestion.notas":["nota"],"gestion.estado":"En gestión","telefono":"123"}})
     assert opened(db,db.ads,"a")["count"]==3
     db.captacion_management_events.insert_one(dict(property_id=pid,actor_user_id="a",assignment_cycle_id="cycle",
-        event_type="management_confirmed",event_id="evt",credited=True,channel="whatsapp"))
+        event_type="management_confirmed",event_id="captacion_wa:evt",source_event_id="captacion_wa:evt",
+        credited=True,channel="whatsapp",result="message_sent"))
     assert opened(db,db.ads,"a")["count"]==2
 
 
@@ -86,5 +87,11 @@ def test_manual_progress_is_pending_until_verified_send():
     assert opened(db, db.ads, "a", "1")["count"] == 1
     db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed", channel="wa", result="failed"))
     assert opened(db, db.ads, "a", "1")["count"] == 1
-    db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed", channel="wa", result="message_sent"))
+    # Simulate the pre-existing manual confirmation route and a legacy event.
+    db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed",
+        channel="wa", result="message_sent", event_id="manual", source_event_id="manual"))
+    assert opened(db, db.ads, "a")["count"] == 1
+    db.captacion_management_events.insert_one(dict(base, event_type="management_confirmed",
+        channel="wa", result="message_sent", event_id="captacion_wa:accepted",
+        source_event_id="captacion_wa:accepted", commercially_valid=True, credited=False))
     assert opened(db, db.ads, "a")["count"] == 0

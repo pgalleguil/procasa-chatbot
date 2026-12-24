@@ -25,9 +25,9 @@ def _rows(actor, day, count, prefix="p"):
 
 
 def test_only_meaningful_manual_decisions_are_valid():
-    assert evaluate_manual_decision(status="Contacto exitoso", previous_status="Por contactar")["eligible"]
-    assert evaluate_manual_decision(status="En gestion", previous_status="Por contactar", notes="Llamar manana")["eligible"]
-    assert evaluate_manual_decision(status="Por contactar", previous_status="Disponible")["eligible"]
+    assert not evaluate_manual_decision(status="Contacto exitoso", previous_status="Por contactar")["eligible"]
+    assert not evaluate_manual_decision(status="En gestion", previous_status="Por contactar", notes="Llamar manana")["eligible"]
+    assert not evaluate_manual_decision(status="Por contactar", previous_status="Disponible")["eligible"]
     assert not evaluate_manual_decision(status="Por contactar", previous_status="Por contactar")["eligible"]
     assert not evaluate_manual_decision(status="Disponible", previous_status="Por contactar")["eligible"]
     assert not evaluate_manual_decision(status="Captado", previous_status="Por contactar", is_automatic=True)["eligible"]

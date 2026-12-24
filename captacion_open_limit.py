@@ -73,7 +73,8 @@ def opened(db, properties, actor, requested=None, *, snapshot=None):
                 "event_type": {"$in": ["management_confirmed", "capture_confirmed", "known_broker_auto_match"]},
                 "$or": [{"credited": True}, {"commercially_valid": True},
                         {"event_type": "management_confirmed", "channel": "wa", "result": "message_sent"}]},
-                {"property_id": 1, "assignment_cycle_id": 1, "event_id": 1, "event_type": 1, "channel": 1, "result": 1}))
+                {"property_id": 1, "assignment_cycle_id": 1, "event_id": 1, "event_type": 1, "channel": 1, "result": 1,
+                 "source_event_id": 1, "legacy_inferred": 1}))
             reversed_ids = {r["original_event_id"] for r in db["captacion_management_events"].find(
                 {"event_type": "management_reversed", "original_event_id": {"$in": [e["event_id"] for e in events if e.get("event_id")]}},
                 {"original_event_id": 1})} if events else set()
@@ -81,7 +82,16 @@ def opened(db, properties, actor, requested=None, *, snapshot=None):
                 if event.get("event_type") == "management_confirmed":
                     if str(event.get("channel") or "").lower() not in ("wa", "whatsapp"):
                         continue
-                    if event.get("result") not in (None, "message_sent"):
+                    # Only the server-generated provider acknowledgement can
+                    # free a slot. Older manually confirmed WA attempts have
+                    # an arbitrary source_event_id and are not send evidence.
+                    source = event.get("source_event_id")
+                    if (event.get("result") != "message_sent"
+                            or not isinstance(source, str)
+                            or not source.startswith("captacion_wa:")
+                            or len(source) <= len("captacion_wa:")
+                            or event.get("event_id") != source
+                            or event.get("legacy_inferred")):
                         continue
                 pid = str(event["property_id"])
                 if (pid in pending and event.get("event_id") not in reversed_ids and

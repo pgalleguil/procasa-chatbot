@@ -556,3 +556,19 @@ class TestFacetCount:
     def test_row_is_none(self):
         counts = {"available": [None]}
         assert self._fc(counts, "available") == 0
+
+
+def test_saving_note_for_nuevo_is_not_a_contact_management(_patch_env):
+    """The detail normalizes NUEVO to Por contactar; saving a note is not a send."""
+    db = _patch_env
+    prop = _property_doc(estado="NUEVO")
+    db["propiedades_captacion"].insert_one(prop)
+    db["captacion_management_events"] = _FakeCollection()
+    assert update_captacion_status(
+        str(prop["_id"]), "Por contactar", notes="Información enviada por WhatsApp",
+        user_name="Ana", user_doc=_user_doc(),
+    )
+    saved = db["propiedades_captacion"].find_one({"_id": prop["_id"]})["gestion"]
+    assert saved["notas"][0]["content"] == "Información enviada por WhatsApp"
+    assert not db["captacion_management_events"]._docs
+    assert not saved.get("first_valid_action_at")

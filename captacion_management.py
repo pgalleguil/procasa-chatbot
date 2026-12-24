@@ -131,6 +131,13 @@ MANUAL_DECISION_RULES = {
     "no interesado": {"result": "not_interested"},
 }
 
+# Preparar una ficha o declarar un contacto no demuestra un envío.
+# Las decisiones de contacto no se acreditan a través de una nota/estado.
+MANUAL_UNVERIFIED_CONTACT_STATES = frozenset({
+    "por contactar", "en gestion", "contacto exitoso", "sin respuesta",
+    "telefono invalido", "reunion agendada",
+})
+
 _INDEXES_READY = False
 
 
@@ -345,6 +352,8 @@ def evaluate_manual_decision(*, status, previous_status=None, notes=None, outcom
         return {"eligible": False, "reason": "automatic_change", "status": normalized_status}
     if not rule:
         return {"eligible": False, "reason": "status_not_creditable", "status": normalized_status}
+    if normalized_status in MANUAL_UNVERIFIED_CONTACT_STATES:
+        return {"eligible": False, "reason": "verified_contact_required", "status": normalized_status}
     if rule.get("requires_transition") and not changed:
         return {"eligible": False, "reason": "real_transition_required", "status": normalized_status}
         return {"eligible": False, "reason": "real_transition_required", "status": normalized_status}
@@ -791,6 +800,12 @@ def confirm_management_attempt(db, *, attempt_id, actor_user: dict, result, note
             {"$set": {"status": "cancelled", "result": result_value, "notes": str(notes or ""), "resolved_at": occurred_at.astimezone(timezone.utc)}},
         )
         return {"status": "cancelled", "credited": False, "contact_effective": False}
+
+    # A legacy client can still log an intent or cancel it, but it cannot
+    # self-certify WhatsApp delivery or close a captacion via that channel.
+    # Only the integrated provider workflow writes captacion_wa: events.
+    if str(attempt.get("channel") or "").strip().lower() in {"wa", "whatsapp"}:
+        raise ValueError("Envía el WhatsApp desde el CRM; no se admite confirmación manual.")
 
     local = localize(occurred_at, DEFAULT_TIMEZONE)
     dedup_key = management_dedup_key(attempt["property_id"], actor_user_id, occurred_at)

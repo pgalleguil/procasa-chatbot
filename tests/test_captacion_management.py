@@ -86,8 +86,8 @@ def test_valid_confirmation_credits_once_per_property_user_and_day():
     assert result["credited"] is True
     assert len(db[management.LEDGER_COLLECTION].rows) == 1
 
-    second = management.start_management_attempt(db, property_doc=_property(), actor_user=_user(), action="message", channel="wa", now=now)
-    duplicate = management.confirm_management_attempt(db, attempt_id=second["attempt_id"], actor_user=_user(), result="message_sent", now=now)
+    second = management.start_management_attempt(db, property_doc=_property(), actor_user=_user(), action="call", channel="tel", now=now)
+    duplicate = management.confirm_management_attempt(db, attempt_id=second["attempt_id"], actor_user=_user(), result="contacted", now=now)
     assert duplicate["credited"] is False
     assert len(db[management.LEDGER_COLLECTION].rows) == 2
     assert sum(bool(row.get("credited")) for row in db[management.LEDGER_COLLECTION].rows) == 1
@@ -156,15 +156,22 @@ def test_manual_commercial_conclusion_with_reason_credits(status, result):
     assert db[management.LEDGER_COLLECTION].rows[0]["result"] == result
 
 
-def test_in_progress_transition_credits_without_requiring_a_comment():
-    decision = management.evaluate_manual_decision(
-        status="En gestion", previous_status="Por contactar", notes=""
+@pytest.mark.parametrize("channel", ["wa", "whatsapp"])
+def test_external_whatsapp_cannot_be_manually_confirmed(channel):
+    db = _Db()
+    attempt = management.start_management_attempt(
+        db, property_doc=_property(), actor_user=_user(), action="message", channel=channel
     )
-    assert decision["eligible"] is True
-    assert decision["result"] == "in_progress"
-    assert not management.evaluate_manual_decision(
-        status="En gestion", previous_status="En gestion", notes=""
-    )["eligible"]
+    with pytest.raises(ValueError, match="desde el CRM"):
+        management.confirm_management_attempt(
+            db, attempt_id=attempt["attempt_id"], actor_user=_user(),
+            result="message_sent", commercial_result="broker_identified",
+        )
+    assert db[management.LEDGER_COLLECTION].rows == []
+    cancelled = management.confirm_management_attempt(
+        db, attempt_id=attempt["attempt_id"], actor_user=_user(), result="cancel",
+    )
+    assert not cancelled["credited"]
 
 
 def test_capture_is_a_managed_property():
@@ -212,121 +219,37 @@ def test_non_commercial_and_automatic_changes_never_credit():
     )["eligible"]
 
 
-def test_manual_ready_to_contact_transition_credits_without_contact_metrics():
+@pytest.mark.parametrize("status", [
+    "Por contactar", "En gestión", "Contacto exitoso", "Sin respuesta",
+    "Teléfono inválido", "Reunión agendada",
+])
+def test_manual_contact_status_never_credits_without_provider_evidence(status):
     db = _Db()
     prop = _property()
     prop["gestion"]["assignment_cycle_id"] = "cycle-1"
-    saved = management.record_manual_management_decision(
-        db,
-        property_doc=prop,
-        actor_user=_user(),
-        status="Por contactar",
-        previous_status="NUEVO",
-        now=datetime(2026, 7, 20, 12, tzinfo=timezone.utc),
-    )
-    assert saved["credited"] is True
-    event = db[management.LEDGER_COLLECTION].rows[0]
-    assert event["result"] == "ready_to_contact"
-    assert event["contact_attempt"] is False
-    assert event["contact_effective"] is False
-    assert event["event_type"] == "manual_decision_confirmed"
-    assert management.summarize_management_metrics([event]) == {
-        "managed_properties": 1,
-        "contact_attempts": 0,
-        "effective_contacts": 0,
-        "captures": 0,
-    }
+    for previous in ("NUEVO", "Por contactar", status):
+        saved = management.record_manual_management_decision(
+            db, property_doc=prop, actor_user=_user(), status=status,
+            previous_status=previous, notes="Información enviada por WhatsApp",
+            outcome="message_sent",
+        )
+        assert saved == {
+            "status": "not_credited", "credited": False,
+            "reason": "verified_contact_required",
+        }
+    assert db[management.LEDGER_COLLECTION].rows == []
 
 
-def test_automatic_or_unchanged_ready_to_contact_never_credits():
-    assert not management.evaluate_manual_decision(
-        status="Por contactar", previous_status="NUEVO", is_automatic=True
-    )["eligible"]
-    unchanged = management.evaluate_manual_decision(
-        status="Por contactar", previous_status="Por contactar"
-    )
-    assert unchanged == {
-        "eligible": False,
-        "reason": "real_transition_required",
-        "status": "por contactar",
-    }
-
-
-def test_ready_to_contact_credits_only_once_per_assignment_cycle():
-    db = _Db()
-    prop = _property()
-    prop["gestion"]["assignment_cycle_id"] = "cycle-1"
-    first = management.record_manual_management_decision(
-        db, property_doc=prop, actor_user=_user(), status="Por contactar", previous_status="NUEVO",
-        now=datetime(2026, 7, 20, 12, tzinfo=timezone.utc),
-    )
-    repeated = management.record_manual_management_decision(
-        db, property_doc=prop, actor_user=_user(), status="Por contactar", previous_status="Descartado",
-        now=datetime(2026, 7, 21, 12, tzinfo=timezone.utc),
-    )
-    assert first["credited"] is True
-    assert repeated == {
-        "status": "not_credited",
-        "credited": False,
-        "reason": "assignment_cycle_decision_already_recorded",
-    }
-    assert len(db[management.LEDGER_COLLECTION].rows) == 2
-    assert sum(bool(row.get("credited")) for row in db[management.LEDGER_COLLECTION].rows) == 1
-
-
-def test_new_assignment_cycle_allows_a_new_ready_to_contact_decision():
-    db = _Db()
-    first_prop = _property()
-    first_prop["gestion"]["assignment_cycle_id"] = "cycle-1"
-    second_prop = _property()
-    second_prop["gestion"]["assignment_cycle_id"] = "cycle-2"
-    first = management.record_manual_management_decision(
-        db, property_doc=first_prop, actor_user=_user(), status="Por contactar", previous_status="NUEVO",
-        now=datetime(2026, 7, 20, 12, tzinfo=timezone.utc),
-    )
-    second = management.record_manual_management_decision(
-        db, property_doc=second_prop, actor_user=_user(), status="Por contactar", previous_status="NUEVO",
-        now=datetime(2026, 7, 21, 12, tzinfo=timezone.utc),
-    )
-    assert first["credited"] is True
-    assert second["credited"] is True
-    assert {row["assignment_cycle_id"] for row in db[management.LEDGER_COLLECTION].rows} == {"cycle-1", "cycle-2"}
-
-
-def test_second_action_same_day_does_not_duplicate_ready_to_contact_credit():
-    db = _Db()
-    prop = _property()
-    prop["gestion"]["assignment_cycle_id"] = "cycle-1"
-    now = datetime(2026, 7, 20, 12, tzinfo=timezone.utc)
-    first = management.record_manual_management_decision(
-        db, property_doc=prop, actor_user=_user(), status="Por contactar", previous_status="NUEVO", now=now,
-    )
-    second = management.record_manual_management_decision(
-        db, property_doc=prop, actor_user=_user(), status="Contacto exitoso",
-        previous_status="Por contactar", now=now,
-    )
-    assert first["credited"] is True
-    assert second["credited"] is False
-    assert len(db[management.LEDGER_COLLECTION].rows) == 2
-    assert sum(bool(row.get("credited")) for row in db[management.LEDGER_COLLECTION].rows) == 1
-    assert management.summarize_management_metrics(db[management.LEDGER_COLLECTION].rows) == {
-        "managed_properties": 1,
-        "contact_attempts": 1,
-        "effective_contacts": 1,
-        "captures": 0,
-    }
-
-
-def test_manual_decisions_keep_one_credit_per_property_user_and_day():
+def test_legitimate_manual_closures_still_deduplicate():
     db = _Db()
     now = datetime(2026, 7, 20, 12, tzinfo=timezone.utc)
     first = management.record_manual_management_decision(
-        db, property_doc=_property(), actor_user=_user(), status="Contacto exitoso",
-        previous_status="Por contactar", now=now,
+        db, property_doc=_property(), actor_user=_user(), status="Corredor",
+        previous_status="NUEVO", now=now,
     )
     second = management.record_manual_management_decision(
         db, property_doc=_property(), actor_user=_user(), status="Descartado",
-        previous_status="Contacto exitoso", notes="Propietario no continuarÃ¡", now=now,
+        previous_status="Corredor", notes="Motivo comercial", now=now,
     )
     assert first["credited"] is True
     assert second["credited"] is False

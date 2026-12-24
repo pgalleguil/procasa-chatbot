@@ -265,3 +265,34 @@ def test_captacion_history_replaces_market_and_is_visible_without_modal():
     assert template.index('id="captacionWaPanel"') < template.index('id="commModal"')
     assert "text.textContent = item.content" in template
     assert "Inteligencia de Demanda" in template
+
+
+@pytest.mark.parametrize("echo_source", [None, "signed_webhook"])
+def test_api_receipt_and_signed_echo_display_once(echo_source):
+    stamp = datetime(2026, 12, 23, 20, 23, 46, 118000, tzinfo=timezone.utc)
+    scope = {"thread_id": "thread", "property_id": ObjectId(),
+             "executive_id": "owner", "assignment_cycle_id": "cycle"}
+    receipt = {"_id": wa._hash("123", "109793737"), "timestamp": stamp,
+               "from_me": True, "content": "hola"}
+    echo = {"_id": wa._hash("123", "WA-key"), "timestamp": stamp.replace(second=47, microsecond=0),
+            "from_me": True, "content": "hola"}
+    if echo_source:
+        echo["source"] = echo_source
+    dispatch = {"_id": "dispatch", "provider_message_id": "109793737",
+                "result_at": stamp, "content_sha256": wa._hash("hola")}
+    db = {wa.MESSAGES: MagicMock(), wa.DISPATCHES: MagicMock()}
+    db[wa.DISPATCHES].find.return_value = [dispatch]
+    db[wa.MESSAGES].find.return_value.limit.return_value = [receipt, echo]
+    assert wa._superseded_receipts(db, scope, "123", [receipt, echo]) == {receipt["_id"]}
+    # A second distinct accepted send or an ambiguous echo must not disappear.
+    db[wa.DISPATCHES].find.return_value = [dispatch, {**dispatch, "_id": "second",
+        "provider_message_id": "another-receipt", "result_at": stamp + timedelta(seconds=2)}]
+    assert wa._superseded_receipts(db, scope, "123", [receipt, echo]) == set()
+    db[wa.DISPATCHES].find.return_value = [dispatch]
+    db[wa.MESSAGES].find.return_value.limit.return_value = [receipt, echo, {**echo, "_id": "other"}]
+    assert wa._superseded_receipts(db, scope, "123", [receipt, echo]) == set()
+    # If the echo never arrives, the accepted receipt remains visible.
+    db[wa.MESSAGES].find.return_value.limit.return_value = [receipt]
+    assert wa._superseded_receipts(db, scope, "123", [receipt]) == set()
+    # Incoming messages never participate in receipt reconciliation.
+    assert wa._superseded_receipts(db, scope, "123", [{**echo, "from_me": False}]) == set()

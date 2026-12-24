@@ -1394,7 +1394,7 @@
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh" aria-label="Actualizar conversación"><i class="fa-solid fa-rotate me-1"></i> Actualizar</button>
                         </div>
                         <div class="small text-secondary mb-3">WhatsApp · Mensajes del ejecutivo y del propietario</div>
-                        <button type="button" hidden class="btn btn-sm btn-outline-secondary mb-2" id="capEarlier">Ver mensajes anteriores</button><div id="capWaHistory" style="min-height:160px;max-height:480px;overflow:auto" aria-live="polite"></div>
+                        <button type="button" hidden class="btn btn-sm btn-outline-secondary mb-2" id="capEarlier">Ver mensajes anteriores</button><div id="capWaHistory" class="chat-scroll-custom" style="min-height:160px;max-height:480px;overflow-y:auto" aria-live="polite"></div>
                         <p id="capWaStatus" class="small text-secondary mt-2 mb-0" role="status">Cargando conversación…</p>
                     </section>
 
@@ -1488,11 +1488,21 @@
             .wa-composer-pilot #commTabs,.wa-composer-pilot #templateList{display:flex;flex-direction:column;align-items:stretch;gap:6px}
             .wa-composer-pilot #messageContainer{grid-column:2;grid-row:2/5;min-width:0}
             .wa-composer-pilot #commMessage{border-radius:14px;min-height:110px}
-            #capWaHistory,#waPreview{background:#0b141a;padding:14px;border-radius:14px;overflow:auto}
+            #capWaHistory,#waPreview{--wa-bg-incoming:#202c33;--wa-text:#e9edef;--wa-blue:#53bdeb;--wa-bubble-radius:12px;background:#0b141a;padding:8px;border-radius:8px;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.15) transparent;color:#e9edef}
+            #capWaHistory,#waPreview{background-image:url('https://user-images.githubusercontent.com/15075759/28719144-86dc0f70-73b1-11e7-911d-60d70fcded21.png');background-repeat:repeat;background-size:400px;background-blend-mode:soft-light}
+            #capWaHistory::-webkit-scrollbar,#waPreview::-webkit-scrollbar{width:6px}
+            #capWaHistory::-webkit-scrollbar-thumb,#waPreview::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border-radius:10px}
+            #capWaHistory::-webkit-scrollbar-track,#waPreview::-webkit-scrollbar-track{background:transparent}
             #waPreview{display:none}.wa-composer-pilot #waPreview:not(:empty){display:block;max-height:30vh;margin-bottom:14px}
-            .capBubble{width:fit-content;max-width:88%;border-radius:3px 13px 13px;padding:10px 14px;margin:0 auto 10px 0;color:#e9edef;background:#202c33;text-align:left}
-            .capBubble.out{background:#005c4b;margin:0 0 10px auto;border-radius:13px 3px 13px 13px}
-            .capBubble small{display:block;color:#acd3cf;margin-bottom:4px;font-size:11px}
+            :is(#capWaHistory,#waPreview) :is(.chat-msg-user,.chat-msg-executive){display:flex;width:100%;margin-bottom:12px;padding:0 10px;justify-content:flex-start}
+            :is(#capWaHistory,#waPreview) .chat-msg-executive{justify-content:flex-end}
+            :is(#capWaHistory,#waPreview) .chat-bubble{padding:8px 12px;border-radius:12px;margin-bottom:4px;max-width:80%;min-width:0;font-size:.9rem;line-height:1.4;box-shadow:0 1px .5px rgba(0,0,0,.13);color:var(--wa-text);background:#202c33;border:1px solid rgba(255,255,255,.05)}
+            :is(#capWaHistory,#waPreview) .chat-msg-executive .chat-bubble{background:#134b3d;border:1px solid #287d65}
+            :is(#capWaHistory,#waPreview) .chat-name-tag{display:block;font-size:.75rem;font-weight:700;margin-bottom:3px;letter-spacing:.2px;color:var(--wa-blue)}
+            :is(#capWaHistory,#waPreview) .chat-msg-executive .chat-name-tag{color:#a7f3d0}
+            :is(#capWaHistory,#waPreview) .chat-message-text{white-space:pre-wrap;overflow-wrap:anywhere}
+            :is(#capWaHistory,#waPreview) .chat-message-time{display:block;text-align:right;font-size:.7rem;opacity:.8;margin-top:.3rem}
+            @media(max-width:720px){:is(#capWaHistory,#waPreview) .chat-bubble{max-width:92%}}
             @media(max-width:720px){.wa-composer-pilot .modal-body{display:block}.wa-composer-pilot #commTabs{flex-direction:row;flex-wrap:wrap}}
             </style>
             <div class="modal fade" id="commModal" tabindex="-1" aria-hidden="true">
@@ -2649,7 +2659,9 @@
                             }
                             const height = list.scrollHeight, top = list.scrollTop;
                             const stick = height - top - list.clientHeight < 35;
-                            if (!older && !quiet) { list.replaceChildren(); expanded = false; }
+                            if (!older && (!quiet || !expanded)) { list.replaceChildren(); expanded = false; }
+                            const superseded = new Set(data.superseded || []);
+                            for (const el of [...list.children]) if (superseded.has(el.dataset.mid)) el.remove();
                             if (older) expanded = true;
                             if (!quiet || !expanded) cursor = data.before || '';
                             earlier.hidden = !cursor;
@@ -2657,27 +2669,38 @@
                             const existing = new Set([...list.children].map(el=>el.dataset.mid));
                             for (const item of data.messages || []) {
                                 if (existing.has(item.id)) continue;
+                                const wrapper = document.createElement('div');
+                                wrapper.className = item.from_me ? 'chat-msg-executive' : 'chat-msg-user';
+                                wrapper.dataset.mid = item.id;
+                                wrapper.dataset.timestamp = item.timestamp;
                                 const bubble = document.createElement('div');
-                                bubble.className = item.from_me ? 'capBubble out' : 'capBubble';
-                                bubble.dataset.mid = item.id;
-                                const header = document.createElement('small');
+                                bubble.className = 'chat-bubble';
+                                const header = document.createElement('span');
+                                header.className = 'chat-name-tag';
                                 const time = new Date(item.timestamp.endsWith('Z') || /[+-]\d\d:\d\d$/.test(item.timestamp) ? item.timestamp : item.timestamp + 'Z');
-                                header.textContent = (item.from_me ? 'Ejecutivo · ' : 'Propietario · ') + time.toLocaleString('es-CL', {timeZone:'America/Santiago'});
+                                header.textContent = item.from_me ? 'Ejecutivo' : 'Propietario';
                                 const text = document.createElement('div');
-                                text.style.whiteSpace = 'pre-wrap';
-                                text.style.overflowWrap = 'anywhere';
+                                text.className = 'chat-message-text';
                                 text.textContent = item.content;
-                                bubble.append(header,text);
-                                fragment.append(bubble);
+                                const stamp = document.createElement('span');
+                                stamp.className = 'chat-message-time';
+                                stamp.textContent = time.toLocaleString('es-CL', {timeZone:'America/Santiago',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+                                bubble.append(header,text,stamp);
+                                wrapper.append(bubble);
+                                fragment.append(wrapper);
                             }
                             list.querySelector('p')?.remove();
                             if (older) list.prepend(fragment); else list.append(fragment);
                             list.scrollTop = older ? top + list.scrollHeight-height : (quiet && !stick ? top : list.scrollHeight);
+                            if (quiet && expanded) {
+                                const ordered = [...list.children].sort((a,b) => a.dataset.timestamp.localeCompare(b.dataset.timestamp) || a.dataset.mid.localeCompare(b.dataset.mid));
+                                list.replaceChildren(...ordered);
+                            }
                             preview.replaceChildren(...[...list.children].slice(-12).map(el=>el.cloneNode(true)));
                             preview.scrollTop = preview.scrollHeight;
                             readOnly = !!data.read_only;
                             serverLocked = !!data.opt_out || !!data.send_locked;
-                            if (!(data.messages || []).length) {
+                            if (!list.children.length) {
                                 const empty = document.createElement('p');
                                 empty.className = 'text-secondary text-center py-4 mb-0';
                                 empty.textContent = 'Todavía no hay mensajes registrados.';

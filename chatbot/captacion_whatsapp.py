@@ -4,7 +4,7 @@ Never infer ownership from text, scan private chats, or mutate CRM lead/SLA
 or captacion management counters. Capture starts on explicit commercial send,
 not on saving a contact phone.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from hashlib import sha256
 import os
 import re
@@ -220,7 +220,8 @@ def capture_signed(db, session, phone, payload, lid=None):
     message = {"_id": _hash(session["session_id"], parsed["provider_message_id"]),
                "thread_id": row["_id"], "property_id": doc["_id"], "executive_id": session["user_id"],
                "assignment_cycle_id": _assignment_cycle(doc),
-               "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"]}
+               "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"],
+               "source": "signed_webhook", "provider_message_id": parsed["provider_message_id"]}
     duplicate = False
     try:
         db[MESSAGES].insert_one(message)
@@ -229,7 +230,6 @@ def capture_signed(db, session, phone, payload, lid=None):
     if parsed["from_me"]:
         # A signed outgoing echo may confirm a manual Web send or repair an
         # accepted API dispatch whose management projection failed.
-        from datetime import timedelta
         candidates = list(db[DISPATCHES].find({
             "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
             "content_sha256": _hash(parsed["content"]),
@@ -248,6 +248,54 @@ def capture_signed(db, session, phone, payload, lid=None):
     return "captacion_stored"
 
 
+def _superseded_receipts(db, scope, session_id, rows):
+    """Collapse only a proven API receipt plus one matching signed echo.
+
+    Older rows lacked source metadata: the API receipt is still identifiable
+    by its exact dispatch provider ID and result timestamp. Keep both records
+    for audit; never collapse two inbound messages or ambiguous repeated sends.
+    """
+    outgoing = [m for m in rows if m.get("from_me") and m.get("source") != "signed_webhook"]
+    if not outgoing:
+        return set()
+    delta = timedelta(seconds=5)
+    dispatch_scope = {"thread_id": scope["thread_id"],
+                      "assignment_cycle_id": scope["assignment_cycle_id"], "state": "accepted"}
+    attempts = list(db[DISPATCHES].find({
+        **dispatch_scope,
+        "result_at": {"$gte": min(m["timestamp"] for m in outgoing) - 2 * delta,
+                      "$lte": max(m["timestamp"] for m in outgoing) + 2 * delta},
+    }))
+    by_receipt = {_hash(session_id, d["provider_message_id"]): d for d in attempts
+                  if d.get("provider_message_id")}
+    superseded = set()
+    for message in outgoing:
+        attempt = by_receipt.get(message["_id"])
+        if not attempt or message["timestamp"] != attempt.get("result_at"):
+            continue
+        content = message["content"]
+        if attempt.get("content_sha256") != _hash(content):
+            continue
+        stamp = message["timestamp"]
+        # A second nearby attempt with the same text makes the match ambiguous.
+        if sum(d.get("content_sha256") == _hash(content)
+               and abs(d["result_at"] - stamp) <= 2 * delta for d in attempts) != 1:
+            continue
+        peers = list(db[MESSAGES].find({
+            **scope, "from_me": True, "content": content,
+            "timestamp": {"$gte": stamp - delta, "$lte": stamp + delta},
+        }, {"source": 1, "timestamp": 1}).limit(3))
+        if len(peers) != 2:
+            continue
+        echo = next((p for p in peers if p["_id"] != message["_id"]), None)
+        if (echo and echo["_id"] not in by_receipt
+                and echo.get("source") != "api_receipt"
+                and (echo.get("source") == "signed_webhook"
+                     or echo["timestamp"].microsecond == 0)):
+            superseded.add(message["_id"])
+    return superseded
+
+
 def history(db, owner_id, property_id, before=None):
     _, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id, active=False)
@@ -258,22 +306,25 @@ def history(db, owner_id, property_id, before=None):
     # Never return raw provider payloads or credentials.
     query = {"thread_id": row["_id"], "property_id": doc["_id"],
              "executive_id": str(owner_id), "assignment_cycle_id": _assignment_cycle(doc)}
+    scope = dict(query)
     if before:
         marker = db[MESSAGES].find_one({**query, "_id": before}, {"timestamp": 1})
         if not marker:
             raise Blocked("mensaje_no_disponible")
         query["$or"] = [{"timestamp": {"$lt": marker["timestamp"]}},
                         {"timestamp": marker["timestamp"], "_id": {"$lt": before}}]
-    rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1})
+    rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1, "source": 1})
                 .sort([("timestamp", -1), ("_id", -1)]).limit(101))
     cursor = rows[99]["_id"] if len(rows) > 100 else None
     rows = rows[:100]
+    superseded = _superseded_receipts(db, scope, session["session_id"], rows)
+    rows = [m for m in rows if m["_id"] not in superseded]
     from .crm_executive_outbound import _enabled_session_ids
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
             "send_locked": bool(row.get("send_lock")),
             "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out")
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
-            "before": cursor, "messages": [{"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
+            "before": cursor, "superseded": sorted(superseded), "messages": [{"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
                           "content": m["content"]} for m in reversed(rows)]}
 
 
@@ -397,12 +448,14 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
         db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
     # Acceptance confirms an attempted management, not delivery/read/contact.
     if state == "accepted":
-        # Use the same unique identifier as the signed provider echo.
+        # Keep the acceptance receipt for audit. History reconciles it with
+        # the signed echo even when WaSender supplies different IDs.
         try:
             db[MESSAGES].insert_one({"_id": _hash(session["session_id"], pid), "thread_id": key,
                 "property_id": doc["_id"], "executive_id": str(owner_id),
                 "assignment_cycle_id": _assignment_cycle(doc), "timestamp": result_at,
-                "from_me": True, "content": message})
+                "from_me": True, "content": message, "source": "api_receipt",
+                "provider_message_id": pid, "dispatch_id": dispatch_id})
         except DuplicateKeyError:
             pass
         except Exception:

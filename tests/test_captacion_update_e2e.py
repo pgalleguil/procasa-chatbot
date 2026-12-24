@@ -482,7 +482,7 @@ def test_performer_receives_credit_not_assigned_executive(_patch_env):
     db["captacion_management_events"] = _FakeCollection()
 
     supervisor = {"_id": "supervisor-id", "nombre": "Pablo", "email": "pablo@test.cl", "rol": "admin"}
-    result = update_captacion_status(str(prop["_id"]), "En gestion", notes="",
+    result = update_captacion_status(str(prop["_id"]), "Propiedad no disponible", notes="Cierre comprobado",
                                      user_name="Pablo", user_doc=supervisor)
     assert result is True
 
@@ -503,7 +503,7 @@ def test_assigned_executive_receives_credit_for_own_action(_patch_env):
     db["captacion_management_events"] = _FakeCollection()
 
     erika = {"_id": "erika-id", "nombre": "Erika Garrido", "email": "erika@test.cl", "rol": "agente"}
-    result = update_captacion_status(str(prop["_id"]), "En gestion", notes="",
+    result = update_captacion_status(str(prop["_id"]), "Propiedad no disponible", notes="Cierre comprobado",
                                      user_name="Erika Garrido", user_doc=erika)
     assert result is True
 

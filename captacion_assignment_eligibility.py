@@ -15,7 +15,7 @@ from typing import Any
 from config import Config
 from broker_identity import detect_hard_broker_signal
 from canonical_classification import BROKER_CANONICAL_STATES
-from yapo_publisher_activity import ACTIVITY_BLOCK_REASON, detect_yapo_publisher_activity
+from yapo_publisher_activity import (ACTIVITY_BLOCK_REASON, detect_yapo_publisher_activity, detect_yapo_exact_profile_activity)
 
 
 ASSIGNMENT_GATE_VERSION = "global-assignment-gate-v2-yapo-publisher-activity"
@@ -466,6 +466,16 @@ def can_assign_property(
     )
     reasons.update(decision.get("assignment_block_reasons") or [])
     decision = dict(decision)
+    profile_activity = detect_yapo_exact_profile_activity(
+        document, context.get("yapo_profile_peers") or {}
+    )
+    if profile_activity:
+        reasons.add(ACTIVITY_BLOCK_REASON)
+        if not decision.get("yapo_publisher_activity_audit"):
+            decision["yapo_publisher_activity_audit"] = profile_activity
+        if decision.get("effective_state") not in {"CORREDOR_SEGURO", "CORREDOR_PROBABLE"}:
+            decision["effective_state"] = "CORREDOR_PROBABLE"
+            decision["effective_reason"] = ACTIVITY_BLOCK_REASON
     decision["assignment_block_reasons"] = sorted(reasons)
     decision["assignment_ready"] = not reasons
     decision["exclude_from_assignment"] = bool(reasons)

@@ -21,7 +21,7 @@ from pymongo import ReturnDocument
 from chatbot.constants import CHILE_TZ
 
 from captacion_assignment_eligibility import calculate_assignment_eligibility, can_assign_property
-from yapo_publisher_activity import ACTIVITY_FIELDS, ACTIVITY_PROJECTION
+from yapo_publisher_activity import ACTIVITY_FIELDS, ACTIVITY_PROJECTION, resolve_yapo_profile_peers
 from captacion_contact_identity import (
     get_contact_identity_evidence,
     get_contact_identity_evidence_batch,
@@ -663,6 +663,7 @@ def active_workable_backlogs(
         profile["registry_key_docs_returned"] = int(registry_profile.get("registry_key_docs_returned", 0))
         profile["registry_identity_docs_returned"] = int(registry_profile.get("registry_identity_docs_returned", 0))
         profile["registry_batch_wall_ms"] = (time.perf_counter() - registry_started) * 1000
+    profile_peers = resolve_yapo_profile_peers(db, property_docs)
     merge_started = time.perf_counter()
     for property_doc, identity, broker_match in zip(property_docs, identity_matches, broker_matches):
         gestion = property_doc.get("gestion") or {}
@@ -678,6 +679,7 @@ def active_workable_backlogs(
             {
                 "contact_identity": identity,
                 "broker_identity_match": broker_match,
+                "yapo_profile_peers": profile_peers,
             },
         )
         if not decision.get("assignment_ready") or has_broker_identity(property_doc):
@@ -948,6 +950,7 @@ def assign_captacion_candidate_atomically(
         {
             "contact_identity": identity,
             "broker_identity_match": resolve_broker_identity(db, fresh),
+            "yapo_profile_peers": resolve_yapo_profile_peers(db, [fresh]),
         },
     )
     if not decision.get("assignment_ready"):

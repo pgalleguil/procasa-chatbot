@@ -138,3 +138,49 @@ def test_legacy_card_id_without_url_still_blocks_verified_same_publisher():
         "property_activity_audit": {"duplicates": [{"listing_id": "87654321"}]}
     }
     assert detect_yapo_publisher_activity(doc) is None
+
+
+def test_exact_profile_history_blocks_even_when_rail_absent():
+    from yapo_publisher_activity import resolve_yapo_profile_peers
+    doc = candidate()
+    doc.pop("publisher_more_ads")
+    doc["seller_profile_id"] = "123"
+    class Coll:
+        def find(self, query, projection):
+            assert query == {"origen": "yapo", "seller_profile_id": {"$in": ["123"]}}
+            return [{"seller_profile_id": "123", "listing_id": "12345678"},
+                    {"seller_profile_id": "123", "listing_id": "87654321"}]
+    peers = resolve_yapo_profile_peers({"propiedades_captacion": Coll()}, [doc])
+    decision = can_assign_property(doc, {"yapo_profile_peers": peers})
+    assert not decision["assignment_ready"]
+    assert decision["effective_state"] == "CORREDOR_PROBABLE"
+    assert decision["yapo_publisher_activity_audit"]["additional_listing_ids"] == ["87654321"]
+    doc["classification"]["property_activity_audit"]["duplicates"] = [{"listing_id": "87654321"}]
+    assert can_assign_property(doc, {"yapo_profile_peers": peers})["assignment_ready"]
+
+
+def test_profile_peer_lookup_skips_name_only_documents():
+    from yapo_publisher_activity import resolve_yapo_profile_peers
+    doc = candidate()
+    doc.pop("publisher_more_ads")
+    assert resolve_yapo_profile_peers({}, [doc]) == {}
+    assert can_assign_property(doc, {"yapo_profile_peers": {"other": {"87654321"}}})["assignment_ready"]
+
+
+def test_dynamic_preview_checks_exact_profile_without_rail():
+    doc = candidate()
+    doc.pop("publisher_more_ads")
+    doc["seller_profile_id"] = "123"
+    class Coll:
+        def find(self, query, projection):
+            if "seller_profile_id" in query:
+                return [{"seller_profile_id": "123", "listing_id": "12345678"},
+                        {"seller_profile_id": "123", "listing_id": "87654321"}]
+            return [doc]
+    bridge = DistributionBridge(
+        {"propiedades_captacion": Coll()},
+        lambda **kw: pytest.fail("Exact same profile activity must block preview")
+    )
+    preview = bridge.preview(["12345678"])
+    assert preview["token"] is None
+    assert preview["excluded"]["publicador_con_otro_anuncio_inmobiliario"] == 1

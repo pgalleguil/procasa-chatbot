@@ -54,6 +54,13 @@ def _listing_id(value: Any) -> str:
 
 
 def _valid_card(card: dict, listing_id: str) -> bool:
+    # Older persisted rails can retain the classified real-estate listing ID
+    # and card ID without a URL. The caller has already verified attribution
+    # and intersects the card with the rail's real_estate_listing_ids.
+    if not listing_id:
+        return False
+    if not str(card.get("url") or "").strip():
+        return True
     try:
         parsed = urlsplit(str(card.get("url") or ""))
     except ValueError:
@@ -104,8 +111,9 @@ def detect_yapo_publisher_activity(document: dict) -> dict | None:
     cards = rail.get("real_estate_listing_cards")
     if not isinstance(cards, list):
         return None
-    # Require a concrete Yapo real-estate card, not a raw count, search
-    # recommendation, non-property ad, or repeated current listing.
+    # Require a concrete Yapo real-estate card ID, not a raw count, search
+    # recommendation, non-property ad, or repeated current listing. A URL
+    # is corroborative when present, but older cards may omit it.
     ids &= {
         _listing_id(c.get("listing_id"))
         for c in cards if isinstance(c, dict) and _valid_card(c, _listing_id(c.get("listing_id")))

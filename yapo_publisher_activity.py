@@ -143,3 +143,61 @@ def detect_yapo_publisher_activity(document: dict) -> dict | None:
         "attribution": "same_profile_id" if rail_profile and rail_profile == own_profile
                        else "same_detail_publisher_and_heading",
     }
+
+
+def resolve_yapo_profile_peers(db: Any, documents: list[dict]) -> dict[str, set[str]]:
+    """Read other distinct listing IDs for exact Yapo profile IDs in one query.
+
+    Never join by publisher name. All rows come from the real-estate capture
+    collection; the result is internal context, not a persisted classifier claim.
+    """
+    profile_ids = {
+        str(d.get("seller_profile_id") or "").strip()
+        for d in documents
+        if str(d.get("origen") or d.get("source_portal") or d.get("portal") or "").strip().lower() == "yapo"
+        and str(d.get("seller_profile_id") or "").strip()
+    }
+    peers: dict[str, set[str]] = {}
+    if not profile_ids:
+        return peers
+    rows = db["propiedades_captacion"].find(
+        {"origen": "yapo", "seller_profile_id": {"$in": sorted(profile_ids)}},
+        {"seller_profile_id": 1, "listing_id": 1},
+    )
+    for row in rows:
+        pid = str(row.get("seller_profile_id") or "").strip()
+        lid = _listing_id(row.get("listing_id"))
+        if pid in profile_ids and lid:
+            peers.setdefault(pid, set()).add(lid)
+    return peers
+
+
+def detect_yapo_exact_profile_activity(document: dict, peers: dict[str, set[str]]) -> dict | None:
+    """Block historical same-profile ads even without a detail-page rail."""
+    if str(document.get("origen") or document.get("source_portal") or document.get("portal") or "").strip().lower() != "yapo":
+        return None
+    current_id = _listing_id(document.get("listing_id"))
+    profile = str(document.get("seller_profile_id") or "").strip()
+    if not current_id or not profile:
+        return None
+    ids = {_listing_id(v) for v in peers.get(profile, set())} - {"", current_id}
+    duplicate_ids, distinct_ids = set(), set()
+    for container in ("classification", "yapo_batch_classification"):
+        audit = _document(_document(document.get(container)).get("property_activity_audit"))
+        for key, target in (("duplicates", duplicate_ids), ("distinct", distinct_ids)):
+            entries = audit.get(key)
+            if isinstance(entries, list):
+                target.update(_listing_id(item.get("listing_id")) for item in entries
+                              if isinstance(item, dict))
+    ids -= duplicate_ids - distinct_ids
+    if not ids:
+        return None
+    return {
+        "reason_code": ACTIVITY_BLOCK_REASON,
+        "source": "mongodb_exact_yapo_seller_profile_id",
+        "current_listing_id": current_id,
+        "additional_listing_ids": sorted(ids),
+        "distinct_listing_ids": sorted(ids & distinct_ids),
+        "attribution": "exact_same_yapo_profile_id",
+        "profile_id": profile,
+    }

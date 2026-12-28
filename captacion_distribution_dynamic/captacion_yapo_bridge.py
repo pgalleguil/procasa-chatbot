@@ -11,7 +11,7 @@ from threading import RLock
 from time import monotonic
 
 from .catalogo_lotes import MARKERS
-from yapo_publisher_activity import ACTIVITY_PROJECTION, detect_yapo_publisher_activity
+from yapo_publisher_activity import (ACTIVITY_PROJECTION, detect_yapo_publisher_activity, detect_yapo_exact_profile_activity, resolve_yapo_profile_peers)
 
 STATES = frozenset(('DUEÑO_SEGURO', 'DUEÑO_PROBABLE', 'INCIERTO'))
 
@@ -86,6 +86,8 @@ class DistributionBridge:
              'gestion.semantic_review_hold': 1,
              **ACTIVITY_PROJECTION,
              **{marker: 1 for marker, _ in MARKERS}})
+        rows = list(rows)
+        profile_peers = resolve_yapo_profile_peers(self.db, rows)
         seen = Counter(); eligible = set(); reasons = Counter()
         selected_batches = set(batches or ())
         selected_communes = set(communes or ())
@@ -105,7 +107,7 @@ class DistributionBridge:
             commune = normalize_commune_canonical(row.get('comuna_slug') or row.get('comuna') or '')
             if cls not in states:
                 reason = 'clasificacion_no_seleccionada'
-            elif detect_yapo_publisher_activity(row):
+            elif detect_yapo_publisher_activity(row) or detect_yapo_exact_profile_activity(row, profile_peers):
                 reason = 'publicador_con_otro_anuncio_inmobiliario'
             elif batch_cls and cls != batch_cls:
                 reason = 'clasificacion_en_conflicto'

@@ -47,7 +47,7 @@ from captacion_management import (
 )
 from captacion_materialized import build_captacion_materialized_fields
 from captacion_assignment_eligibility import assignment_classification_priority, can_assign_property
-from yapo_publisher_activity import ACTIVITY_PROJECTION
+from yapo_publisher_activity import ACTIVITY_PROJECTION, resolve_yapo_profile_peers
 from broker_registry import resolve_broker_identity, resolve_broker_identity_batch
 from captacion_distribution import (
     GLOBAL_PORTAL_ALIASES,
@@ -3460,6 +3460,7 @@ def distribute_sourced_leads(
         metrics["phase_ms"][distribution_stage] = round((_perf_time.perf_counter() - phase_start) * 1000, 1)
         distribution_stage = "candidate_gate_merge"
         props = []
+        profile_peers = resolve_yapo_profile_peers(db, raw_props)
         from captacion_distribution import has_management_evidence
         for prop, identity, broker_match in zip(raw_props, phone_matches, registry_matches):
             if is_terminal_state((prop.get("gestion") or {}).get("estado")):
@@ -3470,6 +3471,7 @@ def distribute_sourced_leads(
                 {
                     "contact_identity": identity,
                     "broker_identity_match": broker_match,
+                    "yapo_profile_peers": profile_peers,
                 },
             )
             if not decision["assignment_ready"]:
@@ -3686,6 +3688,7 @@ def redistribute_inactive_agent_captaciones(
         "gestion.estado": "NUEVO",
         "gestion.ejecutivo_asignado": {"$in": inactive_names},
     }).sort("_id", 1))
+    profile_peers = resolve_yapo_profile_peers(db, properties)
     properties = [
         prop for prop in properties
         if can_assign_property(
@@ -3696,6 +3699,7 @@ def redistribute_inactive_agent_captaciones(
                     if phone_learning_global_lookup_enabled() else None
                 ),
                 "broker_identity_match": resolve_broker_identity(db, prop),
+                "yapo_profile_peers": profile_peers,
             },
         )["assignment_ready"]
     ]

@@ -151,7 +151,7 @@ def link(db, owner_id, property_id):
         if existing.get("opt_out"):
             raise Blocked("contacto_no_autoriza") from None
         db[THREADS].update_one({"_id": key, "active": False, "opt_out": {"$ne": True}},
-                               {"$set": {"active": True, "linked_at": _now()}})
+                               {"$set": {"active": True, "linked_at": _now()}, "$unset": {"verified_lid": "", "verified_lid_at": ""}})
     return {"status": "linked"}
 
 
@@ -298,6 +298,29 @@ def resolve_linked_lid(db, session, lid):
     if (current["session_id"] != session["session_id"]
             or current.get("token") != session.get("token")):
         return None
+    # Like leads.whatsapp_verified_lid, a successful signed capture records
+    # the independently verified LID. Revalidate the entire business scope
+    # before trusting this durable alias after a process restart.
+    alias_rows = list(db[THREADS].find({
+        "session_id": str(session["session_id"]), "executive_id": session["user_id"],
+        "active": True, "verified_lid": lid, "opt_out": {"$ne": True},
+    }).limit(3))
+    alias_rows = [row for row in alias_rows if row.get("verified_lid") == lid]
+    if len(alias_rows) > 1:
+        _capture_diagnostic(session, "captacion_link_conflict")
+        return None
+    if len(alias_rows) == 1:
+        row = alias_rows[0]
+        try:
+            doc, phone = _property(db, row["property_id"], session["user_id"])
+            if (row["_id"] == _thread_key(session, phone)
+                    and _same_thread(row, doc, session, phone)
+                    and not _conflict(db, session, phone)):
+                _capture_diagnostic(session, "captacion_lid_reverse_verified")
+                return phone
+        except (Blocked, KeyError):
+            pass
+        return None
     # Current user/session, explicit commercial links only. Fail closed on
     # an oversized cohort rather than silently selecting a subset.
     rows = list(db[THREADS].find({
@@ -363,8 +386,6 @@ def _parse_authorized_media(payload, phone, lid):
     if len(present) != 1:
         return None
     stamp, source = _message_timestamp(msg, payload)
-    if source != "provider":
-        return None
     kind = kinds[present[0]]
     return {"provider_message_id": pid, "from_me": False,
             "content": "[Respuesta con " + kind + " recibida; adjunto no importado]",
@@ -388,12 +409,43 @@ def capture_signed(db, session, phone, payload, lid=None):
     except Blocked:
         _capture_diagnostic(session, "captacion_link_not_current")
         return None
-    from .executive_pilot_webhook import _parse_message
+    from .executive_pilot_webhook import _parse_message, _phone_number_from_jid
+    from .executive_whatsapp_audit import _event_metadata
+    meta = _event_metadata(payload)
+    if meta:
+        key, msg, from_me = meta
+        # Contradictory remote PN fields are not a unique recipient.
+        addresses = [key.get("remoteJidAlt"), key.get("remoteJid"), msg.get("chatId")]
+        if not from_me:
+            addresses.extend([key.get("senderPn"), key.get("cleanedSenderPn")])
+        peers = {p for value in addresses if (p := _phone_number_from_jid(value))}
+        if len(peers) > 1 or (peers and phone not in peers):
+            _capture_diagnostic(session, "captacion_link_conflict")
+            return None
     if payload.get("event") == "message.sent":
         payload = {**payload, "event": "messages.upsert"}
     parsed = _parse_message(payload, phone, lid)
     if parsed is None:
         parsed = _parse_authorized_media(payload, phone, lid)
+    if parsed and parsed.get("timestamp_source") != "provider":
+        # The shared lead parser intentionally has a five-day freshness gate.
+        # An exactly linked captacion can receive a delayed provider event.
+        # Use only its explicit numeric timestamp, never received_at as a
+        # substitute. The link and future-time checks below still apply.
+        from .executive_whatsapp_audit import _event_metadata
+        meta = _event_metadata(payload)
+        if meta:
+            raw = meta[1].get("messageTimestamp") or payload.get("timestamp")
+            if isinstance(raw, dict):
+                raw = raw.get("seconds") or raw.get("low")
+            try:
+                if isinstance(raw, bool):
+                    raise ValueError("invalid timestamp")
+                value = float(raw)
+                stamp = datetime.fromtimestamp(value / 1000 if value > 10**12 else value, timezone.utc)
+                parsed = {**parsed, "timestamp": stamp.isoformat(), "timestamp_source": "provider"}
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
     if not parsed or parsed.get("timestamp_source") != "provider":
         _capture_diagnostic(session, "captacion_payload_or_time_unverified")
         return None
@@ -441,6 +493,23 @@ def capture_signed(db, session, phone, payload, lid=None):
         db[MESSAGES].insert_one(message)
     except DuplicateKeyError:
         duplicate = True
+    # A PN-addressed echo can also carry the remote LID. Verify the
+    # association via the same independent reverse API used by leads before
+    # saving it; this seeds the alias on ordinary CRM sends as well.
+    if not lid:
+        from .executive_whatsapp_audit import _event_metadata, _strict_remote_lid, _cached_lid_from_pn
+        meta = _event_metadata(payload)
+        candidate = _strict_remote_lid(meta[0], meta[1]) if meta else None
+        if candidate and (row.get("verified_lid") == candidate
+                          or _cached_lid_from_pn(phone, session) == candidate):
+            lid = candidate
+    if lid:
+        from .executive_whatsapp_audit import _LID
+        if _LID.fullmatch(lid):
+            db[THREADS].update_one({
+                "_id": row["_id"], "active": True, "linked_at": row["linked_at"],
+                "$or": [{"verified_lid_at": {"$exists": False}}, {"verified_lid_at": {"$lte": stamp}}],
+            }, {"$set": {"verified_lid": lid, "verified_lid_at": stamp}})
     if parsed["from_me"]:
         # A signed outgoing echo may confirm a manual Web send or repair an
         # accepted API dispatch whose management projection failed.
@@ -455,14 +524,15 @@ def capture_signed(db, session, phone, payload, lid=None):
             if attempt.get("state") != "accepted" or not attempt.get("management_registered"):
                 _register_management(db, session["user_id"], doc["_id"], attempt["_id"],
                                      _assignment_cycle(doc), attempt.get("result_at") or stamp)
+    if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
+        db[THREADS].update_one({"_id": row["_id"], "linked_at": row["linked_at"]},
+                               {"$set": {"opt_out": True, "active": False}})
     if duplicate:
         _capture_diagnostic(session, "captacion_duplicate")
         return "captacion_duplicate"
     _capture_diagnostic(session, "captacion_outbound_stored" if parsed["from_me"]
                         else "captacion_inbound_media" if parsed.get("media_marker")
                         else "captacion_inbound_stored")
-    if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
-        db[THREADS].update_one({"_id": row["_id"]}, {"$set": {"opt_out": True, "active": False}})
     return "captacion_stored"
 
 
@@ -734,3 +804,4 @@ def ensure_indexes(db):
     db[MESSAGES].create_index([("thread_id", 1), ("timestamp", -1)], name="captacion_wa_thread_time")
     db[DISPATCHES].create_index([("thread_id", 1), ("content_sha256", 1), ("created_at", -1)], name="captacion_wa_dispatch_match")
     db[THREADS].create_index([("session_id", 1), ("executive_id", 1), ("active", 1)], name="captacion_wa_active_session")
+    db[THREADS].create_index([("session_id", 1), ("executive_id", 1), ("verified_lid", 1)], name="captacion_wa_verified_lid")

@@ -48,6 +48,7 @@ from captacion_management import (
 from captacion_materialized import build_captacion_materialized_fields
 from captacion_assignment_eligibility import assignment_classification_priority, can_assign_property
 from yapo_publisher_activity import ACTIVITY_PROJECTION
+from yapo_text_broker_veto import TEXT_PROJECTION
 from broker_registry import resolve_broker_identity, resolve_broker_identity_batch
 from captacion_distribution import (
     GLOBAL_PORTAL_ALIASES,
@@ -3034,6 +3035,7 @@ DISTRIBUTION_CANDIDATE_PROJECTION = {
     "gestion.semantic_review_hold": 1, "gestion.exclude_from_assignment": 1,
     "gestion.fecha_ultima_gestion": 1, "gestion.notas": 1,
     "gestion.actividades": 1,
+    **{k:v for k,v in TEXT_PROJECTION.items() if k not in {'title','titulo','description','descripcion'}},
     **ACTIVITY_PROJECTION,
 }
 _DISTRIBUTION_RUN_LOCK = threading.Lock()

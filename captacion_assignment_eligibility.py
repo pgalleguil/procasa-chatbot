@@ -16,9 +16,10 @@ from config import Config
 from broker_identity import detect_hard_broker_signal
 from canonical_classification import BROKER_CANONICAL_STATES
 from yapo_publisher_activity import ACTIVITY_BLOCK_REASON, detect_yapo_publisher_activity
+from yapo_text_broker_veto import TEXT_BLOCK_REASON, detect_yapo_text_broker_evidence
 
 
-ASSIGNMENT_GATE_VERSION = "global-assignment-gate-v2-yapo-publisher-activity"
+ASSIGNMENT_GATE_VERSION = "global-assignment-gate-v3-yapo-text-brokerage"
 CHILEPROPIEDADES_ORIGINS = frozenset({"chilepropiedades", "chilepropiedades.cl"})
 OWNER_STATES = frozenset({"DUEÑO_SEGURO", "DUEÑO_PROBABLE"})
 ASSIGNABLE_STATES = OWNER_STATES | frozenset({"INCIERTO"})
@@ -95,6 +96,8 @@ def _legacy_assignment_eligibility(doc: dict[str, Any]) -> tuple[bool, list[str]
             "DUEÑO_SEGURO", "DUEÑO_PROBABLE", "INCIERTO",
         }:
             reasons.append("yapo_batch_broker_conflict")
+    if detect_yapo_text_broker_evidence(doc):
+        reasons.append(TEXT_BLOCK_REASON)
     if detect_yapo_publisher_activity(doc):
         reasons.append(ACTIVITY_BLOCK_REASON)
     hard_broker_signal = detect_hard_broker_signal(doc, extracted=doc)
@@ -268,6 +271,7 @@ def calculate_assignment_eligibility(
     if not is_chilepropiedades_document(document):
         hard_broker_signal = detect_hard_broker_signal(document, extracted=document)
         activity = detect_yapo_publisher_activity(document)
+        text_broker = detect_yapo_text_broker_evidence(document)
         eligible, reasons = _legacy_assignment_eligibility(document)
         if getattr(Config, "PHONE_LEARNING_ENABLED", False):
             identity_reasons = _contact_identity_reasons(contact_identity)
@@ -281,6 +285,9 @@ def calculate_assignment_eligibility(
         elif hard_broker_signal:
             effective_state = "CORREDOR_SEGURO"
             effective_reason = "HARD_BROKER_PUBLISHER_VETO"
+        elif text_broker and original_state != "CORREDOR_SEGURO":
+            effective_state = "CORREDOR_PROBABLE"
+            effective_reason = TEXT_BLOCK_REASON
         elif activity and original_state != "CORREDOR_SEGURO":
             # Extra ads imply broker risk, not a confirmed broker identity.
             effective_state = "CORREDOR_PROBABLE"
@@ -309,6 +316,7 @@ def calculate_assignment_eligibility(
             "effective_reason": effective_reason,
             "phone_identity_audit": identity_audit,
             "yapo_publisher_activity_audit": activity,
+            "yapo_text_broker_audit": text_broker,
         }
 
     cls = document.get("classification") or {}
@@ -486,6 +494,10 @@ def apply_assignment_eligibility_fields(
     classification["eligibility_version"] = decision["eligibility_version"]
     classification["effective_state"] = decision["effective_state"]
     classification["effective_classification_reason"] = decision.get("effective_reason")
+    if decision.get("yapo_text_broker_audit"):
+        classification["yapo_text_broker_audit"] = decision["yapo_text_broker_audit"]
+    else:
+        classification.pop("yapo_text_broker_audit", None)
     if decision.get("yapo_publisher_activity_audit"):
         classification["yapo_publisher_activity_audit"] = decision["yapo_publisher_activity_audit"]
     else:

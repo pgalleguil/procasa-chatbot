@@ -12,6 +12,7 @@ from time import monotonic
 
 from .catalogo_lotes import MARKERS
 from yapo_publisher_activity import ACTIVITY_PROJECTION, detect_yapo_publisher_activity
+from yapo_text_broker_veto import TEXT_PROJECTION, detect_yapo_text_broker_evidence
 
 STATES = frozenset(('DUEÑO_SEGURO', 'DUEÑO_PROBABLE', 'INCIERTO'))
 
@@ -84,6 +85,7 @@ class DistributionBridge:
              'yapo_operational_item_verified': 1, 'filter_status': 1,
              'html_validation_status': 1, 'comuna_slug': 1, 'comuna': 1,
              'gestion.semantic_review_hold': 1,
+             **TEXT_PROJECTION,
              **ACTIVITY_PROJECTION,
              **{marker: 1 for marker, _ in MARKERS}})
         seen = Counter(); eligible = set(); reasons = Counter()
@@ -105,6 +107,8 @@ class DistributionBridge:
             commune = normalize_commune_canonical(row.get('comuna_slug') or row.get('comuna') or '')
             if cls not in states:
                 reason = 'clasificacion_no_seleccionada'
+            elif detect_yapo_text_broker_evidence(row):
+                reason = 'texto_corretaje_explicito'
             elif detect_yapo_publisher_activity(row):
                 reason = 'publicador_con_otro_anuncio_inmobiliario'
             elif batch_cls and cls != batch_cls:

@@ -21,6 +21,7 @@ from pymongo import ReturnDocument
 from chatbot.constants import CHILE_TZ
 
 from captacion_assignment_eligibility import calculate_assignment_eligibility, can_assign_property
+from yapo_publisher_activity import ACTIVITY_FIELDS, ACTIVITY_PROJECTION
 from captacion_contact_identity import (
     get_contact_identity_evidence,
     get_contact_identity_evidence_batch,
@@ -169,6 +170,7 @@ ACTIVE_WORKABLE_BACKLOG_PROJECTION = {
     "classification.conflict_state": 1,
     "classification.pipeline_state": 1,
     "classification.pipeline_complete": 1,
+    **ACTIVITY_PROJECTION,
 }
 
 BROKER_GUARD_TERMS = (
@@ -986,6 +988,18 @@ def assign_captacion_candidate_atomically(
         "pipeline_complete": True,
         "gestion.semantic_review_hold": {"$ne": True},
     })
+    if portal_key(fresh) == "yapo":
+        for field in ACTIVITY_FIELDS:
+            if field in {"origen", "source_portal", "portal", "listing_id"}:
+                continue
+            value = fresh
+            present = True
+            for part in field.split("."):
+                if not isinstance(value, dict) or part not in value:
+                    present = False
+                    break
+                value = value[part]
+            atomic_filter[field] = {"$eq": value} if present else {"$exists": False}
     if scope:
         atomic_filter["listing_id"] = str(fresh.get("listing_id") or "")
         atomic_filter["origen"] = str(scope.get("portal") or "yapo").strip().lower()

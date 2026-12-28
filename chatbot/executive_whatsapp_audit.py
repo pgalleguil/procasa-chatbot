@@ -775,6 +775,9 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
                 if not phone and write:
                     from .captacion_whatsapp import resolve_linked_lid
                     phone = resolve_linked_lid(db, session, peer_lid)
+                    if not phone:
+                        from .captacion_whatsapp import qa_resolve_lid
+                        phone = qa_resolve_lid(db, session, peer_lid)
                 if phone:
                     lid = peer_lid
     finally:
@@ -793,6 +796,11 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
         except Exception:
             logger.warning("EXEC_E2E_PROBE session=%s stage=observation_error",
                            session["session_id"])
+    if write:
+        from .captacion_whatsapp import qa_capture_signed
+        qa_result = qa_capture_signed(db, session, phone, payload, lid)
+        if qa_result:
+            return qa_result
     matched = _authorized_lead(db, phone=phone, user_id=session["user_id"])
     if matched is None and write:
         from .commercial_visit_orchestration import enabled as visit_enabled, owner_request_for_peer, capture_owner_reply

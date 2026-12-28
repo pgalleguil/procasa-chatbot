@@ -125,6 +125,10 @@ def _normalize_message_sent(payload: dict) -> dict:
         "key": {"id": message_id, "fromMe": True, "remoteJid": peer},
         "messageBody": content,
     }
+    # Preserve the provider's timestamp when the flat receipt carries it in data.
+    stamp = data.get("messageTimestamp") or data.get("timestamp")
+    if stamp is not None:
+        msg["messageTimestamp"] = stamp
     return {**payload, "data": {"messages": msg, "success": True}}
 
 
@@ -1064,9 +1068,24 @@ async def executive_session_audit(
         and session["capture_enabled"] is True
     )
     try:
+        # The original body has already been authenticated. Process each
+        # signed message independently; retries are deduplicated by message ID.
+        data = payload.get("data")
+        batch = data.get("messages") if isinstance(data, dict) else None
+        if (payload.get("event") in _ALLOWED_EVENTS and isinstance(batch, list)
+                and len(batch) > 1):
+            if len(batch) > 50:
+                raise HTTPException(status_code=413, detail="message_batch_too_large")
+            statuses = []
+            for item in batch:
+                single = {**payload, "data": {**data, "messages": item}}
+                statuses.append(await asyncio.to_thread(_handle_from_storage, session, single, write))
+            return JSONResponse({"ok": True, "status": "batch_processed", "statuses": statuses})
         status = await asyncio.to_thread(
             _handle_from_storage, session, payload, write,
         )
+    except HTTPException:
+        raise
     except Exception:
         # No traceback, raw payload, phone, message body, token, provider ID,
         # customer JID or lead ID is ever logged here.

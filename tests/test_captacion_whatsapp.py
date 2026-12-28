@@ -401,3 +401,53 @@ def test_authorized_media_stores_marker_not_private_payload(monkeypatch):
     payload.pop("timestamp")
     assert wa.capture_signed(db, session, phone, payload) is None
     db[wa.MESSAGES].insert_one.assert_not_called()
+
+def test_internal_qa_reuses_capture_but_isolates_storage(monkeypatch):
+    from config import Config
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    owner, prop = str(ObjectId()), ObjectId()
+    phone = "+56912345678"
+    session = {"session_id": wa.QA_SESSION, "user_id": owner}
+    now = datetime.now(timezone.utc)
+    doc = {"_id": prop, "origen": "qa_interna", "gestion": {"ejecutivo_id": owner,
+        "assignment_cycle_id": "qa-fixture", "estado": "QA_INTERNA"},
+        "classification": {"state": wa.VISIBLE_CLASSIFICATION_STATES[0]},
+        "details": {"whatsapp_phone": phone}}
+    row = {"_id": wa._thread_key(session, phone), "property_id": prop,
+        "phone": phone, "executive_id": owner, "session_id": wa.QA_SESSION,
+        "assignment_cycle_id": "qa-fixture", "qa_internal": True, "active": True,
+        "linked_at": now-timedelta(seconds=10), "expires_at": now+timedelta(minutes=5)}
+    db = {name: MagicMock() for name in (wa.QA_PROPERTIES, wa.QA_THREADS, wa.QA_MESSAGES,
+        wa.QA_DISPATCHES, Config.CAPTACION_COLLECTION_NAME, wa.THREADS,
+        wa.MESSAGES, wa.DISPATCHES, "leads")}
+    db[wa.QA_THREADS].find_one.return_value = row
+    db[wa.QA_PROPERTIES].find.return_value.limit.return_value = [doc]
+    db[wa.QA_PROPERTIES].find_one.return_value = {"_id": prop}
+    db[wa.QA_DISPATCHES].find.return_value.limit.return_value = []
+    db["leads"].find_one.return_value = None
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    event = {"event": "messages.received", "timestamp": int(now.timestamp()),
+        "data": {"messages": {"key": {"id": "internal-reply", "fromMe": False,
+                                       "remoteJid": "56912345678@s.whatsapp.net"},
+                               "messageBody": "OK"}}}
+    assert wa.qa_capture_signed(db, session, phone, event) == "captacion_qa_captacion_stored"
+    assert db[wa.QA_MESSAGES].insert_one.call_args.args[0]["property_id"] == prop
+    assert db[wa.QA_MESSAGES].insert_one.call_args.args[0]["content"] == "OK"
+    assert wa.qa_office_message(db, phone, "OK", False)
+    assert wa.qa_office_message(db, phone, wa.QA_TEXT, True)
+    assert not wa.qa_office_message(db, phone, "conversación distinta", False)
+    assert not wa.qa_office_message(db, "+56955554444", "OK", False)
+    db[wa.QA_MESSAGES].insert_one.reset_mock()
+    event["data"]["messages"]["messageBody"] = "texto privado distinto"
+    assert wa.qa_capture_signed(db, session, phone, event) == "captacion_qa_ignored"
+    db[wa.QA_MESSAGES].insert_one.assert_not_called()
+    assert wa.qa_capture_signed(db, {**session, "session_id": "999"}, phone, event) is None
+    for name in (Config.CAPTACION_COLLECTION_NAME, wa.THREADS, wa.MESSAGES, wa.DISPATCHES, "leads"):
+        db[name].insert_one.assert_not_called()
+        db[name].update_one.assert_not_called()
+    row["expires_at"] = now - timedelta(seconds=1)
+    assert not wa.qa_office_message(db, phone, "OK", False)
+    assert wa.qa_capture_signed(db, session, phone, event) is None
+    row["expires_at"] = now + timedelta(hours=1)
+    assert not wa.qa_office_message(db, phone, "OK", False)

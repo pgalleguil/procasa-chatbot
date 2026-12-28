@@ -164,6 +164,116 @@ def unlink(db, owner_id, property_id):
     return {"status": "unlinked"}
 
 
+# Short-lived, isolated internal test. No real listing, lead, dispatch,
+# management event or commercial counters may be modified by this route.
+QA_SESSION = "133286"
+QA_PROPERTIES = "captacion_wa_qa_properties"
+QA_THREADS = "captacion_wa_qa_threads"
+QA_MESSAGES = "captacion_wa_qa_messages"
+QA_DISPATCHES = "captacion_wa_qa_dispatches"
+QA_TEXT = "Prueba t\u00e9cnica PROCASA. Por favor responde OK"
+
+
+class _QACaptureDB:
+    """Reuse the actual capture implementation with an isolated write namespace."""
+    def __init__(self, db):
+        self.db = db
+
+    def __getitem__(self, name):
+        return self.db[{
+            Config.CAPTACION_COLLECTION_NAME: QA_PROPERTIES,
+            THREADS: QA_THREADS, MESSAGES: QA_MESSAGES, DISPATCHES: QA_DISPATCHES,
+        }.get(name, name)]
+
+
+def _qa_collection(db):
+    # Dict-backed unit fixtures can omit the optional test collection.
+    return db.get(QA_THREADS) if isinstance(db, dict) else db[QA_THREADS]
+
+
+def _qa_valid(row, phone, now):
+    if not row or row.get("qa_internal") is not True or row.get("active") is not True:
+        return False
+    opened, expires = row.get("linked_at"), row.get("expires_at")
+    if not isinstance(opened, datetime) or not isinstance(expires, datetime):
+        return False
+    if opened.tzinfo is None:
+        opened = opened.replace(tzinfo=timezone.utc)
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return (row.get("session_id") == QA_SESSION and row.get("phone") == phone
+            and row.get("_id") == _hash(QA_SESSION, phone)
+            and isinstance(row.get("assignment_cycle_id"), str)
+            and row["assignment_cycle_id"].startswith("qa-")
+            and opened <= now < expires <= opened + timedelta(minutes=15))
+
+
+def qa_scope(db, phone):
+    if not enabled():
+        return None
+    coll = _qa_collection(db)
+    if coll is None:
+        return None
+    row = coll.find_one({"_id": _hash(QA_SESSION, phone), "active": True,
+                         "qa_internal": True})
+    return row if _qa_valid(row, phone, _now()) else None
+
+
+def qa_office_message(db, phone, text, from_me):
+    """The duplicate office delivery must not create a lead for the test peer.
+
+    Only exact test text or OK, within a live explicit scope, are suppressed.
+    No private message or commercial contact is put in this test collection.
+    """
+    if (from_me and text != QA_TEXT) or (not from_me and text.strip().casefold() != "ok"):
+        return False
+    row = qa_scope(db, phone)
+    if not row:
+        return False
+    # Never suppress ordinary inbound processing if a real lead has appeared.
+    return not bool(db["leads"].find_one({"phone": {"$in": phone_identity_variants(phone)}}, {"_id": 1}))
+
+
+def qa_resolve_lid(db, session, lid):
+    if str(session.get("session_id")) != QA_SESSION or not enabled():
+        return None
+    coll = _qa_collection(db)
+    if coll is None:
+        return None
+    rows = list(coll.find({"session_id": QA_SESSION, "executive_id": session["user_id"],
+                           "active": True, "qa_internal": True,
+                           "expires_at": {"$gt": _now()}}).limit(2))
+    if len(rows) != 1 or not _qa_valid(rows[0], rows[0].get("phone"), _now()):
+        return None
+    phone = rows[0]["phone"]
+    # Existing exact-session reverse resolver, with the same active assignment
+    # and conflict checks, but only against the isolated test collection.
+    return resolve_linked_lid(_QACaptureDB(db), session, lid)
+
+
+def qa_capture_signed(db, session, phone, payload, lid=None):
+    if str(session.get("session_id")) != QA_SESSION:
+        return None
+    row = qa_scope(db, phone)
+    if not row or row.get("executive_id") != session["user_id"]:
+        return None
+    from .executive_pilot_webhook import _parse_message
+    normalized = ({**payload, "event": "messages.upsert"}
+                  if payload.get("event") == "message.sent" else payload)
+    parsed = _parse_message(normalized, phone, lid)
+    if not parsed:
+        return "captacion_qa_ignored"
+    content = parsed["content"]
+    if ((parsed["from_me"] and content != QA_TEXT)
+            or (not parsed["from_me"] and content.strip().casefold() != "ok")):
+        return "captacion_qa_ignored"
+    # Never accept a delivery if a real lead/visit workflow conflicts.
+    if _conflict(db, session, phone):
+        return "captacion_qa_conflict"
+    result = capture_signed(_QACaptureDB(db), session, phone, normalized, lid)
+    return "captacion_qa_" + (result or "not_captured")
+
+
 def _capture_diagnostic(session, reason):
     # Only fixed enums; no contact, property, payload or chat identifiers.
     from .executive_whatsapp_audit import _audit_diagnostic

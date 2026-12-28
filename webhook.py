@@ -4484,6 +4484,16 @@ async def webhook(
         return JSONResponse({"status": "invalid phone"}, status_code=200)
     phone = normalized_contact_phone
 
+    # The Pablo test sender shares the office WhatsApp number. Suppress only
+    # the explicitly registered, expiring QA message/OK delivery; normal
+    # office, lead, and private-chat routing remain unchanged.
+    from chatbot.captacion_whatsapp import QA_TEXT, qa_office_message
+    if text == QA_TEXT or text.casefold() == "ok":
+        from chatbot.storage import get_db as _cap_qa_db
+        if Config.WASENDER_WEBHOOK_SECRET and await loop.run_in_executor(
+                _WEB_THREAD_POOL, lambda: qa_office_message(_cap_qa_db(), phone, text, from_me)):
+            return JSONResponse({"ok": True, "status": "captacion_qa_office_ignored"})
+
     # Explicit, signed office pilot: intercept before commercial intake, SLA,
     # other campaigns and event logging. Even a closed case must not fall
     # through to real CRM while this test scope is enabled.

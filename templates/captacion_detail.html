@@ -2703,7 +2703,7 @@
                             if (!list.children.length) {
                                 const empty = document.createElement('p');
                                 empty.className = 'text-secondary text-center py-4 mb-0';
-                                empty.textContent = 'Todavía no hay mensajes registrados.';
+                                empty.textContent = data.linked ? 'No hay mensajes registrados para esta asignación.' : 'Conversación no vinculada: los contactos fuera del CRM no aparecen aquí.';
                                 list.append(empty);
                             }
                             if (quiet) return;

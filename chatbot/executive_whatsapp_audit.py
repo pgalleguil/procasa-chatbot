@@ -60,6 +60,10 @@ _DIAGNOSTIC_REASONS = frozenset({
     "lid_reverse_verified", "lid_reverse_miss", "lid_reverse_failed",
     "lid_verified_cached", "lid_provider_unmapped", "lid_candidate_cohort_exceeded",
     "lid_http_rate_limit", "lid_http_server", "lid_http_other", "lid_resolved",
+    "captacion_lid_cohort_exceeded", "captacion_lid_reverse_verified",
+    "captacion_lid_reverse_miss", "captacion_link_conflict", "captacion_link_not_current",
+    "captacion_payload_or_time_unverified", "captacion_duplicate",
+    "captacion_outbound_stored", "captacion_inbound_stored", "captacion_inbound_media",
 })
 
 
@@ -768,6 +772,9 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
             peer_lid = _strict_remote_lid(meta[0], meta[1])
             if peer_lid:
                 phone = _verified_lid_phone(db, session=session, lid=peer_lid)
+                if not phone and write:
+                    from .captacion_whatsapp import resolve_linked_lid
+                    phone = resolve_linked_lid(db, session, peer_lid)
                 if phone:
                     lid = peer_lid
     finally:

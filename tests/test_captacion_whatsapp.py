@@ -296,3 +296,108 @@ def test_api_receipt_and_signed_echo_display_once(echo_source):
     assert wa._superseded_receipts(db, scope, "123", [receipt]) == set()
     # Incoming messages never participate in receipt reconciliation.
     assert wa._superseded_receipts(db, scope, "123", [{**echo, "from_me": False}]) == set()
+
+@pytest.mark.parametrize("list_envelope", [False, True])
+def test_linked_lid_captacion_reaches_signed_webhook(monkeypatch, list_envelope):
+    from chatbot import executive_whatsapp_audit as audit
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_EXEC_AUDIT_REVERSE_LID_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_VISIT_PILOT_ENABLED", "0")
+    from chatbot import commercial_visit_orchestration as visits
+    monkeypatch.setattr(visits, "enabled", lambda: False)
+    owner, prop = str(ObjectId()), ObjectId()
+    phone, lid = "+56912345678", "123456789012345@lid"
+    session = {"session_id": "123", "user_id": owner, "token": "test-token"}
+    doc = {"_id": prop, "gestion": {"assignment_cycle_id": "cycle"}}
+    row = {"_id": wa._thread_key(session, phone), "property_id": prop, "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle",
+           "active": True, "linked_at": datetime.now(timezone.utc) - timedelta(minutes=1)}
+    db = {wa.THREADS: MagicMock(), wa.MESSAGES: MagicMock()}
+    db[wa.THREADS].find.return_value.limit.return_value = [row]
+    db[wa.THREADS].find_one.return_value = row
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    monkeypatch.setattr(audit, "_peer_phone", lambda *_: (None, lid))
+    monkeypatch.setattr(audit, "_verified_lid_phone", lambda *a, **k: None)
+    monkeypatch.setattr(audit, "_authorized_lead", lambda *a, **k: None)
+    lookup = MagicMock(return_value=lid)
+    monkeypatch.setattr(audit, "_cached_lid_from_pn", lookup)
+    payload = {"event": "messages.received", "timestamp": int(datetime.now(timezone.utc).timestamp()),
+               "data": {"messages": {"key": {"id": "reply-1", "fromMe": False, "remoteJid": lid},
+                                      "messageBody": "Sí, me interesa"}}}
+    if list_envelope:
+        payload["data"]["messages"] = [payload["data"]["messages"]]
+    assert audit._handle_authorized(db, session, payload, write=True) == "captacion_stored"
+    lookup.assert_called_once_with(phone, session)
+    assert db[wa.MESSAGES].insert_one.call_args.args[0]["property_id"] == prop
+    assert db[wa.MESSAGES].insert_one.call_args.args[0]["from_me"] is False
+    # A private/unmapped event never persists content.
+    db[wa.MESSAGES].insert_one.reset_mock()
+    lookup.return_value = "111111111111111@lid"
+    assert audit._handle_authorized(db, session, payload, write=True) == "ignored"
+    db[wa.MESSAGES].insert_one.assert_not_called()
+    # Dry-run must not resolve a new captacion LID or store.
+    lookup.reset_mock()
+    assert audit._handle_authorized(db, session, payload, write=False) == "ignored"
+    lookup.assert_not_called()
+    db[wa.MESSAGES].insert_one.assert_not_called()
+
+
+@pytest.mark.parametrize("condition", ["different_cycle", "conflicting_flow", "oversized", "duplicate_phone", "wrong_session"])
+def test_linked_lid_fails_closed(monkeypatch, condition):
+    from chatbot import executive_whatsapp_audit as audit
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    monkeypatch.setenv("PROCASA_EXEC_AUDIT_REVERSE_LID_ENABLED", "1")
+    owner, prop = str(ObjectId()), ObjectId()
+    phone, lid = "+56912345678", "123456789012345@lid"
+    session = {"session_id": "123", "user_id": owner, "token": "test-token"}
+    doc = {"_id": prop, "gestion": {"assignment_cycle_id": "cycle"}}
+    row = {"_id": wa._thread_key(session, phone), "property_id": prop, "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle"}
+    current = {**session, "session_id": "999"} if condition == "wrong_session" else session
+    if condition == "different_cycle":
+        row["assignment_cycle_id"] = "old"
+    rows = [row] * (13 if condition == "oversized" else 2 if condition == "duplicate_phone" else 1)
+    db = {wa.THREADS: MagicMock()}
+    db[wa.THREADS].find.return_value.limit.return_value = rows
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, current))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: condition == "conflicting_flow")
+    lookup = MagicMock(return_value=lid)
+    monkeypatch.setattr(audit, "_cached_lid_from_pn", lookup)
+    assert wa.resolve_linked_lid(db, session, lid) is None
+    lookup.assert_not_called()
+
+
+def test_authorized_media_stores_marker_not_private_payload(monkeypatch):
+    monkeypatch.setenv("PROCASA_CAPTACION_WA_ENABLED", "1")
+    owner, prop = str(ObjectId()), ObjectId()
+    phone = "+56912345678"
+    session = {"session_id": "123", "user_id": owner}
+    doc = {"_id": prop, "gestion": {"assignment_cycle_id": "cycle"}}
+    row = {"_id": wa._thread_key(session, phone), "property_id": prop, "phone": phone,
+           "executive_id": owner, "session_id": "123", "assignment_cycle_id": "cycle",
+           "linked_at": datetime.now(timezone.utc) - timedelta(minutes=1)}
+    db = {wa.THREADS: MagicMock(), wa.MESSAGES: MagicMock()}
+    db[wa.THREADS].find_one.return_value = row
+    monkeypatch.setattr(wa, "_session_for_user", lambda *_: ({}, session))
+    monkeypatch.setattr(wa, "_property", lambda *_: (doc, phone))
+    monkeypatch.setattr(wa, "_conflict", lambda *_: False)
+    payload = {"event": "messages.received", "timestamp": int(datetime.now(timezone.utc).timestamp()),
+               "data": {"messages": {"key": {"id": "audio-reply", "fromMe": False,
+                                      "remoteJid": "56912345678@s.whatsapp.net"},
+                                      "message": {"audioMessage": {"url": "PRIVATE_DATA", "mediaKey": "SECRET_DATA"}}}}}
+    assert wa.capture_signed(db, session, phone, payload) == "captacion_stored"
+    entry = db[wa.MESSAGES].insert_one.call_args.args[0]
+    assert entry["media_marker"] == "audio" and entry["from_me"] is False
+    assert "PRIVATE_DATA" not in str(entry) and "SECRET_DATA" not in str(entry)
+    db[wa.MESSAGES].insert_one.reset_mock()
+    payload["data"]["messages"]["key"]["remoteJid"] = "56955554444@s.whatsapp.net"
+    assert wa.capture_signed(db, session, phone, payload) is None
+    db[wa.MESSAGES].insert_one.assert_not_called()
+    # Old/unknown timestamp cannot be converted to a valid response.
+    payload["data"]["messages"]["key"]["remoteJid"] = "56912345678@s.whatsapp.net"
+    payload.pop("timestamp")
+    assert wa.capture_signed(db, session, phone, payload) is None
+    db[wa.MESSAGES].insert_one.assert_not_called()

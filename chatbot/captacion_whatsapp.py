@@ -164,6 +164,103 @@ def unlink(db, owner_id, property_id):
     return {"status": "unlinked"}
 
 
+def _capture_diagnostic(session, reason):
+    # Only fixed enums; no contact, property, payload or chat identifiers.
+    from .executive_whatsapp_audit import _audit_diagnostic
+    _audit_diagnostic(session, reason)
+
+
+def resolve_linked_lid(db, session, lid):
+    """Resolve an otherwise unmapped LID only against explicit active commercial links.
+
+    This does not authorize capture by itself. The existing capture_signed path
+    repeats the exact property/cycle/session/phone/conflict checks before parsing.
+    Never query reverse identity for a raw listing phone or a private chat peer.
+    """
+    from .executive_whatsapp_audit import _cached_lid_from_pn, _LID
+    if (not enabled() or not _LID.fullmatch(str(lid or ""))
+            or os.getenv("PROCASA_EXEC_AUDIT_REVERSE_LID_ENABLED", "1") != "1"):
+        return None
+    try:
+        _, current = _session_for_user(db, session["user_id"])
+    except Blocked:
+        return None
+    if (current["session_id"] != session["session_id"]
+            or current.get("token") != session.get("token")):
+        return None
+    # Current user/session, explicit commercial links only. Fail closed on
+    # an oversized cohort rather than silently selecting a subset.
+    rows = list(db[THREADS].find({
+        "session_id": str(session["session_id"]), "executive_id": session["user_id"],
+        "active": True, "opt_out": {"$ne": True},
+    }, {"property_id": 1, "executive_id": 1, "session_id": 1,
+        "phone": 1, "assignment_cycle_id": 1}).limit(13))
+    if len(rows) > 12:
+        _capture_diagnostic(session, "captacion_lid_cohort_exceeded")
+        return None
+    candidates = []
+    for row in rows:
+        try:
+            doc, phone = _property(db, row["property_id"], session["user_id"])
+        except (Blocked, KeyError):
+            continue
+        if (row.get("_id") == _thread_key(session, phone)
+                and _same_thread(row, doc, session, phone)
+                and not _conflict(db, session, phone)):
+            candidates.append(phone)
+    if len(candidates) != len(set(candidates)):
+        return None
+    # Bounded provider queries; reuse the existing per-session token cache.
+    # Match the lead resolver's maximum four concurrent read-only lookups.
+    from concurrent.futures import ThreadPoolExecutor
+    if not candidates:
+        return None
+    with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as pool:
+        observed = list(pool.map(lambda phone: _cached_lid_from_pn(phone, session), candidates))
+    matches = [phone for phone, resolved in zip(candidates, observed) if resolved == lid]
+    if len(matches) == 1:
+        _capture_diagnostic(session, "captacion_lid_reverse_verified")
+        return matches[0]
+    _capture_diagnostic(session, "captacion_lid_reverse_miss")
+    return None
+
+
+def _parse_authorized_media(payload, phone, lid):
+    """Represent an authorized inbound attachment by a fixed marker only.
+
+    Never fetch or retain attachment content, captions, URLs, filenames or keys.
+    A receipt outside the verified timestamp/identity boundary is still rejected.
+    """
+    from .executive_whatsapp_audit import _event_metadata
+    from .executive_pilot_webhook import _remote_contact, _remote_lid, _message_timestamp
+    meta = _event_metadata(payload)
+    if not meta or meta[2]:
+        return None
+    key, msg, _ = meta
+    peer = _remote_contact(key, msg, from_me=False)
+    if peer != phone and not (peer is None and lid and _remote_lid(key, msg) == lid):
+        return None
+    pid = str(key.get("id") or msg.get("id") or "").strip()
+    if not pid or len(pid) > 256:
+        return None
+    body = msg.get("message")
+    if not isinstance(body, dict):
+        return None
+    kinds = {"audioMessage": "audio", "imageMessage": "imagen",
+             "videoMessage": "video", "documentMessage": "documento",
+             "stickerMessage": "sticker"}
+    present = [name for name in kinds if isinstance(body.get(name), dict)]
+    if len(present) != 1:
+        return None
+    stamp, source = _message_timestamp(msg, payload)
+    if source != "provider":
+        return None
+    kind = kinds[present[0]]
+    return {"provider_message_id": pid, "from_me": False,
+            "content": "[Respuesta con " + kind + " recibida; adjunto no importado]",
+            "timestamp": stamp, "timestamp_source": source, "media_marker": kind}
+
+
 def capture_signed(db, session, phone, payload, lid=None):
     """Only called after the existing signed webhook and higher-priority routing."""
     if not enabled():
@@ -176,14 +273,19 @@ def capture_signed(db, session, phone, payload, lid=None):
         doc, current_phone = _property(db, row["property_id"], session["user_id"])
         if (current_session["session_id"] != session["session_id"] or current_phone != phone
                 or not _same_thread(row, doc, session, phone) or _conflict(db, session, phone)):
+            _capture_diagnostic(session, "captacion_link_conflict")
             return None
     except Blocked:
+        _capture_diagnostic(session, "captacion_link_not_current")
         return None
     from .executive_pilot_webhook import _parse_message
     if payload.get("event") == "message.sent":
         payload = {**payload, "event": "messages.upsert"}
     parsed = _parse_message(payload, phone, lid)
+    if parsed is None:
+        parsed = _parse_authorized_media(payload, phone, lid)
     if not parsed or parsed.get("timestamp_source") != "provider":
+        _capture_diagnostic(session, "captacion_payload_or_time_unverified")
         return None
     try:
         stamp = datetime.fromisoformat(parsed["timestamp"].replace("Z", "+00:00"))
@@ -222,6 +324,8 @@ def capture_signed(db, session, phone, payload, lid=None):
                "assignment_cycle_id": _assignment_cycle(doc),
                "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"],
                "source": "signed_webhook", "provider_message_id": parsed["provider_message_id"]}
+    if parsed.get("media_marker"):
+        message["media_marker"] = parsed["media_marker"]
     duplicate = False
     try:
         db[MESSAGES].insert_one(message)
@@ -242,7 +346,11 @@ def capture_signed(db, session, phone, payload, lid=None):
                 _register_management(db, session["user_id"], doc["_id"], attempt["_id"],
                                      _assignment_cycle(doc), attempt.get("result_at") or stamp)
     if duplicate:
+        _capture_diagnostic(session, "captacion_duplicate")
         return "captacion_duplicate"
+    _capture_diagnostic(session, "captacion_outbound_stored" if parsed["from_me"]
+                        else "captacion_inbound_media" if parsed.get("media_marker")
+                        else "captacion_inbound_stored")
     if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
         db[THREADS].update_one({"_id": row["_id"]}, {"$set": {"opt_out": True, "active": False}})
     return "captacion_stored"
@@ -515,3 +623,4 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
 def ensure_indexes(db):
     db[MESSAGES].create_index([("thread_id", 1), ("timestamp", -1)], name="captacion_wa_thread_time")
     db[DISPATCHES].create_index([("thread_id", 1), ("content_sha256", 1), ("created_at", -1)], name="captacion_wa_dispatch_match")
+    db[THREADS].create_index([("session_id", 1), ("executive_id", 1), ("active", 1)], name="captacion_wa_active_session")

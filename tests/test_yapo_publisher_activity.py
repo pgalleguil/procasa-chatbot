@@ -13,7 +13,7 @@ from yapo_publisher_activity import ACTIVITY_BLOCK_REASON, detect_yapo_publisher
 def candidate(state="INCIERTO"):
     return {
         "origen": "yapo", "listing_id": "12345678", "title": "Departamento 3D 2B",
-        "descripcion": "Departamento en arriendo. Contacto por whapp de corredora:",
+        "descripcion": "Departamento en arriendo, cercano al parque.",
         "comuna_slug": "nunoa", "pipeline_complete": True, "processing_state": "CLASSIFIED",
         "pipeline_state": "CLASSIFIED", "availability_status": "ACTIVO",
         "availability_checked_at": datetime.now(timezone.utc),

@@ -22,6 +22,7 @@ from chatbot.constants import CHILE_TZ
 
 from captacion_assignment_eligibility import calculate_assignment_eligibility, can_assign_property
 from yapo_publisher_activity import ACTIVITY_FIELDS, ACTIVITY_PROJECTION
+from yapo_text_broker_veto import TEXT_PROJECTION, TEXT_FIELDS
 from captacion_contact_identity import (
     get_contact_identity_evidence,
     get_contact_identity_evidence_batch,
@@ -170,6 +171,7 @@ ACTIVE_WORKABLE_BACKLOG_PROJECTION = {
     "classification.conflict_state": 1,
     "classification.pipeline_state": 1,
     "classification.pipeline_complete": 1,
+    **TEXT_PROJECTION,
     **ACTIVITY_PROJECTION,
 }
 
@@ -989,7 +991,7 @@ def assign_captacion_candidate_atomically(
         "gestion.semantic_review_hold": {"$ne": True},
     })
     if portal_key(fresh) == "yapo":
-        for field in ACTIVITY_FIELDS:
+        for field in (*ACTIVITY_FIELDS, *TEXT_FIELDS):
             if field in {"origen", "source_portal", "portal", "listing_id"}:
                 continue
             value = fresh

@@ -209,6 +209,7 @@ jobs:
             tests: >-
               tests/test_captacion_yapo_visibility.py
               tests/test_yapo_publisher_activity.py
+              tests/test_yapo_text_broker_veto.py
               tests/test_captacion_filter_facets.py
               tests/test_captacion_operational.py
               tests/test_captacion_extraction_dates.py

@@ -127,3 +127,14 @@ def test_dynamic_preview_blocks_before_distributor():
     preview = bridge.preview(["12345678"])
     assert preview["token"] is None
     assert preview["excluded"]["publicador_con_otro_anuncio_inmobiliario"] == 1
+
+
+def test_legacy_card_id_without_url_still_blocks_verified_same_publisher():
+    doc = candidate()
+    doc["publisher_more_ads"]["real_estate_listing_cards"][0].pop("url")
+    assert detect_yapo_publisher_activity(doc)["additional_listing_ids"] == ["87654321"]
+    assert not can_assign_property(doc)["assignment_ready"]
+    doc["yapo_batch_classification"] = {
+        "property_activity_audit": {"duplicates": [{"listing_id": "87654321"}]}
+    }
+    assert detect_yapo_publisher_activity(doc) is None

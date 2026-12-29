@@ -119,7 +119,7 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     if (type(cap) is not int or not 1 <= cap <= c.LIMIT or type(interval) is not int or not 30 <= interval <= 3600
             or not isinstance(start,str) or not isinstance(end,str)
             or any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', x) for x in (start,end))
-            or not '09:00' <= start < end <= '19:00' or local.weekday() >= 5 or local.strftime('%H:%M') >= end):
+            or not '09:00' <= start < end <= '20:00' or local.weekday() >= 5 or local.strftime('%H:%M') >= end):
         raise wa.Blocked('horario_o_limite_invalido')
     items = manifest['items']; team = dict(c.current_team(db,local.date()))
     if not isinstance(items,list) or not 1 <= len(items) <= min(100, len(team)*cap):

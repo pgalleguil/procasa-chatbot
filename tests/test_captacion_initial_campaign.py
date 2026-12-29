@@ -207,6 +207,28 @@ def test_dispatch_approved_exact_batch_reuses_crm_sender_once(db, monkeypatch, b
     assert db[campaign.RESERVATIONS].find_one()["state"]=="ACCEPTED"
 
 
+def test_first_contact_pending_validation_reaches_final_sender_fence(db, monkeypatch):
+    uid,doc,phone=_approved_fixture(db,monkeypatch,consent=False)
+    db[campaign.APPROVALS].update_one({"_id":"batch-fixture"},
+        {"$set":{"items.0.permissions_confirmed":True,"items.0.allow_pending_validation":True}})
+    coll=campaign.Config.get_captacion_collection(db)
+    coll.update_one({"_id":doc["_id"]},{"$set":{
+        "classification.assignment_ready":False,"classification.exclude_from_assignment":True,
+        "availability_checked_at":NOW-timedelta(days=8)}})
+    monkeypatch.setattr(campaign,"can_assign_property",lambda *_:{
+        "assignment_ready":False,"assignment_block_reasons":["owner_probability_missing","explicitly_excluded"]})
+    def sender(db_,owner,prop,text,request,*,pre_provider_check):
+        fresh=coll.find_one({"_id":doc["_id"]})
+        assert pre_provider_check(fresh,phone,"fixture-thread","fixture-dispatch")
+        fresh["availability_status"]="DESACTIVADO"
+        assert not pre_provider_check(fresh,phone,"fixture-thread","fixture-dispatch")
+        return {"status":"blocked"}
+    result=campaign.dispatch_approved(db,batch_id="batch-fixture",owner_id=uid,
+        property_id=str(doc["_id"]),clock=lambda:NOW,sender=sender)
+    assert result["status"]=="blocked"
+    assert db[campaign.RESERVATIONS].find_one()["state"]=="BLOCKED"
+
+
 def test_dispatch_requires_owner_opt_in_and_exact_text(db, monkeypatch):
     from unittest.mock import Mock
     uid, doc, phone=_approved_fixture(db,monkeypatch,consent=False)

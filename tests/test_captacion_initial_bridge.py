@@ -73,6 +73,40 @@ def test_existing_permissions_confirmation_respects_withdrawal(setup):
         history_check=lambda _:True,sender=sender)['status']=='blocked'
     sender.assert_not_called()
 
+def test_local_first_contact_allows_pending_technical_metadata(setup,monkeypatch):
+    db,uid,doc,phone,reviewer,plan=setup
+    coll=c.Config.get_captacion_collection(db)
+    coll.update_one({'_id':doc['_id']},{'$set':{
+        'classification.assignment_ready':False,'classification.exclude_from_assignment':True,
+        'availability_checked_at':NOW-timedelta(days=7)}})
+    monkeypatch.setattr(c,'can_assign_property',lambda *_:{
+        'assignment_ready':False,'assignment_block_reasons':[
+            'explicitly_excluded','classification_not_final_or_not_persisted',
+            'owner_probability_missing','no_auditable_final_decision']})
+    with pytest.raises(c.wa.Blocked,match='ficha_no_elegible'):
+        approve(setup)
+    result=b.approve_manifest(db,plan,reviewer,now=NOW,history_check=lambda _:True,
+        permissions_confirmed=True,allow_pending_validation=True)
+    assert db[c.APPROVALS].find_one()['items'][0]['allow_pending_validation'] is True
+    sender=Mock(return_value={'status':'accepted'})
+    b.dispatch(db,result['batch_id'],result['token'],uid,str(doc['_id']),
+        now=NOW,history_check=lambda _:True,sender=sender)
+    assert sender.call_count==1
+
+def test_local_first_contact_does_not_override_hard_broker_or_removal(setup,monkeypatch):
+    db,uid,doc,phone,reviewer,plan=setup
+    monkeypatch.setattr(c,'can_assign_property',lambda *_:{
+        'assignment_ready':False,'assignment_block_reasons':['owner_probability_missing','hard_broker_veto']})
+    with pytest.raises(c.wa.Blocked,match='ficha_no_elegible'):
+        b.approve_manifest(db,plan,reviewer,now=NOW,history_check=lambda _:True,
+            permissions_confirmed=True,allow_pending_validation=True)
+    monkeypatch.setattr(c,'can_assign_property',lambda *_:{'assignment_ready':True})
+    c.Config.get_captacion_collection(db).update_one({'_id':doc['_id']},
+        {'$set':{'availability_status':'DESACTIVADO'}})
+    with pytest.raises(c.wa.Blocked,match='ficha_no_elegible'):
+        b.approve_manifest(db,plan,reviewer,now=NOW,history_check=lambda _:True,
+            permissions_confirmed=True,allow_pending_validation=True)
+
 def test_manifest_edit_blocked(setup):
     setup[-1]['items'][0]['text']='changed'
     with pytest.raises(c.wa.Blocked,match='lote_modificado'):approve(setup)
@@ -116,6 +150,17 @@ def test_provider_log_match_and_incomplete():
     assert b.provider_history_clear(['+56999999999'],get=get,token='fixture')
     assert not b.provider_history_clear(['+56912345678'],get=get,token='fixture')
     assert not b.provider_history_clear(['+56999999999'],get=lambda *a:[{'id':1,'log_messages':False}],token='fixture')
+
+def test_provider_history_reads_past_third_page():
+    requested=[]
+    def get(path, token, params=None):
+        if path=='/whatsapp-sessions':
+            return [{'id':1,'log_messages':True}]
+        requested.append(params['page'])
+        return {'data':[{'to':'+56912345678'}] if params['page']==6 else [],'last_page':6}
+    assert b.provider_history_clear(['+56999999999'],get=get,token='fixture')
+    assert requested==list(range(1,7))
+    assert not b.provider_history_clear(['+56912345678'],get=get,token='fixture')
 
 def test_lower_cap_atomic(setup):
     db,uid,*_=setup
@@ -178,7 +223,7 @@ def test_separate_local_approval_token_and_explicit_confirmation(setup, monkeypa
     approve_call.reset_mock()
     assert client.post(path,json={**payload,'permissions_confirmed':False},headers=headers).status_code==400
     assert client.post(path,json={**payload,'permissions_confirmed':True},headers=headers).status_code==200
-    approve_call.assert_called_once_with(db,plan,reviewer,permissions_confirmed=True)
+    approve_call.assert_called_once_with(db,plan,reviewer,permissions_confirmed=True,allow_pending_validation=True)
     monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN','a'*64)
     assert client.post(path,json=payload,headers=headers).status_code==403
     monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED')

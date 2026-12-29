@@ -4114,6 +4114,11 @@
                     <div class="captacion-progress-context" title="Los cálculos se realizan según la hora de Chile.">
                         {% if captacion_goal.mode == 'individual' %}{{ captacion_goal.name }}{% else %}Equipo activo de captación{% endif %} · Todas las extracciones
                     </div>
+                    {% if user_role in ['admin', 'supervisor', 'jefatura'] %}
+                    <a href="/captacion/mensajeria-inicial" class="captacion-progress-context captacion-report-link">
+                        <i class="fa-solid fa-message"></i> Mensajería inicial
+                    </a>
+                    {% endif %}
                     {% if user_role == 'admin' %}
                     <a href="/captacion/reporte-semanal" class="captacion-progress-context captacion-report-link">
                         <i class="fa-solid fa-file-circle-check"></i> Reporte semanal

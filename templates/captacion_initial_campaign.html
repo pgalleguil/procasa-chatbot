@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mensajería inicial | PROCASA</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#183044;background:#f2f5f8}
+body{margin:0} main{max-width:1120px;margin:auto;padding:32px 20px}
+a{color:#145b99} h1{margin:15px 0 4px} p{line-height:1.5}
+.notice{border:1px solid #d2dbe4;border-left:5px solid #b57d00;background:#fffaf0;padding:16px;border-radius:8px}
+.summary{margin:20px 0;display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.badge{background:white;padding:12px 16px;border:1px solid #d7e2eb;border-radius:8px}
+button{font:inherit;border:0;border-radius:7px;padding:10px 17px;background:#145b99;color:#fff;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:15px}
+.card{background:white;border:1px solid #d7e2eb;border-radius:12px;padding:18px}
+.card h2{font-size:18px;margin:0 0 10px}.muted{color:#637689;font-size:14px}
+li{margin:5px 0;overflow-wrap:anywhere} ul{padding-left:20px}
+.listing{padding:10px 0;border-top:1px solid #e9eef2}
+.state{display:inline-block;font-size:12px;padding:4px 8px;border-radius:5px;background:#eef5f9}
+.ok{color:#126339}.warn{color:#875b00}.error{color:#a02020}
+</style>
+</head>
+<body><main>
+<a href="/captacion">← Volver a Captaciones</a>
+<h1>Mensajería inicial</h1>
+<p class="muted">Planifica el primer contacto desde el ejecutivo asignado, sin duplicar gestiones.</p>
+<div class="notice"><strong>Modo de simulación</strong><br>No se envían mensajes ni se modifican fichas. Solo se considerarán contactos con autorización verificable y sin restricciones.</div>
+<div class="summary">
+<div class="badge">Cupo diario: <strong>5 por ejecutivo</strong></div>
+<div class="badge" id="total">Listos: —</div>
+<div class="badge" id="date">Fecha: —</div>
+<button type="button" id="refresh">Actualizar selección</button>
+</div>
+<p id="status" role="status"></p>
+<div class="grid" id="teams"></div>
+</main>
+<script>
+const labels={
+ telefono_no_verificado:"Teléfono no verificado",gestion_previa_o_asignacion:"Gestión previa o asignación distinta",
+ whatsapp_previo:"WhatsApp anterior",contacto_otro_flujo:"Otro flujo CRM",corredor_confirmado:"Corredor confirmado",
+ telefono_duplicado:"Teléfono en varias fichas",reserva_previa:"Contacto reservado anteriormente",
+ clasificacion_no_confirmada:"Clasificación no confirmada",bloqueo_clasificacion:"Bloqueo de clasificación",
+ vigencia_no_verificada:"Vigencia pendiente",ciclo_no_verificado:"Ciclo de asignación pendiente",
+ no_contactar:"No contactar",autorizacion_whatsapp_pendiente:"Autorización de WhatsApp pendiente"
+};
+function el(parent,tag,text,cls){const node=document.createElement(tag);if(text!=null)node.textContent=text;
+ if(cls)node.className=cls;parent.append(node);return node}
+function renderItem(parent,row,ready){
+ const div=el(parent,"div",null,"listing");
+ const link=el(div,"a","Ver ficha");link.href="/captacion/"+encodeURIComponent(row.property_id)+"?source=captacion_list";
+ el(div,"div",row.phone_masked+" · "+(row.classification||"Sin clasificación"),"muted");
+ el(div,"span",ready?"Lista para revisión":row.reasons.map(x=>labels[x]||x).join(" · ")||"Cupo completo","state "+(ready?"ok":"warn"));
+}
+async function load(){
+ const btn=document.getElementById("refresh"),status=document.getElementById("status"),grid=document.getElementById("teams");
+ btn.disabled=true;status.className="muted";status.textContent="Comprobando historial y cupos…";grid.replaceChildren();
+ try{
+ const response=await fetch("/api/captacion/campana-inicial/preview",{cache:"no-store",credentials:"same-origin"});
+ if(!response.ok)throw Error("No fue posible consultar la selección");
+ const result=await response.json();
+ document.getElementById("total").textContent="Listos para revisión: "+result.ready_total;
+ document.getElementById("date").textContent="Fecha: "+result.local_date;
+ for(const team of result.data){
+  const card=el(grid,"section",null,"card");el(card,"h2",team.executive);
+  el(card,"p", "Reservados: "+team.used+" / 5 · Cupo restante: "+team.remaining,"muted");
+  el(card,"p","Fichas revisadas: "+team.inspected+(team.truncated?" (consulta acotada)":""),"muted");
+  el(card,"h3","Listos para revisión");if(!team.ready.length)el(card,"p","No hay contactos habilitados.","muted");
+  team.ready.forEach(row=>renderItem(card,row,true));
+  const ids=new Set(team.ready.map(i=>i.property_id));
+  const others=team.preliminary.filter(i=>!ids.has(i.property_id));
+  el(card,"h3","Preselección pendiente");
+  if(!others.length)el(card,"p","Sin fichas preliminares pendientes.","muted");
+  others.forEach(row=>renderItem(card,row,false));
+  if(Object.keys(team.blocked_reasons).length){el(card,"h3","Motivos de exclusión");const ul=el(card,"ul");
+   for(const [key,count] of Object.entries(team.blocked_reasons))el(ul,"li",(labels[key]||key)+": "+count,"muted");}
+ }
+ status.textContent="Selección actualizada. No se ha enviado ningún mensaje.";
+ }catch(e){status.className="error";status.textContent=e.message;}
+ finally{btn.disabled=false}
+}
+document.getElementById("refresh").addEventListener("click",load);load();
+</script>
+</body></html>

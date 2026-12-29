@@ -555,8 +555,11 @@ def capture_signed(db, session, phone, payload, lid=None):
     if parsed["from_me"]:
         message.update(_dispatch_attribution(db, row, doc, parsed, stamp))
     else:
-        from .captacion_reply_classification import classify_reply
-        message["reply_classification"] = classify_reply(parsed["content"])
+        from .captacion_reply_classification import reply_details
+        detail = reply_details(parsed["content"], operation=doc.get("operacion"))
+        message.update(reply_classification=detail["category"], reply_detail=detail["detail"],
+                       reply_label=detail["label"], reply_followup_requested=detail["followup_requested"],
+                       reply_review_required=detail["requires_review"])
     duplicate = False
     try:
         db[MESSAGES].insert_one(message)
@@ -670,14 +673,15 @@ def history(db, owner_id, property_id, before=None):
         query["$or"] = [{"timestamp": {"$lt": marker["timestamp"]}},
                         {"timestamp": marker["timestamp"], "_id": {"$lt": before}}]
     rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1, "source": 1,
-                                       "management_origin": 1, "reply_classification": 1, "dispatch_id": 1})
+                                       "management_origin": 1, "reply_classification": 1, "reply_detail": 1, "reply_label": 1,
+                                       "reply_followup_requested": 1, "reply_review_required": 1, "dispatch_id": 1})
                 .sort([("timestamp", -1), ("_id", -1)]).limit(101))
     cursor = rows[99]["_id"] if len(rows) > 100 else None
     rows = rows[:100]
     superseded = _superseded_receipts(db, scope, session["session_id"], rows)
     rows = [m for m in rows if m["_id"] not in superseded]
     from .crm_executive_outbound import _enabled_session_ids
-    from .captacion_reply_classification import LABELS, classify_reply
+    from .captacion_reply_classification import reply_details
     def display_message(m):
         result = {"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"], "content": m["content"]}
         if m["from_me"]:
@@ -686,9 +690,12 @@ def history(db, owner_id, property_id, before=None):
                 origin = ORIGIN_EXECUTIVE if m.get("source") == "api_receipt" else "UNKNOWN"
             result["management_origin"] = origin
         else:
-            classification = m.get("reply_classification") or classify_reply(m["content"])
-            result["reply_classification"] = classification
-            result["reply_label"] = LABELS.get(classification, classification)
+            detail = reply_details(m["content"], operation=doc.get("operacion"))
+            result["reply_classification"] = m.get("reply_classification") if m.get("reply_detail") else detail["category"]
+            result["reply_detail"] = m.get("reply_detail") or detail["detail"]
+            result["reply_label"] = m.get("reply_label") or detail["label"]
+            result["reply_followup_requested"] = m.get("reply_followup_requested", detail["followup_requested"])
+            result["reply_review_required"] = m.get("reply_review_required", detail["requires_review"])
         return result
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
             "send_locked": bool(row.get("send_lock")),

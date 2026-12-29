@@ -32,6 +32,17 @@ li{margin:5px 0;overflow-wrap:anywhere} ul{padding-left:20px}
 <textarea id="manifest" rows="6" style="width:100%" placeholder="Pega el lote borrador exportado por el scraper"></textarea><button id="reviewManifest" type="button">Revisar lote</button>
 <div id="manifestReview"></div><button id="approveManifest" type="button" disabled>Autorizar lote revisado</button><p id="approvedToken" role="status"></p></section>
 {% endif %}
+{% if admin_test_enabled %}
+<section class="card" id="prueba-admin" style="margin:16px 0"><h2>Prueba interna al administrador</h2>
+<p id="adminTestTarget" class="muted">Validando destinatario de prueba…</p>
+<label>Desde ejecutivo <select id="adminTestExecutive"></select></label>
+<label><input type="checkbox" id="adminTestConfirm"> Confirmo enviar una prueba a mi WhatsApp registrado</label>
+<button id="adminTestSend" type="button" disabled>Enviar prueba</button>
+<button id="adminTestRefresh" type="button">Actualizar respuestas</button>
+<p id="adminTestStatus" role="status"></p>
+<div id="adminTestResults"></div>
+<p class="muted">Responde con PRUEBA PROCASA y el código que recibirás, seguido de tu texto. La prueba no crea leads ni gestiones de captación.</p></section>
+{% endif %}
 <div class="summary">
 <div class="badge">Cupo diario: <strong>5 por ejecutivo</strong></div>
 <div class="badge" id="total">Listos: —</div>
@@ -91,6 +102,16 @@ const approveButton=document.getElementById('approveManifest');
 document.getElementById('manifest').oninput=()=>{reviewed=null;approveButton.disabled=true;document.getElementById('manifestReview').replaceChildren()};
 document.getElementById('reviewManifest').onclick=()=>{const area=document.getElementById('manifestReview');area.replaceChildren();reviewed=null;approveButton.disabled=true;try{const data=JSON.parse(document.getElementById('manifest').value);if(!Array.isArray(data.items)||!data.items.length||data.items.length>100)throw Error('Lote vacío o inválido');for(const item of data.items){const card=el(area,'div',null,'listing');const a=el(card,'a','Ficha '+item.property_id);a.href='/captacion/'+encodeURIComponent(item.property_id);el(card,'p',item.text);el(card,'small','Ejecutivo: '+item.executive_id)}el(area,'p','Fecha '+data.local_date+' · máximo '+data.limit+' por ejecutivo');reviewed=data;approveButton.disabled=false}catch(e){el(area,'p',e.message,'error')}};
 approveButton.onclick=async()=>{if(!reviewed)return;approveButton.disabled=true;const status=document.getElementById('approvedToken');try{const response=await fetch('/api/captacion/campana-inicial/approve',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(reviewed)});const data=await response.json();if(!response.ok)throw Error(data.detail||'No aprobado');status.textContent='Lote '+data.batch_id+' · token de una sola entrega: '+data.token+' · vence '+data.expires_at;reviewed=null;document.getElementById('manifest').value='';}catch(e){status.textContent=e.message}};
+{% endif %}
+{% if admin_test_enabled %}
+const probePath='/api/captacion/campana-inicial/admin-test',probeSelect=document.getElementById('adminTestExecutive'),probeConfirm=document.getElementById('adminTestConfirm'),probeSend=document.getElementById('adminTestSend'),probeStatus=document.getElementById('adminTestStatus');
+let probeBusy=false;
+function probeButton(){probeSend.disabled=probeBusy||!probeConfirm.checked||!probeSelect.value;}
+probeConfirm.onchange=probeButton;probeSelect.onchange=probeButton;
+async function loadProbe(){try{const r=await fetch(probePath,{cache:'no-store',credentials:'same-origin'});const d=await r.json();if(!r.ok)throw Error(d.detail||'Prueba no disponible');document.getElementById('adminTestTarget').textContent='Destino exclusivo: tu teléfono registrado '+d.phone_masked;const prev=probeSelect.value;probeSelect.replaceChildren(new Option('Selecciona ejecutivo',''));for(const e of d.executives)probeSelect.add(new Option(e.name,e.id));probeSelect.value=prev;const results=document.getElementById('adminTestResults');results.replaceChildren();const labels={accepted:'Aceptado por WaSender',accepted_without_provider_id:'Aceptación sin ID; revisar',delivery_unknown:'Resultado incierto',provider_attempt:'En proceso',blocked:'Bloqueado',rejected:'Rechazado'};for(const j of d.jobs){const card=el(results,'div',null,'listing');el(card,'strong',j.executive+' · '+(labels[j.state]||j.state));el(card,'p',j.message,'muted');el(card,'p',j.outbound_captured?'Envío confirmado por webhook':'Webhook de envío pendiente','muted');if(!j.replies.length)el(card,'p','Respuesta pendiente.');for(const reply of j.replies)el(card,'p',reply.text+' → '+reply.label);if(j.classification_label)el(card,'strong','Clasificación: '+j.classification_label)}probeButton()}catch(e){probeStatus.textContent=e.message;probeSend.disabled=true}}
+document.getElementById('adminTestRefresh').onclick=loadProbe;
+probeSend.onclick=async()=>{if(probeBusy||!probeConfirm.checked||!probeSelect.value)return;probeBusy=true;probeButton();probeStatus.textContent='Enviando únicamente a tu número registrado…';try{const r=await fetch(probePath,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({executive_id:probeSelect.value,confirm:true})});const d=await r.json();if(!r.ok)throw Error(d.detail||'Prueba no enviada');probeStatus.textContent='Estado: '+d.state+' · código '+d.code+'. Revisa WhatsApp y responde con el código.'}catch(e){probeStatus.textContent=e.message}finally{probeBusy=false;probeConfirm.checked=false;probeButton();await loadProbe()}};
+loadProbe();
 {% endif %}
 document.getElementById("refresh").addEventListener("click",load);load();
 </script>

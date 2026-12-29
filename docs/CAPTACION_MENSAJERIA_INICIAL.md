@@ -63,3 +63,20 @@ anular. El puente exige simultáneamente flags `PROCASA_CAPTACION_INITIAL_BRIDGE
 **No establecer los flags durante piloto DRY_RUN.** El historial de WaSender
 se comprueba mediante GET oficiales: si está truncado o deshabilitado, no se
 autoriza un primer contacto. No se exponen números ni tokens en logs.
+
+## Prueba interna de administrador
+El panel del scraper abre la sección `#prueba-admin` del CRM autenticado.
+Solo el supervisor cuyo ID se configura en `PROCASA_CAPTACION_ADMIN_TEST_USER_ID`
+puede elegir un ejecutivo activo y confirmar una prueba al propio teléfono
+registrado. No admite un número ni texto arbitrarios. Se verifica la sesión
+real y su identidad antes de usar el token individual de WaSender, no el
+teléfono de la oficina. Una prueba por ejecutivo y día; un timeout consume
+el intento y no se reenvía. No activa la campaña de propietarios.
+El administrador responde con `PRUEBA PROCASA <código> <texto>`; se reconoce
+únicamente el marcador, sesión, teléfono, plazo y webhook firmado. Se guardan
+el envío, su eco y la respuesta clasificada en las colecciones aisladas
+`captacion_admin_test_jobs` y `captacion_admin_test_messages`. La clasificación
+usa las mismas reglas del panel local de respuestas. Un mensaje ajeno no
+se captura; los ecos etiquetados de la oficina no crean leads. No se
+modifican propiedades ni estados comerciales. El registro de aceptación no
+constituye confirmación de lectura; la respuesta verifica la recepción.

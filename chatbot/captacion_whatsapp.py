@@ -28,6 +28,7 @@ DISPATCHES = "captacion_whatsapp_dispatches"
 ORIGIN_EXECUTIVE = "EXECUTIVE"
 ORIGIN_CENTRAL = "CENTRAL_AUTOMATED"
 SUPPRESSIONS = "captacion_marketing_suppressions"
+PENDING_TIME = "captacion_whatsapp_pending_events"
 
 
 class Blocked(ValueError):
@@ -210,6 +211,7 @@ QA_THREADS = "captacion_wa_qa_threads"
 QA_MESSAGES = "captacion_wa_qa_messages"
 QA_DISPATCHES = "captacion_wa_qa_dispatches"
 QA_SUPPRESSIONS = "captacion_wa_qa_suppressions"
+QA_PENDING_TIME = "captacion_wa_qa_pending_events"
 QA_TEXT = "Prueba t\u00e9cnica PROCASA. Por favor responde OK"
 
 
@@ -221,7 +223,7 @@ class _QACaptureDB:
     def __getitem__(self, name):
         return self.db[{
             Config.CAPTACION_COLLECTION_NAME: QA_PROPERTIES,
-            THREADS: QA_THREADS, MESSAGES: QA_MESSAGES, DISPATCHES: QA_DISPATCHES, SUPPRESSIONS: QA_SUPPRESSIONS,
+            THREADS: QA_THREADS, MESSAGES: QA_MESSAGES, DISPATCHES: QA_DISPATCHES, SUPPRESSIONS: QA_SUPPRESSIONS, PENDING_TIME: QA_PENDING_TIME,
         }.get(name, name)]
 
 
@@ -456,6 +458,105 @@ def _dispatch_attribution(db, row, doc, parsed, stamp):
     return result
 
 
+
+def _quoted_id(payload):
+    """Read only the authenticated explicit WhatsApp reply reference, not its text."""
+    from .executive_whatsapp_audit import _event_metadata
+    meta = _event_metadata(payload)
+    if not meta:
+        return None
+    body = meta[1].get("message")
+    if not isinstance(body, dict):
+        return None
+    extended = body.get("extendedTextMessage")
+    context = extended.get("contextInfo") if isinstance(extended, dict) else None
+    quoted = context.get("stanzaId") if isinstance(context, dict) else None
+    return quoted if isinstance(quoted, str) and 1 <= len(quoted) <= 256 else None
+
+
+def _same_second_dispatch(db, row, doc, stamp):
+    """An exact provider attempt must already have started in the link second."""
+    linked = row["linked_at"]
+    if linked.tzinfo is None:
+        linked = linked.replace(tzinfo=timezone.utc)
+    if stamp != linked.replace(microsecond=0):
+        return None
+    collection = db.get(DISPATCHES) if isinstance(db, dict) else db[DISPATCHES]
+    if collection is None:
+        return None
+    attempts = list(collection.find({
+        "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
+        "state": {"$in": ["provider_attempt", "accepted", "accepted_without_provider_id", "delivery_unknown"]},
+        "provider_started_at": {"$gte": linked, "$lt": stamp + timedelta(seconds=1)}
+    }, {"_id": 1, "provider_message_id": 1, "state": 1}).limit(2))
+    return attempts[0] if len(attempts) == 1 else None
+
+
+def _stage_same_second(db, row, doc, session, phone, parsed, stamp, attempt, quoted):
+    # Never expose or classify an ambiguous response as if it followed a send.
+    # Retain only verified text and metadata, in a separate review namespace.
+    key = _hash(session["session_id"], parsed["provider_message_id"])
+    pending = {"_id": key, "state": "PENDING_TIME_REVIEW", "thread_id": row["_id"],
+        "linked_at": row["linked_at"], "property_id": doc["_id"], "executive_id": session["user_id"],
+        "session_id": str(session["session_id"]), "assignment_cycle_id": _assignment_cycle(doc),
+        "dispatch_id": attempt["_id"], "timestamp": stamp, "received_at": _now(),
+        "provider_message_id": parsed["provider_message_id"], "quoted_provider_id": quoted,
+        "content": parsed["content"]}
+    if parsed.get("media_marker"):
+        pending["media_marker"] = parsed["media_marker"]
+    try:
+        db[PENDING_TIME].insert_one(pending)
+    except DuplicateKeyError:
+        pass
+    # If the exact API receipt arrived concurrently, attempt reconciliation.
+    latest = db[DISPATCHES].find_one({"_id": attempt["_id"], "state": "accepted"}, {"provider_message_id": 1})
+    if latest and latest.get("provider_message_id"):
+        _reconcile_same_second(db, row, doc, session, phone, attempt["_id"], latest["provider_message_id"])
+    return "captacion_pending_temporal"
+
+
+def _reconcile_same_second(db, row, doc, session, phone, dispatch_id, outgoing_provider_id):
+    """Promote only a pending event that explicitly quotes the proven outgoing ID."""
+    if not outgoing_provider_id:
+        return
+    pending_collection = db.get(PENDING_TIME) if isinstance(db, dict) else db[PENDING_TIME]
+    if pending_collection is None:
+        return
+    scope = {"thread_id": row["_id"], "linked_at": row["linked_at"], "property_id": doc["_id"],
+        "executive_id": session["user_id"], "session_id": str(session["session_id"]),
+        "assignment_cycle_id": _assignment_cycle(doc), "dispatch_id": dispatch_id,
+        "state": "PENDING_TIME_REVIEW", "quoted_provider_id": str(outgoing_provider_id)}
+    candidates = list(pending_collection.find(scope).limit(20))
+    if not candidates:
+        return
+    try:
+        fresh, current_phone = _property(db, doc["_id"], session["user_id"])
+        if current_phone != phone or not _same_thread(row, fresh, session, phone) or _conflict(db, session, phone):
+            return
+    except Blocked:
+        return
+    from .captacion_reply_classification import reply_details
+    for event in candidates:
+        if not db[THREADS].find_one({"_id": row["_id"], "linked_at": row["linked_at"], "active": True}):
+            break
+        detail = reply_details(event["content"], operation=fresh.get("operacion"))
+        message = {k: event[k] for k in ("_id","thread_id","property_id","executive_id","assignment_cycle_id","timestamp","content","provider_message_id")}
+        message.update(from_me=False, source="signed_webhook", time_verification="quoted_outgoing",
+            reply_classification=detail["category"], reply_detail=detail["detail"], reply_label=detail["label"],
+            reply_followup_requested=detail["followup_requested"], reply_review_required=detail["requires_review"])
+        if event.get("media_marker"):
+            message["media_marker"] = event["media_marker"]
+        try:
+            db[MESSAGES].insert_one(message)
+        except DuplicateKeyError:
+            if not db[MESSAGES].find_one({"_id": event["_id"], "thread_id": row["_id"], "property_id": doc["_id"], "from_me": False}):
+                continue
+        if detail["category"] == "OPT_OUT":
+            _record_opt_out(db, row, fresh, session, phone, event, event["timestamp"])
+        pending_collection.update_one({"_id": event["_id"], "state": "PENDING_TIME_REVIEW"},
+            {"$set": {"state": "RESOLVED", "resolved_at": _now(), "proof": "quoted_outgoing"}})
+
+
 def capture_signed(db, session, phone, payload, lid=None):
     """Only called after the existing signed webhook and higher-priority routing."""
     if not enabled():
@@ -513,6 +614,9 @@ def capture_signed(db, session, phone, payload, lid=None):
     if not parsed or parsed.get("timestamp_source") != "provider":
         _capture_diagnostic(session, "captacion_payload_or_time_unverified")
         return None
+    same_second_attempt = None
+    quoted = None
+    same_second_proven = False
     try:
         stamp = datetime.fromisoformat(parsed["timestamp"].replace("Z", "+00:00"))
         linked = row["linked_at"]
@@ -520,19 +624,29 @@ def capture_signed(db, session, phone, payload, lid=None):
             linked = linked.replace(tzinfo=timezone.utc)
         if stamp.tzinfo is None or stamp > _now():
             return None
-        # WaSender timestamps can have whole-second precision. Permit the
-        # initial outgoing echo in the link's second only if it matches the
-        # explicitly initiated dispatch; never widen the inbound time gate.
+        # Whole-second provider timestamps cannot prove ordering by
+        # themselves. Outgoing echoes require an exact attempt. Inbound
+        # candidates require that the actual provider attempt already started
+        # in that same second; promote only on explicit quote evidence.
         if stamp < linked:
-            if (not parsed["from_me"] or stamp < linked.replace(microsecond=0)
-                    or not db[DISPATCHES].find_one({
-                        "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
-                        "content_sha256": _hash(parsed["content"]),
-                        "state": {"$in": ["provider_attempt", "accepted", "accepted_without_provider_id",
-                                          "delivery_unknown", "manual_opened"]},
-                        "created_at": {"$gte": linked.replace(microsecond=0)},
-                    }, {"_id": 1})):
+            if stamp < linked.replace(microsecond=0):
                 return None
+            if parsed["from_me"]:
+                if not db[DISPATCHES].find_one({
+                    "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
+                    "content_sha256": _hash(parsed["content"]),
+                    "state": {"$in": ["provider_attempt", "accepted", "accepted_without_provider_id",
+                                      "delivery_unknown", "manual_opened"]},
+                    "created_at": {"$gte": linked.replace(microsecond=0)},
+                }, {"_id": 1}):
+                    return None
+            else:
+                same_second_attempt = _same_second_dispatch(db, row, doc, stamp)
+                if not same_second_attempt:
+                    return None
+                quoted = _quoted_id(payload)
+                same_second_proven = bool(quoted and same_second_attempt.get("state") == "accepted"
+                    and str(same_second_attempt.get("provider_message_id") or "") == quoted)
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
     # Recheck the active link immediately before storing. Deterministic unique
@@ -545,11 +659,15 @@ def capture_signed(db, session, phone, payload, lid=None):
         return None
     if not db[THREADS].find_one({"_id": row["_id"], "active": True, "linked_at": row["linked_at"]}):
         return None
+    if same_second_attempt and not same_second_proven:
+        return _stage_same_second(db, row, doc, session, phone, parsed, stamp, same_second_attempt, quoted)
     message = {"_id": _hash(session["session_id"], parsed["provider_message_id"]),
                "thread_id": row["_id"], "property_id": doc["_id"], "executive_id": session["user_id"],
                "assignment_cycle_id": _assignment_cycle(doc),
                "timestamp": stamp, "from_me": parsed["from_me"], "content": parsed["content"],
                "source": "signed_webhook", "provider_message_id": parsed["provider_message_id"]}
+    if same_second_proven:
+        message["time_verification"] = "quoted_outgoing"
     if parsed.get("media_marker"):
         message["media_marker"] = parsed["media_marker"]
     if parsed["from_me"]:
@@ -583,6 +701,8 @@ def capture_signed(db, session, phone, payload, lid=None):
                 "$or": [{"verified_lid_at": {"$exists": False}}, {"verified_lid_at": {"$lte": stamp}}],
             }, {"$set": {"verified_lid": lid, "verified_lid_at": stamp}})
     if parsed["from_me"]:
+        if message.get("dispatch_id"):
+            _reconcile_same_second(db, row, doc, session, phone, message["dispatch_id"], parsed["provider_message_id"])
         # A signed outgoing echo may confirm a manual Web send or repair an
         # accepted API dispatch whose management projection failed.
         candidates = list(db[DISPATCHES].find({
@@ -682,6 +802,8 @@ def history(db, owner_id, property_id, before=None):
     rows = [m for m in rows if m["_id"] not in superseded]
     from .crm_executive_outbound import _enabled_session_ids
     from .captacion_reply_classification import reply_details
+    pending_collection = db.get(PENDING_TIME) if isinstance(db, dict) else db[PENDING_TIME]
+    pending_temporal = pending_collection.count_documents({**scope, "state": "PENDING_TIME_REVIEW"}) if pending_collection is not None else 0
     def display_message(m):
         result = {"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"], "content": m["content"]}
         if m["from_me"]:
@@ -701,7 +823,8 @@ def history(db, owner_id, property_id, before=None):
             "send_locked": bool(row.get("send_lock")),
             "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out") and not contact_opted_out(db, phone, doc)
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
-            "before": cursor, "superseded": sorted(superseded), "messages": [display_message(m) for m in reversed(rows)]}
+            "before": cursor, "superseded": sorted(superseded), "pending_temporal": pending_temporal,
+            "messages": [display_message(m) for m in reversed(rows)]}
 
 
 def supervisor_history(db, property_id, before=None):
@@ -838,6 +961,8 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
                     fresh_doc, fresh_phone, key, dispatch_id):
                 raise Blocked("campana_precondicion_modificada")
             state = "delivery_unknown"
+            # Durable time fence immediately before the irreversible provider call.
+            db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {"provider_started_at": _now()}})
             response = (post or requests.post)(Config.WASENDER_BASE_URL.rstrip("/") + "/send-message",
                 json={"to": recipient, "text": message},
                 headers={"Authorization": "Bearer " + session["token"], "Content-Type": "application/json"},
@@ -879,6 +1004,7 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
         except Exception:
             import logging
             logging.getLogger(__name__).exception("No se pudo registrar el mensaje aceptado en captación")
+        _reconcile_same_second(db, row, doc, session, phone, dispatch_id, pid)
         result = _register_management(db, owner_id, doc["_id"], dispatch_id, _assignment_cycle(doc), result_at)
         return {"status": state, "management_registered": result["registered"],
                 "management_credited": result["credited"]}

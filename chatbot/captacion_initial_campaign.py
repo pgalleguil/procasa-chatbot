@@ -119,6 +119,78 @@ def _contact_history(db, doc, phone, *, reserved_key=None, thread_key=None, disp
     return None
 
 
+def record_permission(db, data, actor_id, *, now=None):
+    """Record an existing, evidenced owner authorization for one exact contact.
+
+    The operator confirms actual consent received independently; this route
+    never treats a published phone or checkbox as consent evidence. The grant
+    is usable only for the reviewed property/cycle and today's batch. No send.
+    """
+    now = utc(now or datetime.now(timezone.utc))
+    local = now.astimezone(CHILE)
+    required = {"property_id", "executive_id", "assignment_cycle_id", "phone_hash",
+                "source", "evidence_reference", "consent_date", "confirm"}
+    if not isinstance(data, dict) or set(data) != required or data.get("confirm") is not True:
+        raise wa.Blocked("confirmacion_requerida")
+    if not ObjectId.is_valid(actor_id) or not db["usuarios"].find_one(
+            {"_id": ObjectId(actor_id), "rol": {"$in": ["admin", "supervisor", "jefatura"]}, "is_active": True}, {"_id": 1}):
+        raise wa.Blocked("supervisor_requerido")
+    pid, uid, cycle, contact_hash = [data[k] for k in ("property_id", "executive_id", "assignment_cycle_id", "phone_hash")]
+    if (not isinstance(pid, str) or not ObjectId.is_valid(pid) or not isinstance(uid, str)
+            or not isinstance(cycle, str) or not cycle or not isinstance(contact_hash, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", contact_hash)
+            or uid not in dict(current_team(db, local.date()))):
+        raise wa.Blocked("ficha_no_autorizada")
+    source = data["source"]
+    evidence = data["evidence_reference"]
+    date = data["consent_date"]
+    if (source not in ("CONTRATO", "CORREO", "FORMULARIO", "REGISTRO_CONSENTIMIENTO", "OTRO_RESPALDO")
+            or not isinstance(evidence, str) or not 8 <= len(evidence.strip()) <= 500
+            or evidence.strip().casefold() in ("autorizado", "confirmado", "permiso confirmado", "si tengo permiso", "sí tengo permiso", "autorizado por administrador")
+            or not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date)):
+        raise wa.Blocked("respaldo_permiso_requerido")
+    try:
+        reported_date = datetime.strptime(date, "%Y-%m-%d").date()
+    except ValueError:
+        raise wa.Blocked("fecha_permiso_invalida") from None
+    if reported_date > local.date():
+        raise wa.Blocked("fecha_permiso_invalida")
+    doc = wa._lookup_property(db, pid)
+    phone = wa._phone(doc)
+    if (not phone or _hash_phone(phone) != contact_hash or wa._assignment_cycle(doc) != cycle
+            or str((doc.get("gestion") or {}).get("ejecutivo_id")) != uid
+            or doc.get("origen") != "yapo" or doc.get("source_portal", "yapo") != "yapo"
+            or _management_history(db, doc) or _contact_history(db, doc, phone) or wa.contact_opted_out(db, phone, doc)):
+        raise wa.Blocked("ficha_no_elegible")
+    collection = db[PERMISSIONS]
+    existing = collection.find_one({"_id": contact_hash})
+    if existing and (existing.get("revoked_at") is not None or existing.get("status") != "ACTIVE"
+            or existing.get("phone") != phone or str(existing.get("property_id")) != pid):
+        raise wa.Blocked("permiso_previo_conflictivo_o_revocado")
+    if existing and _permission(db, doc, phone, now):
+        return {"status": "already_registered", "property_id": pid}
+    expires = local.replace(hour=23, minute=59, second=59, microsecond=999999).astimezone(timezone.utc)
+    row = {"_id": contact_hash, "status": "ACTIVE", "scope": SCOPE, "channel": "WHATSAPP",
+        "phone": phone, "property_id": pid, "executive_id": uid, "assignment_cycle_id": cycle,
+        "granted_at": now, "granted_at_basis": "verified_at", "consent_reported_date": date,
+        "expires_at": expires, "reviewed_at": now, "reviewed_by": actor_id,
+        "evidence_source": source, "evidence_reference": evidence.strip(), "revoked_at": None}
+    if existing:
+        previous = {k: existing.get(k) for k in ("reviewed_at", "reviewed_by", "consent_reported_date",
+                                                "evidence_source", "evidence_reference", "expires_at", "assignment_cycle_id")}
+        update = collection.update_one({"_id": contact_hash, "status": "ACTIVE", "revoked_at": None,
+            "phone": phone, "property_id": pid, "expires_at": existing.get("expires_at")},
+            {"$set": {k: v for k, v in row.items() if k != "_id"}, "$push": {"review_history": previous}})
+        if update.modified_count != 1:
+            raise wa.Blocked("permiso_modificado_actualizar")
+    else:
+        try:
+            collection.insert_one(row)
+        except DuplicateKeyError:
+            raise wa.Blocked("permiso_modificado_actualizar") from None
+    return {"status": "registered", "property_id": pid, "expires_at": expires.isoformat()}
+
+
 def _permission(db, doc, phone, now):
     # Only a separately documented owner opt-in is reusable here. A portal
     # listing, a number saved in CRM, or an operator checkbox is not opt-in.
@@ -128,6 +200,7 @@ def _permission(db, doc, phone, now):
     start, expiry = utc(p.get("granted_at")), utc(p.get("expires_at"))
     return bool(p.get("channel") == "WHATSAPP" and p.get("phone") == phone
                 and str(p.get("property_id")) == str(doc["_id"])
+                and (not p.get("assignment_cycle_id") or p["assignment_cycle_id"] == wa._assignment_cycle(doc))
                 and p.get("revoked_at") is None and start and start <= now
                 and (p.get("expires_at") is None or (expiry and expiry > now))
                 and str(p.get("reviewed_by") or "").strip()

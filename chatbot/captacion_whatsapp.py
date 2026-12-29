@@ -25,6 +25,8 @@ from .whatsapp_client import normalize_whatsapp_recipient, _provider_message_id
 THREADS = "captacion_whatsapp_threads"
 MESSAGES = "captacion_whatsapp_messages"
 DISPATCHES = "captacion_whatsapp_dispatches"
+ORIGIN_EXECUTIVE = "EXECUTIVE"
+ORIGIN_CENTRAL = "CENTRAL_AUTOMATED"
 
 
 class Blocked(ValueError):
@@ -392,6 +394,31 @@ def _parse_authorized_media(payload, phone, lid):
             "timestamp": stamp, "timestamp_source": source, "media_marker": kind}
 
 
+
+def _dispatch_attribution(db, row, doc, parsed, stamp):
+    """Only exact unique send attempts can identify a signed outgoing echo."""
+    if not parsed["from_me"]:
+        return {}
+    matches = list(db[DISPATCHES].find({
+        "thread_id": row["_id"], "assignment_cycle_id": _assignment_cycle(doc),
+        "content_sha256": _hash(parsed["content"]),
+        "state": {"$in": ["provider_attempt", "accepted", "accepted_without_provider_id", "delivery_unknown", "manual_opened"]},
+        "created_at": {"$gte": stamp - timedelta(minutes=2), "$lte": stamp + timedelta(seconds=1)},
+    }, {"management_origin": 1, "approved_batch_id": 1, "provider_message_id": 1}).limit(3))
+    exact = [d for d in matches if d.get("provider_message_id") == parsed.get("provider_message_id")]
+    candidates = exact if exact else matches
+    if len(candidates) != 1:
+        return {}
+    d = candidates[0]
+    origin = d.get("management_origin", ORIGIN_EXECUTIVE)
+    if origin not in (ORIGIN_CENTRAL, ORIGIN_EXECUTIVE):
+        return {}
+    result = {"management_origin": origin, "dispatch_id": d["_id"]}
+    if origin == ORIGIN_CENTRAL and d.get("approved_batch_id"):
+        result["approved_batch_id"] = d["approved_batch_id"]
+    return result
+
+
 def capture_signed(db, session, phone, payload, lid=None):
     """Only called after the existing signed webhook and higher-priority routing."""
     if not enabled():
@@ -488,6 +515,11 @@ def capture_signed(db, session, phone, payload, lid=None):
                "source": "signed_webhook", "provider_message_id": parsed["provider_message_id"]}
     if parsed.get("media_marker"):
         message["media_marker"] = parsed["media_marker"]
+    if parsed["from_me"]:
+        message.update(_dispatch_attribution(db, row, doc, parsed, stamp))
+    else:
+        from .captacion_reply_classification import classify_reply
+        message["reply_classification"] = classify_reply(parsed["content"])
     duplicate = False
     try:
         db[MESSAGES].insert_one(message)
@@ -601,19 +633,32 @@ def history(db, owner_id, property_id, before=None):
             raise Blocked("mensaje_no_disponible")
         query["$or"] = [{"timestamp": {"$lt": marker["timestamp"]}},
                         {"timestamp": marker["timestamp"], "_id": {"$lt": before}}]
-    rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1, "source": 1})
+    rows = list(db[MESSAGES].find(query, {"timestamp": 1, "from_me": 1, "content": 1, "source": 1,
+                                       "management_origin": 1, "reply_classification": 1, "dispatch_id": 1})
                 .sort([("timestamp", -1), ("_id", -1)]).limit(101))
     cursor = rows[99]["_id"] if len(rows) > 100 else None
     rows = rows[:100]
     superseded = _superseded_receipts(db, scope, session["session_id"], rows)
     rows = [m for m in rows if m["_id"] not in superseded]
     from .crm_executive_outbound import _enabled_session_ids
+    from .captacion_reply_classification import LABELS, classify_reply
+    def display_message(m):
+        result = {"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"], "content": m["content"]}
+        if m["from_me"]:
+            origin = m.get("management_origin")
+            if origin not in (ORIGIN_EXECUTIVE, ORIGIN_CENTRAL):
+                origin = ORIGIN_EXECUTIVE if m.get("source") == "api_receipt" else "UNKNOWN"
+            result["management_origin"] = origin
+        else:
+            classification = m.get("reply_classification") or classify_reply(m["content"])
+            result["reply_classification"] = classification
+            result["reply_label"] = LABELS.get(classification, classification)
+        return result
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
             "send_locked": bool(row.get("send_lock")),
             "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out")
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
-            "before": cursor, "superseded": sorted(superseded), "messages": [{"id": m["_id"], "timestamp": m["timestamp"].isoformat(), "from_me": m["from_me"],
-                          "content": m["content"]} for m in reversed(rows)]}
+            "before": cursor, "superseded": sorted(superseded), "messages": [display_message(m) for m in reversed(rows)]}
 
 
 def supervisor_history(db, property_id, before=None):
@@ -626,15 +671,22 @@ def supervisor_history(db, property_id, before=None):
 def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occurred_at):
     """Failure to project a KPI never changes a provider acceptance into a failed send."""
     try:
-        from captacion_management import record_confirmed_whatsapp_management
+        from captacion_management import record_confirmed_whatsapp_management, record_central_initial_contact
         doc, _ = _property(db, property_id, owner_id)
         if _assignment_cycle(doc) != cycle_id:
             raise Blocked("ciclo_asignacion_modificado")
         user, _ = _session_for_user(db, owner_id)
-        result = record_confirmed_whatsapp_management(
-            db, property_doc=doc, actor_user=user, dispatch_id=dispatch_id,
-            cycle_id=cycle_id, occurred_at=occurred_at,
-        )
+        attempt = db[DISPATCHES].find_one({"_id": dispatch_id}, {"management_origin": 1, "approved_batch_id": 1})
+        if attempt and attempt.get("management_origin") == ORIGIN_CENTRAL:
+            result = record_central_initial_contact(
+                db, property_doc=doc, sending_user=user, dispatch_id=dispatch_id,
+                cycle_id=cycle_id, occurred_at=occurred_at, batch_id=attempt.get("approved_batch_id"),
+            )
+        else:
+            result = record_confirmed_whatsapp_management(
+                db, property_doc=doc, actor_user=user, dispatch_id=dispatch_id,
+                cycle_id=cycle_id, occurred_at=occurred_at,
+            )
         db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {
             "management_registered": True, "management_credited": bool(result["credited"]),
         }})
@@ -642,6 +694,26 @@ def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occur
     except Exception:
         logger.exception("CAPTACION_WA_MANAGEMENT_REGISTRATION_FAILED dispatch=%s", dispatch_id)
         return {"registered": False, "credited": False}
+
+
+
+def _initial_origin(db, owner_id, doc, phone, message, request_id, pre_provider_check):
+    # The reserved prefix cannot be supplied by an ordinary CRM client to
+    # masquerade as an automation send. Verify the server-only callback and
+    # exact durable reservation before attributing anything to the campaign.
+    if not request_id.startswith("initial-"):
+        return {"management_origin": ORIGIN_EXECUTIVE}
+    from . import captacion_initial_campaign as campaign
+    key = campaign._hash_phone(phone)
+    if not callable(pre_provider_check) or request_id != "initial-" + key:
+        raise Blocked("origen_campana_no_autorizado")
+    reserved = db[campaign.RESERVATIONS].find_one({
+        "_id": key, "executive_id": owner_id, "property_id": str(doc["_id"]),
+        "assignment_cycle_id": _assignment_cycle(doc), "text_sha256": sha256(message.encode()).hexdigest(),
+        "state": "RESERVED"})
+    if not reserved or not reserved.get("approved_batch_id"):
+        raise Blocked("origen_campana_no_autorizado")
+    return {"management_origin": ORIGIN_CENTRAL, "approved_batch_id": reserved["approved_batch_id"]}
 
 
 def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provider_check=None):
@@ -656,6 +728,7 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
         raise Blocked("solicitud_invalida")
     user, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id)
+    origin = _initial_origin(db, owner_id, doc, phone, message, request_id, pre_provider_check)
     key = _thread_key(session, phone)
     if session["session_id"] not in _enabled_session_ids():
         raise Blocked("envio_no_autorizado")
@@ -667,7 +740,8 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
     dispatch_id = _hash(key, request_id)
     existing = db[DISPATCHES].find_one({"_id": dispatch_id})
     if existing:
-        if existing.get("content_sha256") != _hash(message):
+        if (existing.get("content_sha256") != _hash(message)
+                or existing.get("management_origin", ORIGIN_EXECUTIVE) != origin["management_origin"]):
             raise Blocked("solicitud_invalida")
         if existing.get("state") == "accepted":
             result = ({"registered": True, "credited": bool(existing.get("management_credited"))}
@@ -690,7 +764,7 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
         raise Blocked("envio_pendiente_de_verificacion")
     db[DISPATCHES].insert_one({"_id": dispatch_id, "thread_id": key, "state": "provider_attempt",
                                "created_at": _now(), "content_sha256": _hash(message),
-                               "assignment_cycle_id": _assignment_cycle(doc)})
+                               "assignment_cycle_id": _assignment_cycle(doc), **origin})
     state = "blocked"
     pid = None
     try:
@@ -748,9 +822,14 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
                 "property_id": doc["_id"], "executive_id": str(owner_id),
                 "assignment_cycle_id": _assignment_cycle(doc), "timestamp": result_at,
                 "from_me": True, "content": message, "source": "api_receipt",
-                "provider_message_id": pid, "dispatch_id": dispatch_id})
+                "provider_message_id": pid, "dispatch_id": dispatch_id, **origin})
         except DuplicateKeyError:
-            pass
+            # The signed echo may precede this API receipt. Attach verified
+            # origin to precisely the same outgoing message only.
+            db[MESSAGES].update_one({"_id": _hash(session["session_id"], pid), "thread_id": key,
+                "property_id": doc["_id"], "executive_id": str(owner_id),
+                "assignment_cycle_id": _assignment_cycle(doc), "from_me": True, "content": message},
+                {"$set": {"dispatch_id": dispatch_id, **origin}})
         except Exception:
             import logging
             logging.getLogger(__name__).exception("No se pudo registrar el mensaje aceptado en captación")
@@ -776,7 +855,8 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
             or _conflict(db, session, phone)):
         raise Blocked("contingencia_no_autorizada")
     attempt = db[DISPATCHES].find_one({"_id": _hash(key, request_id)})
-    if (not attempt or attempt.get("state") != "manual_fallback"
+    if (not attempt or attempt.get("management_origin") == ORIGIN_CENTRAL or request_id.startswith("initial-")
+            or attempt.get("state") != "manual_fallback"
             or attempt.get("content_sha256") != _hash(message)
             or attempt.get("assignment_cycle_id") != _assignment_cycle(doc)):
         raise Blocked("contingencia_no_autorizada")

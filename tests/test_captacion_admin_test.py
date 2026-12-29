@@ -113,3 +113,35 @@ def test_http_auth_and_explicit_confirm(setup,monkeypatch):
     send.assert_not_called()
     assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':True}).status_code==200
     send.assert_called_once()
+
+def test_existing_historical_lead_is_not_modified_by_tagged_probe(setup,monkeypatch):
+    db,admin,uid,session,check,post=setup
+    lead={'phone':admin['telefono'],'status':'historical_fixture','messages':[{'content':'previous'}]}
+    db.leads.insert_one(lead)
+    before=db.leads.find_one({'_id':lead['_id']})
+    monkeypatch.setattr(wa,'_conflict',lambda *a:True)
+    # Even with a historical lead, an exact internal probe stays isolated.
+    result=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    reply='PRUEBA PROCASA '+result['code']+' Soy corredor'
+    later=NOW+timedelta(seconds=5)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],reply,'qa-reply'),now=later)=='captacion_admin_test_stored'
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Mensaje normal','regular'),now=later) is None
+    assert db.leads.find_one({'_id':lead['_id']})==before
+    assert db[p.JOBS].find_one()['classification']=='BROKER'
+    assert db[p.MESSAGES].count_documents({})==1
+    assert db.captacion_whatsapp_messages.count_documents({})==0
+
+def test_session_preflight_historical_lead_but_no_live_visit(setup,monkeypatch):
+    from chatbot import crm_executive_outbound as out, crm_executive_outbound_api as api, commercial_visit_orchestration as visit
+    db,admin,uid,session,check,post=setup
+    user=db.usuarios.find_one({'_id':ObjectId(uid)})
+    db.leads.insert_one({'phone':admin['telefono']})
+    monkeypatch.setattr(wa,'_session_for_user',lambda *args:(user,session))
+    monkeypatch.setattr(out,'_enabled_session_ids',lambda:{session['session_id']})
+    monkeypatch.setattr(api,'_session_status',lambda s:'connected')
+    monkeypatch.setattr(out,'verify_provider_sender_identity',lambda *a,**k:None)
+    monkeypatch.setattr(visit,'enabled',lambda:False)
+    assert p._session_check(db,uid,admin['telefono'])[2]==user['telefono']
+    monkeypatch.setattr(visit,'enabled',lambda:True)
+    monkeypatch.setattr(visit,'owner_request_for_peer',lambda *a:{'active':True})
+    with pytest.raises(wa.Blocked,match='consulta_visita_activa'):p._session_check(db,uid,admin['telefono'])

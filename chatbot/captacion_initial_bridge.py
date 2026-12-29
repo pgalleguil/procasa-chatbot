@@ -92,7 +92,20 @@ def provider_history_clear(phones, *, get=_provider_get, token=None, max_pages=3
         return False
 
 
-def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider_history_clear):
+def _verify_session(db, uid):
+    from .crm_executive_outbound import _enabled_session_ids, verify_provider_sender_identity
+    from .crm_executive_outbound_api import _session_status
+    try:
+        user, session = wa._session_for_user(db, uid)
+        if session["session_id"] not in _enabled_session_ids() or _session_status(session) != "connected":
+            return False
+        verify_provider_sender_identity(session, expected_phone=user.get("telefono"), force=True)
+        return True
+    except Exception:
+        return False
+
+
+def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider_history_clear, session_check=None):
     _require_enabled(); now = c.utc(now or _now()); local = now.astimezone(c.CHILE)
     if not ObjectId.is_valid(actor_id) or not db['usuarios'].find_one({'_id':ObjectId(actor_id),'is_active':True,'rol':{'$in':ROLES}}, {'_id':1}):
         raise wa.Blocked('supervisor_requerido')
@@ -110,7 +123,8 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     items = manifest['items']; team = dict(c.current_team(db,local.date()))
     if not isinstance(items,list) or not 1 <= len(items) <= min(100, len(team)*cap):
         raise wa.Blocked('lote_invalido')
-    seen_ids=set(); seen_phones=set(); phones=[]; counts=Counter(); approved=[]
+    seen_ids=set(); seen_phones=set(); phones=[]; counts=Counter(); approved=[]; verified_users=set()
+    verify=session_check or _verify_session
     for item in items:
         if not isinstance(item,dict) or set(item) != {'property_id','executive_id','phone_hash','assignment_cycle_id','text','text_sha256'}:
             raise wa.Blocked('ficha_invalida')
@@ -124,6 +138,10 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or wa._assignment_cycle(doc)!=item['assignment_cycle_id'] or phone in seen_phones:
             raise wa.Blocked('ficha_no_elegible')
         wa._property(db,pid,uid)
+        if uid not in verified_users:
+            if not verify(db, uid):
+                raise wa.Blocked("sesion_no_verificada")
+            verified_users.add(uid)
         used=db[c.RESERVATIONS].count_documents({'executive_id':uid,'local_date':local.date().isoformat()})
         if used+counts[uid] > cap:
             raise wa.Blocked('cupo_agotado')
@@ -170,7 +188,7 @@ def control(db, batch_id, token, action, *, now=None):
                'state':jobs.get(i['property_id'],'PENDING')} for i in row['items']]}
 
 
-def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history_clear,sender=c.dispatch_approved):
+def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history_clear,sender=c.dispatch_approved,session_check=None):
     now=c.utc(now or _now());row=_batch(db,batch_id,token,now)
     if row['state']!='APPROVED':raise wa.Blocked('lote_no_activo')
     local=now.astimezone(c.CHILE).strftime('%H:%M')
@@ -189,6 +207,8 @@ def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history
         doc=wa._lookup_property(db,pid);phone,reasons=c.candidate(db,doc,uid,now)
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or not history_check([phone]):
             result={'status':'blocked'}
+        elif not (session_check or _verify_session)(db,uid):
+            result={'status':'sesion_no_verificada'}
         else:result=sender(db,batch_id=batch_id,owner_id=uid,property_id=pid)
         state=str(result.get('status') or 'delivery_unknown').upper()
     except wa.Blocked:state='BLOCKED'

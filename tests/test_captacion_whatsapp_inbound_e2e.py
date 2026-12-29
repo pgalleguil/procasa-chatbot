@@ -176,3 +176,43 @@ def test_stage_one_detail_vacation_switch_and_stop_through_signed_webhook(flow):
     assert f.db[w.SUPPRESSIONS].count_documents({'blocked':True})==1
     assert not f.db[w.THREADS].find_one()['active']
     assert f.db[w.MESSAGES].count_documents({'from_me':False})==3
+
+
+def test_same_second_inbound_quarantines_unquoted_and_recovers_explicit_quote(flow):
+    f=flow; from chatbot import executive_pilot_webhook as parser
+    floor=datetime.now(timezone.utc).replace(microsecond=0)-timedelta(seconds=5)
+    linked=floor+timedelta(milliseconds=100)
+    f.db[w.THREADS].update_one({}, {'$set':{'linked_at':linked}})
+    dispatch=f.db[w.DISPATCHES].find_one()
+    f.db[w.DISPATCHES].update_one({'_id':dispatch['_id']},{'$set':{'provider_started_at':floor+timedelta(milliseconds=200),'created_at':floor+timedelta(milliseconds=150)}})
+    packet={'timestamp':floor.isoformat(),'timestamp_source':'provider','provider_message_id':'unquoted','from_me':True,'content':'Hola'}
+    f.monkeypatch.setattr(parser,'_parse_message',lambda *_:packet)
+    packet.update(from_me=False,content='me interesa')
+    assert f.push(f.event).json()['status']=='captacion_pending_temporal'
+    assert f.push(f.event).json()['status']=='captacion_pending_temporal'
+    assert f.db[w.PENDING_TIME].count_documents({'state':'PENDING_TIME_REVIEW'})==1
+    assert f.db[w.MESSAGES].count_documents({'from_me':False})==0
+    # Exact quote to the accepted provider receipt proves correspondence.
+    f.event['data']['messages']['message']={'extendedTextMessage':{'text':'me interesa','contextInfo':{'stanzaId':'receipt'}}}
+    packet.update(provider_message_id='quoted')
+    assert f.push(f.event).json()['status']=='captacion_stored'
+    assert f.db[w.MESSAGES].find_one({'provider_message_id':'quoted'})['time_verification']=='quoted_outgoing'
+    assert len(w.history(f.db,f.owner,f.prop)['messages'])==2
+    assert w.history(f.db,f.owner,f.prop)['pending_temporal']==1
+
+def test_same_second_quote_before_echo_reconciles_once(flow):
+    f=flow;from chatbot import executive_pilot_webhook as parser
+    floor=datetime.now(timezone.utc).replace(microsecond=0)-timedelta(seconds=5)
+    f.db[w.THREADS].update_one({}, {'$set':{'linked_at':floor+timedelta(milliseconds=100)}})
+    dispatch=f.db[w.DISPATCHES].find_one()
+    f.db[w.DISPATCHES].update_one({'_id':dispatch['_id']},{'$set':{'provider_started_at':floor+timedelta(milliseconds=200),'created_at':floor+timedelta(milliseconds=150),'state':'provider_attempt'},'$unset':{'provider_message_id':''}})
+    f.event['data']['messages']['message']={'extendedTextMessage':{'text':'me interesa','contextInfo':{'stanzaId':'early-echo'}}}
+    packet={'timestamp':floor.isoformat(),'timestamp_source':'provider','provider_message_id':'early-reply','from_me':False,'content':'me interesa'}
+    f.monkeypatch.setattr(parser,'_parse_message',lambda *_:packet)
+    assert f.push(f.event).json()['status']=='captacion_pending_temporal'
+    packet.update(provider_message_id='early-echo',from_me=True,content='Hola')
+    echo=dict(event='message.sent',data=dict(id='early-echo',to=f.phone,status='sent',content='Hola',timestamp=int(floor.timestamp())))
+    assert f.push(echo).json()['status']=='captacion_stored'
+    assert f.db[w.PENDING_TIME].find_one()['state']=='RESOLVED'
+    assert f.db[w.MESSAGES].count_documents({'provider_message_id':'early-reply','from_me':False})==1
+    assert f.db[w.MESSAGES].find_one({'provider_message_id':'early-reply'})['reply_classification']=='OPPORTUNITY'

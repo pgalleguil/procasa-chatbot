@@ -85,6 +85,41 @@ async def captacion_initial_campaign_approve(request: Request):
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
+@router.post("/api/captacion/campana-inicial/approve-local", include_in_schema=False)
+async def captacion_initial_campaign_approve_local(request: Request):
+    """Separate privileged local credential; approval only, never dispatch."""
+    import os
+    import re
+    from hmac import compare_digest
+    from bson import ObjectId
+    from . import captacion_initial_bridge as bridge
+    from fastapi.responses import JSONResponse
+    if not bridge.enabled():
+        raise HTTPException(status_code=403, detail="campana_no_habilitada")
+    expected = os.getenv("PROCASA_CAPTACION_LOCAL_APPROVAL_TOKEN", "")
+    qa = os.getenv("PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN", "")
+    auth = request.headers.get("authorization", "")
+    actor_id = os.getenv("PROCASA_CAPTACION_LOCAL_APPROVAL_USER_ID", "")
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{64}", expected)
+            or (qa and compare_digest(expected, qa))
+            or not auth.startswith("Bearer ") or len(auth) != 71
+            or not compare_digest(auth[7:], expected)
+            or not ObjectId.is_valid(actor_id)):
+        raise HTTPException(status_code=403, detail="aprobador_local_no_autorizado")
+    data = await _campaign_json(request)
+    if set(data) != {"confirm", "manifest"} or data.get("confirm") is not True or not isinstance(data.get("manifest"), dict):
+        raise HTTPException(status_code=400, detail="confirmacion_requerida")
+    # The bridge itself rechecks fresh supervisor role, exact hash, daily
+    # cutoff, consent, quality, duplicate history and quotas. No send here.
+    try:
+        result = await asyncio.to_thread(lambda: bridge.approve_manifest(get_db(), data["manifest"], actor_id))
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="aprobacion_no_verificada") from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @router.post("/api/captacion/campana-inicial/bridge")
 async def captacion_initial_campaign_bridge(request: Request):
     from . import captacion_initial_bridge as bridge

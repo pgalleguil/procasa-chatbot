@@ -65,6 +65,7 @@ def test_signed_response_classification_persists_and_deduplicates(setup):
 def test_private_wrong_code_wrong_session_and_expiry_never_stored(setup):
     db,admin,uid,session,check,post=setup
     r=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    db[p.JOBS].update_one({}, {'$unset':{'provider_started_at':''}})  # legacy or no actual attempt
     later=NOW+timedelta(seconds=5)
     for text in ('texto privado','PRUEBA PROCASA 0000000000 Soy corredor'):
         assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],text,'private'),now=later) is None
@@ -128,6 +129,7 @@ def test_existing_historical_lead_is_not_modified_by_tagged_probe(setup,monkeypa
     reply='PRUEBA PROCASA '+result['code']+' Soy corredor'
     later=NOW+timedelta(seconds=5)
     assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],reply,'qa-reply'),now=later)=='captacion_admin_test_stored'
+    db[p.JOBS].update_one({}, {'$unset':{'provider_started_at':''}}) # no verified start/echo for natural reply
     assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Mensaje normal','regular'),now=later) is None
     assert db.leads.find_one({'_id':lead['_id']})==before
     assert db[p.JOBS].find_one()['classification']=='BROKER'
@@ -181,6 +183,7 @@ def test_natural_reply_rejects_wrong_peer_session_and_outside_window(setup):
     sent=NOW+timedelta(seconds=2)
     later=NOW+timedelta(seconds=4)
     packet=msg(admin['telefono'],'Soy corredor','natural',stamp=sent+timedelta(seconds=1))
+    db[p.JOBS].update_one({}, {'$unset':{'provider_started_at':''}})
     assert p.capture_signed(db,session,admin['telefono'],packet,now=later) is None
     assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
     assert p.capture_signed(db,{**session,'session_id':'wrong'},admin['telefono'],packet,now=later) is None
@@ -227,3 +230,32 @@ def test_natural_reply_ambiguous_test_is_not_collected(setup):
     packet=msg(admin['telefono'],'Soy corredor','natural',stamp=sent)
     assert p.capture_signed(db,session,admin['telefono'],packet,now=later) is None
     assert db[p.MESSAGES].count_documents({'direction':'inbound'})==0
+
+
+def test_early_signed_response_reconciled_when_echo_arrives(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    db[p.JOBS].update_one({'_id':job['_id']},{'$set':{'provider_started_at':NOW}})
+    sent=NOW+timedelta(seconds=1); later=NOW+timedelta(seconds=10)
+    early=msg(admin['telefono'],'Soy corredor','early-reply',stamp=sent+timedelta(seconds=1))
+    assert p.capture_signed(db,session,admin['telefono'],early,now=later)=='captacion_admin_test_pending'
+    assert db[p.MESSAGES].count_documents({'direction':'pending_inbound'})==1
+    assert db[p.MESSAGES].count_documents({'direction':'inbound'})==0
+    assert p.capture_signed(db,session,admin['telefono'],early,now=later)=='captacion_admin_test_duplicate'
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
+    assert db[p.MESSAGES].count_documents({'direction':'pending_inbound'})==0
+    assert db[p.MESSAGES].count_documents({'direction':'inbound'})==1
+    assert p.status(db,admin,now=later)['jobs'][0]['classification']=='BROKER'
+    assert db.leads.count_documents({})==0
+
+
+def test_early_pending_before_provider_start_and_rejected_attempt_not_captured(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    db[p.JOBS].update_one({}, {'$set':{'provider_started_at':NOW+timedelta(seconds=5)}})
+    later=NOW+timedelta(seconds=10)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Privado','before',stamp=NOW+timedelta(seconds=2)),now=later) is None
+    db[p.JOBS].update_one({}, {'$set':{'state':'rejected'}})
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Privado','rejected',stamp=NOW+timedelta(seconds=6)),now=later) is None
+    assert db[p.MESSAGES].count_documents({})==0

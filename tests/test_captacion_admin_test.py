@@ -84,35 +84,38 @@ def test_lid_requires_exact_reverse_identity(setup):
     p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
     assert p.resolve_lid(db,session,'12345',now=NOW,reverse=lambda *_:'12345')==admin['telefono']
     assert p.resolve_lid(db,session,'12345',now=NOW,reverse=lambda *_:'99999') is None
-def test_admin_scope_in_template():
-    from jinja2 import Environment,FileSystemLoader
-    t=Environment(loader=FileSystemLoader('templates')).get_template('captacion_initial_campaign.html')
-    assert 'id="adminTestSend"' not in t.render(bridge_enabled=False,admin_test_enabled=False)
-    assert 'id="adminTestSend"' in t.render(bridge_enabled=False,admin_test_enabled=True)
+def test_crm_page_retired_and_menu_removed():
+    from pathlib import Path
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from chatbot.captacion_whatsapp_api import router
+    app=FastAPI();app.include_router(router);client=TestClient(app)
+    response=client.get('/captacion/mensajeria-inicial',follow_redirects=False)
+    assert response.status_code==303 and response.headers['location']=='/captacion'
+    assert 'href="/captacion/mensajeria-inicial"' not in Path('templates/captacion_list.html').read_text()
+    assert not Path('templates/captacion_initial_campaign.html').exists()
 
-def test_http_auth_and_explicit_confirm(setup,monkeypatch):
-    import sys,types
+
+def test_local_http_scoped_token_exact_recipient(setup,monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from chatbot import captacion_whatsapp_api as api
     db,admin,uid,*_=setup
-    # The authenticated CRM projection omits is_active; fresh DB validates it.
-    actor={'_id':admin['_id'],'rol':'supervisor'}
-    async def current(_):return actor
-    monkeypatch.setitem(sys.modules,'webhook',types.SimpleNamespace(get_current_user_doc=current))
+    monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN','a'*64)
     monkeypatch.setattr(api,'get_db',lambda:db)
     send=Mock(return_value={'state':'accepted','code':'FIXTURE'})
     monkeypatch.setattr(p,'send_test',send)
     app=FastAPI();app.include_router(api.router);client=TestClient(app)
-    path='/api/captacion/campana-inicial/admin-test'
-    assert client.get(path).status_code==200
+    path='/api/captacion/campana-inicial/admin-test-local'
+    assert client.post('/api/captacion/campana-inicial/admin-test',json={}).status_code==404
     assert client.post(path,json={'executive_id':uid,'confirm':True}).status_code==403
-    origin={'Origin':'https://procasa-chatbot-yr8d.onrender.com'}
-    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':False}).status_code==400
-    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':True,'phone':'arbitrary'}).status_code==400
+    assert client.post(path,headers={'Authorization':'Bearer '+'b'*64},json={'executive_id':uid,'confirm':True}).status_code==403
+    headers={'Authorization':'Bearer '+'a'*64}
+    assert client.post(path,headers=headers,json={'executive_id':uid,'confirm':False}).status_code==400
+    assert client.post(path,headers=headers,json={'executive_id':uid,'confirm':True,'phone':'arbitrary'}).status_code==400
     send.assert_not_called()
-    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':True}).status_code==200
-    send.assert_called_once()
+    assert client.post(path,headers=headers,json={'executive_id':uid,'confirm':True}).status_code==200
+    send.assert_called_once();assert send.call_args.args[1]['_id']==admin['_id']
 
 def test_existing_historical_lead_is_not_modified_by_tagged_probe(setup,monkeypatch):
     db,admin,uid,session,check,post=setup

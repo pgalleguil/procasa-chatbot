@@ -110,8 +110,7 @@ def test_http_routes_gated_when_disabled(monkeypatch):
     for route in ('approve','bridge'):
         assert client.post('/api/captacion/campana-inicial/'+route,json={}).status_code==403
 
-def test_review_template_only_armed():
-    from jinja2 import Environment,FileSystemLoader
-    template=Environment(loader=FileSystemLoader('templates')).get_template('captacion_initial_campaign.html')
-    assert 'id="approveManifest"' not in template.render(bridge_enabled=False)
-    assert 'id="approveManifest"' in template.render(bridge_enabled=True)
+def test_no_campaign_view_in_crm():
+    from pathlib import Path
+    assert not Path('templates/captacion_initial_campaign.html').exists()
+    assert '/captacion/mensajeria-inicial' not in Path('templates/captacion_list.html').read_text()

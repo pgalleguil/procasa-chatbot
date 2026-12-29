@@ -27,6 +27,11 @@ li{margin:5px 0;overflow-wrap:anywhere} ul{padding-left:20px}
 <h1>Mensajería inicial</h1>
 <p class="muted">Planifica el primer contacto desde el ejecutivo asignado, sin duplicar gestiones.</p>
 <div class="notice"><strong>Modo de simulación</strong><br>No se envían mensajes ni se modifican fichas. Solo se considerarán contactos con autorización verificable y sin restricciones.</div>
+{% if bridge_enabled %}
+<section class="card"><h2>Autorizar un lote exacto del scraper</h2><p class="muted">Solo fichas con consentimiento verificable. La aprobación no envía mensajes. El token vence hoy y sirve únicamente para este lote.</p>
+<textarea id="manifest" rows="6" style="width:100%" placeholder="Pega el lote borrador exportado por el scraper"></textarea><button id="reviewManifest" type="button">Revisar lote</button>
+<div id="manifestReview"></div><button id="approveManifest" type="button" disabled>Autorizar lote revisado</button><p id="approvedToken" role="status"></p></section>
+{% endif %}
 <div class="summary">
 <div class="badge">Cupo diario: <strong>5 por ejecutivo</strong></div>
 <div class="badge" id="total">Listos: —</div>
@@ -80,6 +85,13 @@ async function load(){
  }catch(e){status.className="error";status.textContent=e.message;}
  finally{btn.disabled=false}
 }
+{% if bridge_enabled %}
+let reviewed=null;
+const approveButton=document.getElementById('approveManifest');
+document.getElementById('manifest').oninput=()=>{reviewed=null;approveButton.disabled=true;document.getElementById('manifestReview').replaceChildren()};
+document.getElementById('reviewManifest').onclick=()=>{const area=document.getElementById('manifestReview');area.replaceChildren();reviewed=null;approveButton.disabled=true;try{const data=JSON.parse(document.getElementById('manifest').value);if(!Array.isArray(data.items)||!data.items.length||data.items.length>100)throw Error('Lote vacío o inválido');for(const item of data.items){const card=el(area,'div',null,'listing');const a=el(card,'a','Ficha '+item.property_id);a.href='/captacion/'+encodeURIComponent(item.property_id);el(card,'p',item.text);el(card,'small','Ejecutivo: '+item.executive_id)}el(area,'p','Fecha '+data.local_date+' · máximo '+data.limit+' por ejecutivo');reviewed=data;approveButton.disabled=false}catch(e){el(area,'p',e.message,'error')}};
+approveButton.onclick=async()=>{if(!reviewed)return;approveButton.disabled=true;const status=document.getElementById('approvedToken');try{const response=await fetch('/api/captacion/campana-inicial/approve',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(reviewed)});const data=await response.json();if(!response.ok)throw Error(data.detail||'No aprobado');status.textContent='Lote '+data.batch_id+' · token de una sola entrega: '+data.token+' · vence '+data.expires_at;reviewed=null;document.getElementById('manifest').value='';}catch(e){status.textContent=e.message}};
+{% endif %}
 document.getElementById("refresh").addEventListener("click",load);load();
 </script>
 </body></html>

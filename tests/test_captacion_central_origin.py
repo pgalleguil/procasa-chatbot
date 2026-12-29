@@ -114,3 +114,41 @@ def test_existing_crm_conversation_labels_only():
     html=Path('templates/captacion_detail.html').read_text(encoding='utf8')
     assert 'Primer contacto centralizado' in html and 'item.reply_label' in html
     assert not Path('templates/captacion_initial_campaign.html').exists()
+
+
+def test_explicit_stop_blocks_phone_across_capture_assignments(scope):
+    f=scope;mp=f.monkeypatch
+    mp.setattr(wa,'_provider_message_id',lambda *_:'sent')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    from chatbot import executive_pilot_webhook as parser
+    p={'timestamp':datetime.now(timezone.utc).isoformat(),'timestamp_source':'provider',
+       'provider_message_id':'stop','from_me':False,'content':'No me vuelvan a escribir'}
+    mp.setattr(parser,'_parse_message',lambda *_:p)
+    assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_stored'
+    assert f.db[wa.SUPPRESSIONS].count_documents({'blocked':True})==1
+    assert f.collection.find_one({'_id':f.prop})['contact_restrictions']['marketing_opt_out'] is True
+    assert wa.contact_opted_out(f.db,f.phone,{})
+    assert not wa.contact_opted_out(f.db,'+56987654321',{})
+    other=ObjectId()
+    other_doc={'_id':other,'gestion':{'ejecutivo_id':str(ObjectId()),'assignment_cycle_id':'other'},'details':{'whatsapp_phone':f.phone}}
+    assert campaign.candidate(f.db,other_doc,other_doc['gestion']['ejecutivo_id'],f.now)==(None,['no_contactar'])
+    no_send=MagicMock()
+    mp.setattr(wa,'_property',lambda *a,**k:(other_doc,f.phone))
+    with pytest.raises(wa.Blocked,match='contacto_no_autoriza'):
+        wa.send(f.db,other_doc['gestion']['ejecutivo_id'],other,'Hola','request-other',post=no_send)
+    no_send.assert_not_called()
+
+
+def test_legacy_optout_on_another_session_still_blocks(scope):
+    f=scope
+    f.db[wa.THREADS].insert_one({'_id':'legacy','phone':f.phone,'session_id':'999','opt_out':True})
+    assert wa.contact_opted_out(f.db,f.phone)
+
+
+def test_qa_suppression_namespace_is_isolated(scope):
+    f=scope
+    isolated=wa._QACaptureDB(f.db)
+    isolated[wa.SUPPRESSIONS].insert_one({'_id':'fixture','blocked':True})
+    assert f.db[wa.SUPPRESSIONS].count_documents({})==0
+    assert f.db[wa.QA_SUPPRESSIONS].count_documents({})==1

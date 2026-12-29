@@ -111,6 +111,9 @@ def _contact_history(db, doc, phone, *, reserved_key=None, thread_key=None, disp
                 "telefono", "whatsapp_phone", "contact_phone")
         ]}, {"_id": 1}):
         return "telefono_duplicado"
+    if doc.get("listing_id") and Config.get_captacion_collection(db).find_one({
+        "_id": {"$ne": doc["_id"]}, "origen": "yapo", "listing_id": doc["listing_id"]}, {"_id": 1}):
+        return "publicacion_duplicada"
     if reserved_key != _hash_phone(phone) and _exists(db, RESERVATIONS, {"_id": _hash_phone(phone)}):
         return "reserva_previa"
     return None
@@ -136,7 +139,8 @@ def _quality_reasons(db, doc, now):
     cls = doc.get("classification") or {}
     g = doc.get("gestion") or {}
     state = cls.get("state")
-    if state not in OWNER_STATES or cls.get("final_state", state) not in OWNER_STATES:
+    allowed = OWNER_STATES | ({"INCIERTO"} if doc.get("pipeline_complete") is True and cls.get("assignment_ready") is True else set())
+    if state not in allowed or cls.get("final_state", state) not in allowed:
         reasons.append("clasificacion_no_confirmada")
     identity = resolve_broker_identity(db, doc)
     if (not identity.get("available") or identity.get("matched") or identity.get("conflict")
@@ -166,7 +170,8 @@ def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dis
     if not re.fullmatch(r"\+569[0-9]{8}", phone):
         return None, ["telefono_no_verificado"]
     if (str(g.get("ejecutivo_id")) != owner_id or _management_history(db, doc)
-            or not str(doc.get("operacion") or "").lower().startswith("venta")):
+            or doc.get("origen") != "yapo" or doc.get("source_portal", "yapo") != "yapo"
+            or not str(doc.get("operacion") or "").lower().startswith(("venta", "arriendo"))):
         return None, ["gestion_previa_o_asignacion"]
     prior = _contact_history(db, doc, phone, reserved_key=reserved_key, thread_key=thread_key, dispatch_id=dispatch_id)
     if prior:
@@ -187,7 +192,7 @@ def preview(db, now=None):
         remaining = max(0, LIMIT - used)
         docs = Config.get_captacion_collection(db).find({
             "gestion.ejecutivo_id": owner_id, "gestion.estado": "NUEVO",
-            "operacion": {"$regex": "^venta", "$options": "i"},
+            "origen": "yapo", "operacion": {"$regex": "^(venta|arriendo)", "$options": "i"},
             "details.whatsapp_phone": {"$type": "string", "$ne": ""},
         }).sort([("captacion_sort_date", -1), ("_id", -1)]).limit(SCAN_LIMIT + 1)
         blocked = Counter()
@@ -227,7 +232,7 @@ def ensure_reservation_indexes(db):
 
 
 def reserve_slot(db, *, phone, executive_id, property_id, assignment_cycle_id,
-                 now, approved_batch_id, text_sha256):
+                 now, approved_batch_id, text_sha256, max_slots=LIMIT):
     """Internal primitive for a future approved dispatcher; not exposed by API.
 
     Called only by the approved dispatcher after its business gates.
@@ -238,9 +243,13 @@ def reserve_slot(db, *, phone, executive_id, property_id, assignment_cycle_id,
         raise ValueError("invalid approved reservation")
     now = utc(now)
     day = now.astimezone(CHILE).date().isoformat()
+    if type(max_slots) is not int or not 1 <= max_slots <= LIMIT:
+        raise ValueError("invalid daily quota")
     ensure_reservation_indexes(db)
+    if db[RESERVATIONS].count_documents({"executive_id":executive_id,"local_date":day}) >= max_slots:
+        return None
     key = _hash_phone(phone)
-    for n in range(1, LIMIT + 1):
+    for n in range(1, max_slots + 1):
         row = {"_id": key, "executive_id": executive_id, "local_date": day, "slot": n,
                "property_id": str(property_id), "assignment_cycle_id": str(assignment_cycle_id),
                "approved_batch_id": approved_batch_id, "text_sha256": text_sha256,
@@ -280,6 +289,12 @@ def _approved_item(db, batch_id, owner_id, property_id, now):
     if len(matches) != 1:
         raise wa.Blocked("ficha_no_aprobada")
     item = matches[0]
+    local = now.astimezone(CHILE).strftime("%H:%M")
+    if not row.get("start", "09:00") <= local < row.get("end", "19:00"):
+        raise wa.Blocked("fuera_horario")
+    quota = item.get("daily_limit", LIMIT)
+    if type(quota) is not int or not 1 <= quota <= LIMIT:
+        raise wa.Blocked("cupo_invalido")
     text = item.get("text")
     if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000
             or sha256(text.encode()).hexdigest() != item.get("text_sha256")
@@ -313,7 +328,7 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
     wa._property(db, property_id, owner_id)
     reserved = reserve_slot(db, phone=phone, executive_id=owner_id,
         property_id=property_id, assignment_cycle_id=approval["assignment_cycle_id"],
-        now=now, approved_batch_id=batch_id, text_sha256=approval["text_sha256"])
+        now=now, approved_batch_id=batch_id, text_sha256=approval["text_sha256"], max_slots=approval.get("daily_limit", LIMIT))
     if not reserved:
         return {"status": "cupo_o_contacto_reservado"}
     key = reserved["_id"]

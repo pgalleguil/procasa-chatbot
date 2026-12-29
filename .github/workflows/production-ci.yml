@@ -163,6 +163,7 @@ jobs:
               tests/test_crm_executive_outbound.py
               tests/test_captacion_whatsapp.py
               tests/test_captacion_initial_campaign.py
+              tests/test_captacion_initial_bridge.py
               tests/test_crm_verified_whatsapp_sla.py
               tests/test_crm_hot_linked_auto.py
               tests/test_executive_intelligence_adversarial.py

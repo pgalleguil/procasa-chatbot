@@ -1,0 +1,117 @@
+from datetime import datetime, timezone, timedelta
+from hashlib import sha256
+from unittest.mock import Mock
+from concurrent.futures import ThreadPoolExecutor
+from bson import ObjectId
+import pytest
+import mongomock
+from chatbot import captacion_initial_bridge as b
+from chatbot import captacion_initial_campaign as c
+from test_captacion_initial_campaign import member,listing,NOW
+
+@pytest.fixture
+def setup(monkeypatch):
+    db=mongomock.MongoClient().test
+    uid=member(db,'fixture')
+    doc,phone=listing(db,uid,1)
+    reviewer=ObjectId();db.usuarios.insert_one({'_id':reviewer,'rol':'supervisor','is_active':True})
+    monkeypatch.setattr(c.wa,'_property',lambda *_:(doc,phone))
+    monkeypatch.setattr(c.wa,'send_enabled',lambda:True)
+    monkeypatch.setenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED','1')
+    monkeypatch.setenv('PROCASA_CAPTACION_INITIAL_SEND_ENABLED','1')
+    text='Mensaje sintético no enviado'
+    plan={'state':'DRAFT_NOT_APPROVED','local_date':NOW.astimezone(c.CHILE).date().isoformat(),
+      'limit':1,'start':'09:00','end':'19:00','interval':30,'items':[{'property_id':str(doc['_id']),
+      'executive_id':uid,'phone_hash':c._hash_phone(phone),'assignment_cycle_id':'cycle',
+      'text':text,'text_sha256':sha256(text.encode()).hexdigest()}]}
+    plan['sha256']=b._digest(plan)
+    return db,uid,doc,phone,str(reviewer),plan
+
+def approve(setup,**kwargs):
+    db,uid,doc,phone,reviewer,plan=setup
+    return b.approve_manifest(db,plan,reviewer,now=NOW,history_check=kwargs.get('history_check',lambda p:True))
+
+def test_off_is_default(setup,monkeypatch):
+    monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED')
+    with pytest.raises(c.wa.Blocked,match='campana_no_habilitada'):approve(setup)
+    assert not setup[0][c.APPROVALS].count_documents({})
+
+def test_approval_exact_one_batch_and_scoped_token(setup):
+    result=approve(setup);db=setup[0]
+    row=db[c.APPROVALS].find_one();assert row['bridge_token_sha256']!=result['token']
+    assert row['items'][0]['daily_limit']==1 and row['approved_by']==setup[4]
+    with pytest.raises(c.wa.Blocked,match='lote_diario_ya_existe'):approve(setup)
+    with pytest.raises(c.wa.Blocked,match='lote_no_autorizado'):b.control(db,result['batch_id'],'x'*40,'status',now=NOW)
+    assert b.control(db,result['batch_id'],result['token'],'status',now=NOW)['items'][0]['state']=='PENDING'
+
+def test_no_consent_no_approval(setup):
+    setup[0][c.PERMISSIONS].delete_many({})
+    with pytest.raises(c.wa.Blocked,match='ficha_no_elegible'):approve(setup)
+    assert not setup[0][c.APPROVALS].count_documents({})
+
+def test_manifest_edit_blocked(setup):
+    setup[-1]['items'][0]['text']='changed'
+    with pytest.raises(c.wa.Blocked,match='lote_modificado'):approve(setup)
+
+def test_provider_history_incomplete_blocks_approval(setup):
+    with pytest.raises(c.wa.Blocked,match='historial_proveedor'):approve(setup,history_check=lambda p:False)
+
+def test_only_authenticated_supervisor_can_approve(setup):
+    db,uid,doc,phone,reviewer,plan=setup
+    with pytest.raises(c.wa.Blocked,match='supervisor_requerido'):
+        b.approve_manifest(db,plan,uid,now=NOW,history_check=lambda _:True)
+
+def test_pause_stop_and_resume(setup):
+    a=approve(setup);db,uid,doc,*_=setup;args=(db,a['batch_id'],a['token']);sender=Mock()
+    assert b.control(*args,'pause',now=NOW)['state']=='PAUSED'
+    with pytest.raises(c.wa.Blocked,match='lote_no_activo'):b.dispatch(*args,uid,str(doc['_id']),now=NOW,sender=sender)
+    assert b.control(*args,'resume',now=NOW)['state']=='APPROVED'
+    assert b.control(*args,'stop',now=NOW)['state']=='STOPPED'
+    assert b.control(*args,'resume',now=NOW)['state']=='STOPPED';sender.assert_not_called()
+
+def test_double_click_and_timeout_never_repeat(setup):
+    a=approve(setup);db,uid,doc,*_=setup;args=(db,a['batch_id'],a['token'],uid,str(doc['_id']))
+    sender=Mock(side_effect=TimeoutError('synthetic'))
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        result=list(pool.map(lambda _:b.dispatch(*args,now=NOW,history_check=lambda _:True,sender=sender),range(5)))
+    assert sender.call_count==1
+    assert db[b.JOBS].find_one()['state']=='DELIVERY_UNKNOWN'
+    assert b.dispatch(*args,now=NOW+timedelta(seconds=45),history_check=lambda _:True,sender=sender)['status']=='delivery_unknown'
+    assert sender.call_count==1
+
+def test_management_after_approval_blocks(setup):
+    a=approve(setup);db,uid,doc,*_=setup
+    db.captacion_management_events.insert_one({'property_id':str(doc['_id'])});sender=Mock()
+    assert b.dispatch(db,a['batch_id'],a['token'],uid,str(doc['_id']),now=NOW,history_check=lambda _:True,sender=sender)['status']=='blocked'
+    sender.assert_not_called()
+
+def test_provider_log_match_and_incomplete():
+    def get(path,token,params=None):
+        if path=='/whatsapp-sessions':return [{'id':1,'log_messages':True}]
+        return {'data':[{'to':'+56912345678'}],'last_page':1}
+    assert b.provider_history_clear(['+56999999999'],get=get,token='fixture')
+    assert not b.provider_history_clear(['+56912345678'],get=get,token='fixture')
+    assert not b.provider_history_clear(['+56999999999'],get=lambda *a:[{'id':1,'log_messages':False}],token='fixture')
+
+def test_lower_cap_atomic(setup):
+    db,uid,*_=setup
+    def reserve(n):
+        return c.reserve_slot(db,phone=f'+5690200{n:04d}',executive_id=uid,property_id=ObjectId(),
+            assignment_cycle_id='cycle',now=NOW,approved_batch_id='fixture',text_sha256='a'*64,max_slots=1)
+    with ThreadPoolExecutor(max_workers=10) as pool:results=list(pool.map(reserve,range(10)))
+    assert sum(x is not None for x in results)==1
+
+def test_http_routes_gated_when_disabled(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from chatbot.captacion_whatsapp_api import router
+    monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED',raising=False)
+    app=FastAPI();app.include_router(router);client=TestClient(app)
+    for route in ('approve','bridge'):
+        assert client.post('/api/captacion/campana-inicial/'+route,json={}).status_code==403
+
+def test_review_template_only_armed():
+    from jinja2 import Environment,FileSystemLoader
+    template=Environment(loader=FileSystemLoader('templates')).get_template('captacion_initial_campaign.html')
+    assert 'id="approveManifest"' not in template.render(bridge_enabled=False)
+    assert 'id="approveManifest"' in template.render(bridge_enabled=True)

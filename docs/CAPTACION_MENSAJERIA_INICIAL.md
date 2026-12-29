@@ -37,3 +37,29 @@ aprobar el texto exacto y los destinatarios, y comprobar el recorrido de
 recepción en el piloto autorizado. Las pruebas actuales usan únicamente
 fixtures sintéticos y un proveedor simulado. Los contactos que no aparecen
 en el historial CRM por gestión externa no pueden certificarse como nuevos.
+
+## Puente del scraper Yapo (deshabilitado por defecto)
+
+El scraper genera un manifiesto `DRAFT_NOT_APPROVED` con fecha Santiago,
+`limit` (1–5), `start`, `end`, `interval` (30–3600 s), la lista ordenada de
+items con propiedad, ejecutivo, hash del teléfono, ciclo, texto y hash del
+texto, y SHA256 del JSON canónico. Un supervisor autenticado puede revisar el
+manifiesto en la página existente y aprobarlo solo tras verificar nuevamente
+el consentimiento, vigencia, clasificación, asignación, historial CRM y
+historial disponible de la API. No se utiliza el número de la oficina. La
+aprobación se limita a un lote por día y emite un token de alcance exclusivo
+al lote que caduca a la hora de término. No se guarda el token en claro en
+MongoDB. El token no es el consentimiento del propietario.
+
+El puente `POST /api/captacion/campana-inicial/bridge` admite `status`, `pause`,
+`resume`, `stop` y `dispatch`. Los intentos son atómicos y persistentes en
+`captacion_initial_batch_dispatches`; un fallo incierto queda sin reintento.
+La única función que envía es `dispatch_approved` del CRM, que reserva un
+cupo y teléfono global y reutiliza la mensajería existente; esta conserva el
+registro de gestión y el webhook de respuestas del PR #423. Un lote pausado o
+detenido no permite nuevas solicitudes; una llamada ya aceptada no se puede
+anular. El puente exige simultáneamente flags `PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED=1`,
+`PROCASA_CAPTACION_INITIAL_SEND_ENABLED=1` y el envío de Captaciones existente.
+**No establecer los flags durante piloto DRY_RUN.** El historial de WaSender
+se comprueba mediante GET oficiales: si está truncado o deshabilitado, no se
+autoriza un primer contacto. No se exponen números ni tokens en logs.

@@ -27,13 +27,14 @@ async def _run(action, *args):
 async def view_captacion_initial_campaign(request: Request):
     from webhook import get_current_user_doc, templates
     from fastapi.responses import RedirectResponse
+    from .captacion_initial_bridge import enabled as bridge_enabled
     user = await get_current_user_doc(request)
     if not user:
         return RedirectResponse(url="/?error=sesion_invalida")
     if user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
         raise HTTPException(status_code=403, detail="supervisor_requerido")
     return templates.TemplateResponse(request, "captacion_initial_campaign.html", {
-        "request": request,
+        "request": request, "bridge_enabled": bridge_enabled(),
     }, headers={"Cache-Control": "no-store"})
 
 
@@ -52,6 +53,71 @@ async def captacion_initial_campaign_preview(request: Request):
     except Exception:
         raise HTTPException(status_code=503, detail="previsualizacion_no_disponible") from None
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+async def _campaign_json(request, limit=250000):
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="json_requerido")
+    raw = await request.body()
+    if len(raw) > limit:
+        raise HTTPException(status_code=413, detail="solicitud_invalida")
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="solicitud_invalida") from None
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="solicitud_invalida")
+    return data
+
+
+@router.post("/api/captacion/campana-inicial/approve")
+async def captacion_initial_campaign_approve(request: Request):
+    from . import captacion_initial_bridge as bridge
+    if not bridge.enabled():
+        raise HTTPException(status_code=403, detail="campana_no_habilitada")
+    from webhook import get_current_user_doc
+    user = await get_current_user_doc(request)
+    if not user or user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
+        raise HTTPException(status_code=403, detail="supervisor_requerido")
+    # Browser cookie authentication requires an exact same-origin POST.
+    if request.headers.get("origin") != "https://procasa-chatbot-yr8d.onrender.com":
+        raise HTTPException(status_code=403, detail="origen_no_autorizado")
+    data = await _campaign_json(request)
+    from fastapi.responses import JSONResponse
+    try:
+        result = await asyncio.to_thread(lambda: bridge.approve_manifest(get_db(),data,str(user["_id"])))
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="aprobacion_no_disponible") from None
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
+
+
+@router.post("/api/captacion/campana-inicial/bridge")
+async def captacion_initial_campaign_bridge(request: Request):
+    from . import captacion_initial_bridge as bridge
+    if not bridge.enabled():
+        raise HTTPException(status_code=403, detail="campana_no_habilitada")
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer ") or len(auth)>110:
+        raise HTTPException(status_code=403, detail="lote_no_autorizado")
+    token=auth[7:]; data=await _campaign_json(request,4096)
+    action=data.get("action")
+    try:
+        if action in ("status","pause","resume","stop") and set(data)=={"action","batch_id"}:
+            result=await asyncio.to_thread(lambda:bridge.control(get_db(),data["batch_id"],token,action))
+        elif action=="dispatch" and set(data)=={"action","batch_id","executive_id","property_id"}:
+            result=await asyncio.to_thread(lambda:bridge.dispatch(get_db(),data["batch_id"],token,data["executive_id"],data["property_id"]))
+        else:
+            raise HTTPException(status_code=400,detail="accion_invalida")
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503,detail="estado_entrega_no_verificado") from None
+    from fastapi.responses import JSONResponse
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
 @router.get("/api/captacion/{property_id}/whatsapp")

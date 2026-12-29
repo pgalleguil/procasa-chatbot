@@ -2,8 +2,9 @@
 
 Only the configured authenticated supervisor can dispatch to their own
 registered number, from an active executive's individually verified session.
-One test per sender/day; explicit code scopes replies and mirrored office
-events. Store only test events in isolated collections.
+One test per sender/day; a verified, time-bounded test conversation accepts
+natural replies. Tagged events remain supported. Store only test events in
+isolated collections.
 """
 from datetime import datetime, timezone, timedelta
 import os
@@ -25,6 +26,7 @@ JOBS = 'captacion_admin_test_jobs'
 MESSAGES = 'captacion_admin_test_messages'
 ROLES = {'admin','supervisor','jefatura'}
 MARKER = re.compile(r'^PRUEBA PROCASA ([A-F0-9]{10})(?:\s|$)', re.I)
+NATURAL_REPLY_WINDOW = timedelta(minutes=30)
 
 
 def _now():
@@ -111,8 +113,8 @@ def send_test(db,actor,uid,*,now=None,post=None,session_check=None):
     job_id=wa._hash('admin-test',admin['_id'],uid,day.isoformat())
     code=secrets.token_hex(5).upper()
     text=(f'PRUEBA PROCASA {code} — prueba interna de mensajería, no es una captación real. '
-          f'Soy {team[uid]}. Para probar la clasificación responde: PRUEBA PROCASA {code} seguido de tu respuesta, '
-          'por ejemplo: Soy corredor.')
+          f'Soy {team[uid]}. Responde normalmente como si fueras el propietario, '
+          'por ejemplo: Soy corredor. No necesitas incluir el código.')
     row={'_id':job_id,'code':code,'administrator_id':str(admin['_id']),'administrator_phone':target,
          'executive_id':uid,'executive_name':team[uid],'executive_phone':source,
          'session_id':str(session['session_id']),'created_at':now,'expires_at':now+timedelta(hours=24),
@@ -163,6 +165,37 @@ def _marked_reply(job,text):
     return tail if tail and len(tail)<=2000 and text!=job['text'] else None
 
 
+def _natural_job(db,session,phone,parsed,stamp,active,*,direct,mirrored):
+    """Only signed, exact test peers inside the confirmed outbound window."""
+    text=parsed.get('content')
+    if (not isinstance(text,str) or not text.strip() or len(text.strip())>2000
+        or text.strip().upper().startswith('PRUEBA PROCASA')):
+        return None
+    # No untagged executive-originated conversations, and no inbound
+    # unrelated executive messages on the administrator's mirrored session.
+    if direct and not parsed['from_me']:
+        scope={'session_id':str(session.get('session_id')),
+               'executive_id':session.get('user_id'),'administrator_phone':phone}
+    elif mirrored and parsed['from_me']:
+        account=db['usuarios'].find_one({'_id':session.get('user_oid'),'is_active':True},{'telefono':1})
+        own=_phone((account or {}).get('telefono'))
+        if not own:return None
+        scope={'executive_phone':phone,'administrator_phone':own,
+               'executive_id':{'$ne':session.get('user_id')}}
+    else:return None
+    rows=list(db[JOBS].find({**active,**scope,
+        'administrator_id':_configured(),
+        'state':{'$in':['accepted','accepted_without_provider_id','delivery_unknown']},
+        'outbound_captured':True}).limit(2))
+    if len(rows)!=1:return None
+    job=rows[0]
+    sent=_utc(job.get('outbound_timestamp'))
+    if not sent or not sent<=stamp<sent+NATURAL_REPLY_WINDOW:return None
+    admin=db['usuarios'].find_one({'_id':ObjectId(job['administrator_id']),'is_active':True})
+    if not allowed_actor(admin) or _phone(admin.get('telefono'))!=job['administrator_phone']:return None
+    return job
+
+
 def ignore_office(db,phone,text,from_me,*,now=None):
     # Only the tagged message delivered to the administrator's own office
     # phone or their tagged reply towards this exact executive is suppressed.
@@ -184,7 +217,7 @@ def resolve_lid(db,session,lid,*,now=None,reverse=None):
 
 
 def capture_signed(db,session,phone,payload,lid=None,*,now=None,parse=None):
-    """After signature and identity checks, reserve only exact tagged events."""
+    """After signature and identity checks, reserve only exact test events."""
     from .executive_pilot_webhook import _parse_message, _phone_number_from_jid
     from .executive_whatsapp_audit import _event_metadata
     if not _configured():return None
@@ -211,30 +244,36 @@ def capture_signed(db,session,phone,payload,lid=None,*,now=None,parse=None):
     if len(peers)>1 or (peers and phone not in peers):return None
     parsed=parse(envelope,phone,lid)
     if not parsed or parsed.get('timestamp_source')!='provider':return None
-    text=parsed['content'];job=_job_for_text(db,text,now)
-    if not job:return None
-    # Mirrored signed webhook for the administrator's own session, if any.
+    text=parsed['content']
+    try:
+        stamp=datetime.fromisoformat(parsed['timestamp'].replace('Z','+00:00'))
+        if stamp.tzinfo is None or stamp>now:return None
+    except (ValueError,TypeError,KeyError):return None
+    provider_id=parsed.get('provider_message_id')
+    if not provider_id:return None
+    job=_job_for_text(db,text,now)
+    natural=False
+    if not job:
+        job=_natural_job(db,session,phone,parsed,stamp,active,direct=direct,mirrored=mirrored)
+        natural=bool(job)
+    if not job or stamp<_utc(job['created_at']).replace(microsecond=0):return None
+    # Mirrored signed webhook for the administrator's own verified session.
     if phone==job['executive_phone'] and session.get('user_id')!=job['executive_id']:
         account=db['usuarios'].find_one({'_id':session.get('user_oid'),'is_active':True},{'telefono':1})
-        if account and _phone(account.get('telefono'))==job['administrator_phone'] and ignore_office(db,phone,text,parsed['from_me'],now=now):
+        if account and _phone(account.get('telefono'))==job['administrator_phone'] and (
+            (natural and parsed['from_me']) or ignore_office(db,phone,text,parsed['from_me'],now=now)):
             return 'captacion_admin_test_mirror_ignored'
         return None
     if (str(session.get('session_id'))!=job['session_id'] or session.get('user_id')!=job['executive_id']
         or phone!=job['administrator_phone']):return None
-    try:
-        stamp=datetime.fromisoformat(parsed['timestamp'].replace('Z','+00:00'))
-        if stamp.tzinfo is None or stamp>now or stamp<_utc(job['created_at']).replace(microsecond=0):return None
-    except (ValueError,TypeError,KeyError):return None
-    provider_id=parsed.get('provider_message_id')
-    if not provider_id:return None
     outbound=parsed['from_me']
-    reply=None if outbound else _marked_reply(job,text)
+    reply=None if outbound else (text.strip() if natural else _marked_reply(job,text))
     if (outbound and text!=job['text']) or (not outbound and reply is None):return None
     admin=db['usuarios'].find_one({'_id':ObjectId(job['administrator_id']),'is_active':True})
     if not allowed_actor(admin) or _phone(admin.get('telefono'))!=job['administrator_phone']:return 'captacion_admin_test_conflict'
     # This branch has already matched the authenticated session, exact
-    # administrator, unique code and time window. Existing lead records do
-    # not make an explicitly tagged internal reply a commercial event.
+    # administrator and the unique tagged or confirmed short test window.
+    # These authorized internal replies do not modify commercial records.
     row={'_id':wa._hash('admin-test-message',session['session_id'],provider_id),
          'job_id':job['_id'],'direction':'outbound' if outbound else 'inbound',
          'timestamp':stamp,'provider_message_id':str(provider_id),'content':text}

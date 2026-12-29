@@ -85,27 +85,49 @@ async def captacion_initial_campaign_approve(request: Request):
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
-@router.post("/api/captacion/campana-inicial/approve-local", include_in_schema=False)
-async def captacion_initial_campaign_approve_local(request: Request):
-    """Separate privileged local credential; approval only, never dispatch."""
+def _local_approval_actor(request: Request):
+    """Dedicated privileged credential, never accepted from the QA scope."""
     import os
     import re
     from hmac import compare_digest
     from bson import ObjectId
-    from . import captacion_initial_bridge as bridge
-    from fastapi.responses import JSONResponse
-    if not bridge.enabled():
-        raise HTTPException(status_code=403, detail="campana_no_habilitada")
     expected = os.getenv("PROCASA_CAPTACION_LOCAL_APPROVAL_TOKEN", "")
     qa = os.getenv("PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN", "")
     auth = request.headers.get("authorization", "")
     actor_id = os.getenv("PROCASA_CAPTACION_LOCAL_APPROVAL_USER_ID", "")
     if (not re.fullmatch(r"[A-Za-z0-9_-]{64}", expected)
             or (qa and compare_digest(expected, qa))
-            or not auth.startswith("Bearer ") or len(auth) != 71
+            or not auth.startswith("Bearer ") or len(auth)!=71
             or not compare_digest(auth[7:], expected)
             or not ObjectId.is_valid(actor_id)):
         raise HTTPException(status_code=403, detail="aprobador_local_no_autorizado")
+    return actor_id
+
+
+@router.post("/api/captacion/campana-inicial/permission-local", include_in_schema=False)
+async def captacion_initial_permission_local(request: Request):
+    """Record individual permission backed by evidence. Cannot dispatch or approve."""
+    from . import captacion_initial_campaign as campaign
+    from fastapi.responses import JSONResponse
+    actor_id = _local_approval_actor(request)
+    data = await _campaign_json(request, 4096)
+    try:
+        result = await asyncio.to_thread(lambda: campaign.record_permission(get_db(), data, actor_id))
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="permiso_no_verificado") from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/captacion/campana-inicial/approve-local", include_in_schema=False)
+async def captacion_initial_campaign_approve_local(request: Request):
+    """Separate privileged local credential; approval only, never dispatch."""
+    from . import captacion_initial_bridge as bridge
+    from fastapi.responses import JSONResponse
+    if not bridge.enabled():
+        raise HTTPException(status_code=403, detail="campana_no_habilitada")
+    actor_id = _local_approval_actor(request)
     data = await _campaign_json(request)
     if set(data) != {"confirm", "manifest"} or data.get("confirm") is not True or not isinstance(data.get("manifest"), dict):
         raise HTTPException(status_code=400, detail="confirmacion_requerida")

@@ -233,7 +233,8 @@ def _quality_reasons(db, doc, now):
     return reasons
 
 
-def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dispatch_id=None):
+def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dispatch_id=None,
+              permissions_confirmed=False):
     """Return a reason-coded internal preview; never contact the provider."""
     g = doc.get("gestion") or {}
     try:
@@ -251,9 +252,17 @@ def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dis
     prior = _contact_history(db, doc, phone, reserved_key=reserved_key, thread_key=thread_key, dispatch_id=dispatch_id)
     if prior:
         return None, [prior]
-    # Preliminary clean contact is not equivalent to authorized outreach.
     reasons = _quality_reasons(db, doc, now)
-    if not _permission(db, doc, phone, now):
+    if permissions_confirmed:
+        # The supervisor confirmed existing consent for this exact batch.
+        # A recorded withdrawal still blocks outreach.
+        denied = db[PERMISSIONS].find_one({
+            "_id": _hash_phone(phone),
+            "$or": [{"revoked_at": {"$ne": None}}, {"status": {"$ne": "ACTIVE"}}],
+        }, {"_id": 1})
+        if denied:
+            reasons.append("no_contactar")
+    elif not _permission(db, doc, phone, now):
         reasons.append("autorizacion_whatsapp_pendiente")
     return phone, reasons
 
@@ -381,8 +390,8 @@ def _approved_item(db, batch_id, owner_id, property_id, now):
 def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender=None):
     """Disabled-by-default internal adapter; no public route or scheduler.
 
-    An independent approved batch and a documented, current owner opt-in are
-    mandatory. A reservation is never freed even when a crash leaves delivery
+    An approved batch must have either individually recorded consent or
+    the supervisor confirmation for the exact recipients. A reservation is never freed even when a crash leaves delivery
     uncertain. The existing CRM WA service alone owns provider calls/history.
     """
     if os.getenv("PROCASA_CAPTACION_INITIAL_SEND_ENABLED", "0") != "1" or not wa.send_enabled():
@@ -395,7 +404,8 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
     if owner_id not in dict(current_team(db, now.astimezone(CHILE).date())):
         raise wa.Blocked("ejecutivo_no_autorizado")
     doc = wa._lookup_property(db, property_id)
-    phone, reasons = candidate(db, doc, owner_id, now)
+    phone, reasons = candidate(db, doc, owner_id, now,
+                               permissions_confirmed=approval.get("permissions_confirmed") is True)
     if (not phone or reasons or _hash_phone(phone) != approval["phone_hash"]
             or wa._assignment_cycle(doc) != approval["assignment_cycle_id"]):
         raise wa.Blocked("ficha_no_elegible")
@@ -428,7 +438,8 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
         if not fresh:
             return False
         current_phone, blocked = candidate(db, fresh_doc, owner_id, stamp,
-            reserved_key=key, thread_key=thread_key, dispatch_id=dispatch_id)
+            reserved_key=key, thread_key=thread_key, dispatch_id=dispatch_id,
+            permissions_confirmed=latest.get("permissions_confirmed") is True)
         return current_phone == phone and not blocked
 
     try:

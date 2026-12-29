@@ -105,7 +105,8 @@ def _verify_session(db, uid):
         return False
 
 
-def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider_history_clear, session_check=None):
+def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider_history_clear, session_check=None,
+                     permissions_confirmed=False):
     _require_enabled(); now = c.utc(now or _now()); local = now.astimezone(c.CHILE)
     if not ObjectId.is_valid(actor_id) or not db['usuarios'].find_one({'_id':ObjectId(actor_id),'is_active':True,'rol':{'$in':ROLES}}, {'_id':1}):
         raise wa.Blocked('supervisor_requerido')
@@ -134,7 +135,8 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
         text=item['text']; counts[uid]+=1
         if counts[uid] > cap or not isinstance(text,str) or not 1 <= len(text.strip()) <= 2000 or sha256(text.encode()).hexdigest()!=item['text_sha256']:
             raise wa.Blocked('mensaje_o_cupo_invalido')
-        doc=wa._lookup_property(db,pid); phone,reasons=c.candidate(db,doc,uid,now)
+        doc=wa._lookup_property(db,pid); phone,reasons=c.candidate(db,doc,uid,now,
+            permissions_confirmed=permissions_confirmed is True)
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or wa._assignment_cycle(doc)!=item['assignment_cycle_id'] or phone in seen_phones:
             raise wa.Blocked('ficha_no_elegible')
         wa._property(db,pid,uid)
@@ -147,6 +149,8 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
             raise wa.Blocked('cupo_agotado')
         seen_ids.add(pid);seen_phones.add(phone);phones.append(phone)
         approved.append({**item,'daily_limit':cap})
+        if permissions_confirmed is True:
+            approved[-1]['permissions_confirmed'] = True
     if not history_check(phones):
         raise wa.Blocked('historial_proveedor_incompleto_o_contacto_previo')
     # Exactly one separately approved batch per local day. No re-approval or
@@ -204,7 +208,8 @@ def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history
     # Once a request begins, a crash/timeout can never trigger another provider
     # attempt. The central sender additionally reserves the phone/slot atomically.
     try:
-        doc=wa._lookup_property(db,pid);phone,reasons=c.candidate(db,doc,uid,now)
+        doc=wa._lookup_property(db,pid);phone,reasons=c.candidate(db,doc,uid,now,
+            permissions_confirmed=item.get("permissions_confirmed") is True)
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or not history_check([phone]):
             result={'status':'blocked'}
         elif not (session_check or _verify_session)(db,uid):

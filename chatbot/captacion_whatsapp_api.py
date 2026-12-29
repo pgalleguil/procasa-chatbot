@@ -129,12 +129,18 @@ async def captacion_initial_campaign_approve_local(request: Request):
         raise HTTPException(status_code=403, detail="campana_no_habilitada")
     actor_id = _local_approval_actor(request)
     data = await _campaign_json(request)
-    if set(data) != {"confirm", "manifest"} or data.get("confirm") is not True or not isinstance(data.get("manifest"), dict):
+    if (set(data) not in ({"confirm", "manifest"}, {"confirm", "manifest", "permissions_confirmed"})
+            or data.get("confirm") is not True or not isinstance(data.get("manifest"), dict)
+            or ("permissions_confirmed" in data and data["permissions_confirmed"] is not True)):
         raise HTTPException(status_code=400, detail="confirmacion_requerida")
     # The bridge itself rechecks fresh supervisor role, exact hash, daily
     # cutoff, consent, quality, duplicate history and quotas. No send here.
     try:
-        result = await asyncio.to_thread(lambda: bridge.approve_manifest(get_db(), data["manifest"], actor_id))
+        if data.get("permissions_confirmed") is True:
+            result = await asyncio.to_thread(lambda: bridge.approve_manifest(
+                get_db(), data["manifest"], actor_id, permissions_confirmed=True))
+        else:
+            result = await asyncio.to_thread(lambda: bridge.approve_manifest(get_db(), data["manifest"], actor_id))
     except service.Blocked as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except Exception:

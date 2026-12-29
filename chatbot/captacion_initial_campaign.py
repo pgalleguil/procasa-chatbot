@@ -372,7 +372,7 @@ def reserve_slot(db, *, phone, executive_id, property_id, assignment_cycle_id,
 
 def _business_window(now):
     local = now.astimezone(CHILE)
-    return local.weekday() < 5 and 9 <= local.hour < 19
+    return local.weekday() < 5 and 9 <= local.hour < 20
 
 
 def _approved_item(db, batch_id, owner_id, property_id, now):

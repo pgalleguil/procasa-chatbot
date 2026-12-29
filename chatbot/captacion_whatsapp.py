@@ -644,7 +644,7 @@ def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occur
         return {"registered": False, "credited": False}
 
 
-def send(db, owner_id, property_id, message, request_id, *, post=None):
+def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provider_check=None):
     from .crm_executive_outbound import (_enabled_session_ids, verify_provider_sender_identity,
                                         OutboundBlocked, _provider_rejection_reason)
     from .crm_executive_outbound_api import _session_status, _DISCONNECTED_STATES
@@ -712,6 +712,11 @@ def send(db, owner_id, property_id, message, request_id, *, post=None):
             state = "retry"
         else:
             verify_provider_sender_identity(session, expected_phone=user.get("telefono"), force=True)
+            # Internal campaign fence only, never a client-controlled action.
+            # Recheck approval/opt-in/history after the thread lock is acquired.
+            if pre_provider_check is not None and not pre_provider_check(
+                    fresh_doc, fresh_phone, key, dispatch_id):
+                raise Blocked("campana_precondicion_modificada")
             state = "delivery_unknown"
             response = (post or requests.post)(Config.WASENDER_BASE_URL.rstrip("/") + "/send-message",
                 json={"to": recipient, "text": message},

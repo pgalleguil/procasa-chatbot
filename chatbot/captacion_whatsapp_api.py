@@ -23,6 +23,37 @@ async def _run(action, *args):
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
+@router.get("/captacion/mensajeria-inicial")
+async def view_captacion_initial_campaign(request: Request):
+    from webhook import get_current_user_doc, templates
+    from fastapi.responses import RedirectResponse
+    user = await get_current_user_doc(request)
+    if not user:
+        return RedirectResponse(url="/?error=sesion_invalida")
+    if user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
+        raise HTTPException(status_code=403, detail="supervisor_requerido")
+    return templates.TemplateResponse(request, "captacion_initial_campaign.html", {
+        "request": request,
+    }, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/captacion/campana-inicial/preview")
+async def captacion_initial_campaign_preview(request: Request):
+    from webhook import get_current_user_doc
+    from .captacion_initial_campaign import preview
+    user = await get_current_user_doc(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="no_autenticado")
+    if user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
+        raise HTTPException(status_code=403, detail="supervisor_requerido")
+    from fastapi.responses import JSONResponse
+    try:
+        data = await asyncio.to_thread(lambda: preview(get_db()))
+    except Exception:
+        raise HTTPException(status_code=503, detail="previsualizacion_no_disponible") from None
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/api/captacion/{property_id}/whatsapp")
 async def captacion_wa_history(request: Request, property_id: str, before: str = ""):
     from webhook import get_current_user_doc

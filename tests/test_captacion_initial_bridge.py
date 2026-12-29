@@ -17,6 +17,7 @@ def setup(monkeypatch):
     reviewer=ObjectId();db.usuarios.insert_one({'_id':reviewer,'rol':'supervisor','is_active':True})
     monkeypatch.setattr(c.wa,'_property',lambda *_:(doc,phone))
     monkeypatch.setattr(c.wa,'send_enabled',lambda:True)
+    monkeypatch.setattr(b,'_verify_session',lambda *_:True)
     monkeypatch.setenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED','1')
     monkeypatch.setenv('PROCASA_CAPTACION_INITIAL_SEND_ENABLED','1')
     text='Mensaje sintético no enviado'
@@ -114,3 +115,44 @@ def test_no_campaign_view_in_crm():
     from pathlib import Path
     assert not Path('templates/captacion_initial_campaign.html').exists()
     assert '/captacion/mensajeria-inicial' not in Path('templates/captacion_list.html').read_text()
+
+
+def test_disconnected_executive_cannot_be_approved(setup, monkeypatch):
+    monkeypatch.setattr(b,'_verify_session',lambda *_:False)
+    with pytest.raises(c.wa.Blocked,match='sesion_no_verificada'):approve(setup)
+    assert setup[0][c.APPROVALS].count_documents({})==0
+
+def test_disconnected_after_approval_is_omitted_without_reservation(setup, monkeypatch):
+    result=approve(setup);db,uid,doc,*_=setup
+    monkeypatch.setattr(b,'_verify_session',lambda *_:False)
+    sender=Mock()
+    assert b.dispatch(db,result['batch_id'],result['token'],uid,str(doc['_id']),now=NOW,history_check=lambda _:True,sender=sender)['status']=='sesion_no_verificada'
+    sender.assert_not_called()
+    assert db[c.RESERVATIONS].count_documents({})==0
+
+def test_separate_local_approval_token_and_explicit_confirmation(setup, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from chatbot import captacion_whatsapp_api as api
+    db,uid,doc,phone,reviewer,plan=setup
+    monkeypatch.setenv('PROCASA_CAPTACION_LOCAL_APPROVAL_TOKEN','a'*64)
+    monkeypatch.setenv('PROCASA_CAPTACION_LOCAL_APPROVAL_USER_ID',reviewer)
+    monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN','b'*64)
+    monkeypatch.setattr(api,'get_db',lambda:db)
+    approve_call=Mock(return_value={'batch_id':'initial-fixture','token':'x'*43,'items':1})
+    monkeypatch.setattr(b,'approve_manifest',approve_call)
+    app=FastAPI();app.include_router(api.router);client=TestClient(app)
+    path='/api/captacion/campana-inicial/approve-local'
+    payload={'manifest':plan,'confirm':True}
+    assert client.post(path,json=payload).status_code==403
+    assert client.post(path,json=payload,headers={'Authorization':'Bearer '+'b'*64}).status_code==403
+    headers={'Authorization':'Bearer '+'a'*64}
+    assert client.post(path,json={'manifest':plan,'confirm':False},headers=headers).status_code==400
+    assert client.post(path,json={**payload,'send':True},headers=headers).status_code==400
+    approve_call.assert_not_called()
+    assert client.post(path,json=payload,headers=headers).status_code==200
+    approve_call.assert_called_once_with(db,plan,reviewer)
+    monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN','a'*64)
+    assert client.post(path,json=payload,headers=headers).status_code==403
+    monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED')
+    assert client.post(path,json=payload,headers=headers).status_code==403

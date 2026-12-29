@@ -2713,11 +2713,12 @@
                                 list.append(empty);
                             }
                             if (quiet) return;
-                            notice(readOnly ? 'Vista de supervisión (solo lectura).' :
+                            notice((readOnly ? 'Vista de supervisión (solo lectura).' :
                                 data.opt_out ? 'Contacto solicitó detener mensajes.' :
                                 data.send_locked ? 'Envío pendiente de verificación; no reenviar.' :
                                 data.linked ? 'Mensajes registrados para esta asignación.' :
-                                'El diálogo se vinculará al enviar el primer mensaje.');
+                                'El diálogo se vinculará al enviar el primer mensaje.')
+                                + (data.pending_temporal ? ' · '+data.pending_temporal+' respuesta(s) pendientes de verificar vínculo temporal.' : ''));
                         } catch (_) { if (seq === version && !quiet) notice('No se pudo cargar el historial.'); }
                         finally { if (seq === version) earlier.disabled = false; }
                     }

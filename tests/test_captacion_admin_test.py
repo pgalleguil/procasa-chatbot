@@ -148,3 +148,82 @@ def test_session_preflight_historical_lead_but_no_live_visit(setup,monkeypatch):
     monkeypatch.setattr(visit,'enabled',lambda:True)
     monkeypatch.setattr(visit,'owner_request_for_peer',lambda *a:{'active':True})
     with pytest.raises(wa.Blocked,match='consulta_visita_activa'):p._session_check(db,uid,admin['telefono'])
+
+
+def test_natural_reply_existing_confirmed_job_isolated_and_deduplicated(setup):
+    db,admin,uid,session,check,post=setup
+    lead={'phone':admin['telefono'],'status':'historical','messages':[{'content':'previous'}]}
+    db.leads.insert_one(lead)
+    before=db.leads.find_one({'_id':lead['_id']})
+    r=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    # Legacy job created before update still works without sending another.
+    legacy=f"PRUEBA PROCASA {r['code']} — prueba interna. Responde con código."
+    db[p.JOBS].update_one({'_id':job['_id']},{'$set':{'text':legacy}})
+    sent=NOW+timedelta(seconds=1)
+    later=NOW+timedelta(seconds=5)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],legacy,'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
+    reply=msg(admin['telefono'],'SOY CORREDOR','natural-one',stamp=sent+timedelta(seconds=1))
+    assert p.capture_signed(db,session,admin['telefono'],reply,now=later)=='captacion_admin_test_stored'
+    assert p.capture_signed(db,session,admin['telefono'],reply,now=later)=='captacion_admin_test_duplicate'
+    data=p.status(db,admin,now=later)['jobs'][0]
+    assert data['outbound_captured'] and data['classification']=='BROKER'
+    assert data['replies'][0]['text']=='SOY CORREDOR' and len(data['replies'])==1
+    assert post.call_count==1
+    assert db.leads.find_one({'_id':lead['_id']})==before
+    assert db.captacion_whatsapp_messages.count_documents({})==0
+
+
+def test_natural_reply_rejects_wrong_peer_session_and_outside_window(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    sent=NOW+timedelta(seconds=2)
+    later=NOW+timedelta(seconds=4)
+    packet=msg(admin['telefono'],'Soy corredor','natural',stamp=sent+timedelta(seconds=1))
+    assert p.capture_signed(db,session,admin['telefono'],packet,now=later) is None
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
+    assert p.capture_signed(db,{**session,'session_id':'wrong'},admin['telefono'],packet,now=later) is None
+    other='+56933333333'
+    assert p.capture_signed(db,session,other,msg(other,'Soy corredor','wrong',stamp=sent),now=later) is None
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Soy corredor','early',stamp=NOW+timedelta(seconds=1)),now=later) is None
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'PRUEBA PROCASA 0000000000 Soy corredor','bad',stamp=sent),now=later) is None
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Soy corredor','exec',True,sent),now=later) is None
+    end=sent+p.NATURAL_REPLY_WINDOW
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'Soy corredor','late',stamp=end),now=end) is None
+    changed=NOW+timedelta(seconds=6)
+    db.usuarios.update_one({'_id':admin['_id']},{'$set':{'telefono':other}})
+    assert p.capture_signed(db,session,admin['telefono'],packet,now=changed) is None
+    assert db[p.MESSAGES].count_documents({'direction':'inbound'})==0
+
+
+def test_natural_reply_admin_mirror_is_ignored_not_double_stored(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    sent=NOW+timedelta(seconds=1)
+    later=NOW+timedelta(seconds=5)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
+    mirror_id=ObjectId()
+    db.usuarios.insert_one({'_id':mirror_id,'rol':'agente','is_active':True,'telefono':admin['telefono']})
+    mirror={'session_id':'mirror','user_oid':mirror_id,'user_id':str(mirror_id)}
+    phone=job['executive_phone']
+    packet=msg(phone,'Soy corredor','mirror-reply',True,sent+timedelta(seconds=1))
+    assert p.capture_signed(db,mirror,phone,packet,now=later)=='captacion_admin_test_mirror_ignored'
+    assert p.capture_signed(db,mirror,phone,msg(phone,'Conversación normal','mirror-in',False,sent),now=later) is None
+    assert db[p.MESSAGES].count_documents({'direction':'inbound'})==0
+    assert db.leads.count_documents({})==0
+
+
+def test_natural_reply_ambiguous_test_is_not_collected(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    sent=NOW+timedelta(seconds=1)
+    later=NOW+timedelta(seconds=5)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True,sent),now=later)=='captacion_admin_test_stored'
+    job=db[p.JOBS].find_one()
+    db[p.JOBS].insert_one({**job,'_id':'ambiguous-fixture','code':'AAAAAAAAAA'})
+    packet=msg(admin['telefono'],'Soy corredor','natural',stamp=sent)
+    assert p.capture_signed(db,session,admin['telefono'],packet,now=later) is None
+    assert db[p.MESSAGES].count_documents({'direction':'inbound'})==0

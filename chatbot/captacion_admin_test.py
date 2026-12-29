@@ -89,7 +89,13 @@ def _session_check(db,uid,target):
         raise wa.Blocked('sesion_o_numero_no_autorizado')
     if _session_status(session)!='connected':raise wa.Blocked('sesion_desconectada')
     verify_provider_sender_identity(session,expected_phone=user.get('telefono'),force=True)
-    if wa._conflict(db,session,target):raise wa.Blocked('contacto_con_otro_flujo')
+    # A supervisor can already have historical lead test records. The
+    # exact coded probe is routed before all commercial intake and writes
+    # exclusively to its own collections. Do not disable commercial gates.
+    # An outstanding real visit inquiry is kept separate and still blocks.
+    from .commercial_visit_orchestration import enabled as visit_enabled, owner_request_for_peer
+    if visit_enabled() and owner_request_for_peer(db,session,target,_now()):
+        raise wa.Blocked('consulta_visita_activa')
     return user,session,source
 
 
@@ -226,7 +232,9 @@ def capture_signed(db,session,phone,payload,lid=None,*,now=None,parse=None):
     if (outbound and text!=job['text']) or (not outbound and reply is None):return None
     admin=db['usuarios'].find_one({'_id':ObjectId(job['administrator_id']),'is_active':True})
     if not allowed_actor(admin) or _phone(admin.get('telefono'))!=job['administrator_phone']:return 'captacion_admin_test_conflict'
-    if wa._conflict(db,session,phone):return 'captacion_admin_test_conflict'
+    # This branch has already matched the authenticated session, exact
+    # administrator, unique code and time window. Existing lead records do
+    # not make an explicitly tagged internal reply a commercial event.
     row={'_id':wa._hash('admin-test-message',session['session_id'],provider_id),
          'job_id':job['_id'],'direction':'outbound' if outbound else 'inbound',
          'timestamp':stamp,'provider_message_id':str(provider_id),'content':text}

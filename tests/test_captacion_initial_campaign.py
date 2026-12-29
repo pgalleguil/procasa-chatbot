@@ -293,3 +293,85 @@ def test_preview_api_auth(monkeypatch,db):
     response=asyncio.run(api.captacion_initial_campaign_preview(None))
     assert response.status_code==200
     assert response.headers["cache-control"]=="no-store"
+
+
+def permission_payload(doc,phone,uid,**overrides):
+    payload={"property_id":str(doc["_id"]),"executive_id":uid,"assignment_cycle_id":"cycle",
+        "phone_hash":campaign._hash_phone(phone),"source":"FORMULARIO","evidence_reference":"Formulario de consentimiento ficticio 001",
+        "consent_date":"2026-12-29","confirm":True}
+    payload.update(overrides);return payload
+
+
+def test_record_permission_requires_individual_evidence_and_explicit_confirm(db):
+    uid=member(db,"A");doc,phone=listing(db,uid,1,consent=False)
+    actor=ObjectId();db.usuarios.insert_one({"_id":actor,"is_active":True,"rol":"supervisor"})
+    invalid=[{"confirm":False},{"evidence_reference":""},{"evidence_reference":"autorizado por administrador"},
+             {"source":"YAPO_PUBLICADO"},{"consent_date":"2026-12-30"},{"phone_hash":"x"*64},{"assignment_cycle_id":"other"}]
+    for override in invalid:
+        with pytest.raises(campaign.wa.Blocked):
+            campaign.record_permission(db,permission_payload(doc,phone,uid,**override),str(actor),now=NOW)
+    assert db[campaign.PERMISSIONS].count_documents({})==0
+    result=campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)
+    assert result["status"]=="registered"
+    grant=db[campaign.PERMISSIONS].find_one()
+    assert grant["granted_at_basis"]=="verified_at" and grant["reviewed_by"]==str(actor)
+    assert grant["property_id"]==str(doc["_id"]) and grant["assignment_cycle_id"]=="cycle"
+    assert campaign._permission(db,doc,phone,NOW)
+    assert not campaign._permission(db,doc,phone,NOW+timedelta(days=1))
+    assert campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)["status"]=="already_registered"
+    assert db[campaign.PERMISSIONS].count_documents({})==1
+    assert db[campaign.RESERVATIONS].count_documents({})==0
+    assert db[campaign.APPROVALS].count_documents({})==0
+    assert db[campaign.wa.MESSAGES].count_documents({})==0
+
+
+def test_record_permission_never_overrides_global_stop_or_revocation(db):
+    uid=member(db,"A");doc,phone=listing(db,uid,1,consent=False)
+    actor=ObjectId();db.usuarios.insert_one({"_id":actor,"is_active":True,"rol":"supervisor"})
+    db[campaign.wa.SUPPRESSIONS].insert_one({"_id":campaign.wa._hash("captacion-marketing-opt-out",phone),"blocked":True})
+    with pytest.raises(campaign.wa.Blocked,match="ficha_no_elegible"):
+        campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)
+    assert db[campaign.PERMISSIONS].count_documents({})==0
+    db[campaign.wa.SUPPRESSIONS].delete_many({})
+    campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)
+    db[campaign.PERMISSIONS].update_one({"_id":campaign._hash_phone(phone)},{"$set":{"status":"REVOKED","revoked_at":NOW}})
+    with pytest.raises(campaign.wa.Blocked,match="permiso_previo_conflictivo_o_revocado"):
+        campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)
+    assert not campaign._permission(db,doc,phone,NOW)
+
+
+def test_record_permission_requires_supervisor_and_exact_current_assignment(db):
+    uid=member(db,"A");doc,phone=listing(db,uid,1,consent=False)
+    with pytest.raises(campaign.wa.Blocked,match="supervisor_requerido"):
+        campaign.record_permission(db,permission_payload(doc,phone,uid),uid,now=NOW)
+    actor=ObjectId();db.usuarios.insert_one({"_id":actor,"rol":"supervisor","is_active":True})
+    Config.get_captacion_collection(db).update_one({"_id":doc["_id"]},{"$set":{"gestion.assignment_cycle_id":"different"}})
+    with pytest.raises(campaign.wa.Blocked,match="ficha_no_elegible"):
+        campaign.record_permission(db,permission_payload(doc,phone,uid),str(actor),now=NOW)
+    assert db[campaign.PERMISSIONS].count_documents({})==0
+
+
+def test_local_permission_endpoint_uses_independent_scope_and_no_send_gate(db,monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from chatbot import captacion_whatsapp_api as api
+    uid=member(db,"A");doc,phone=listing(db,uid,1,consent=False)
+    actor=ObjectId();db.usuarios.insert_one({"_id":actor,"rol":"supervisor","is_active":True})
+    monkeypatch.setenv("PROCASA_CAPTACION_LOCAL_APPROVAL_TOKEN","a"*64)
+    monkeypatch.setenv("PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN","b"*64)
+    monkeypatch.setenv("PROCASA_CAPTACION_LOCAL_APPROVAL_USER_ID",str(actor))
+    monkeypatch.delenv("PROCASA_CAPTACION_INITIAL_SEND_ENABLED",raising=False)
+    monkeypatch.setattr(api,"get_db",lambda:db)
+    original=campaign.record_permission
+    monkeypatch.setattr(campaign,"record_permission",lambda d,p,a:original(d,p,a,now=NOW))
+    app=FastAPI();app.include_router(api.router);client=TestClient(app)
+    path="/api/captacion/campana-inicial/permission-local"
+    data=permission_payload(doc,phone,uid)
+    assert client.post(path,json=data).status_code==403
+    assert client.post(path,json=data,headers={"Authorization":"Bearer "+"b"*64}).status_code==403
+    headers={"Authorization":"Bearer "+"a"*64}
+    assert client.post(path,json={**data,"confirm":False},headers=headers).status_code==409
+    assert client.post(path,json=data,headers=headers).status_code==200
+    assert db[campaign.PERMISSIONS].count_documents({})==1
+    assert db[campaign.APPROVALS].count_documents({})==0
+    assert db[campaign.RESERVATIONS].count_documents({})==0

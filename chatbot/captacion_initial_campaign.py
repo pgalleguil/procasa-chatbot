@@ -169,6 +169,8 @@ def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dis
         return None, ["telefono_no_verificado"]
     if not re.fullmatch(r"\+569[0-9]{8}", phone):
         return None, ["telefono_no_verificado"]
+    if wa.contact_opted_out(db, phone, doc):
+        return None, ["no_contactar"]
     if (str(g.get("ejecutivo_id")) != owner_id or _management_history(db, doc)
             or doc.get("origen") != "yapo" or doc.get("source_portal", "yapo") != "yapo"
             or not str(doc.get("operacion") or "").lower().startswith(("venta", "arriendo"))):

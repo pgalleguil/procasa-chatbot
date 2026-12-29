@@ -27,6 +27,7 @@ MESSAGES = "captacion_whatsapp_messages"
 DISPATCHES = "captacion_whatsapp_dispatches"
 ORIGIN_EXECUTIVE = "EXECUTIVE"
 ORIGIN_CENTRAL = "CENTRAL_AUTOMATED"
+SUPPRESSIONS = "captacion_marketing_suppressions"
 
 
 class Blocked(ValueError):
@@ -134,9 +135,44 @@ def _same_thread(row, doc, session, phone):
                 and row.get("assignment_cycle_id") == _assignment_cycle(doc))
 
 
+
+def contact_opted_out(db, phone, doc=None):
+    """Global within Captaciones: a verified STOP survives property/session changes."""
+    restriction = (doc or {}).get("contact_restrictions") or {}
+    gestion = (doc or {}).get("gestion") or {}
+    if restriction.get("marketing_opt_out") is True or (doc or {}).get("opt_out") is True or gestion.get("opt_out") is True:
+        return True
+    collection = db.get(SUPPRESSIONS) if isinstance(db, dict) else db[SUPPRESSIONS]
+    if collection is not None:
+        row = collection.find_one({"_id": _hash("captacion-marketing-opt-out", phone)}, {"blocked": 1})
+        if row and row.get("blocked") is True:
+            return True
+    legacy = db[THREADS].find_one({"phone": phone, "opt_out": True}, {"phone": 1, "opt_out": 1})
+    return bool(legacy and legacy.get("phone") == phone and legacy.get("opt_out") is True)
+
+
+def _record_opt_out(db, row, doc, session, phone, parsed, stamp):
+    # Only called for a verified inbound response on an authorized linked
+    # conversation, never for internal admin tests or unlinked private chats.
+    db[SUPPRESSIONS].update_one({"_id": _hash("captacion-marketing-opt-out", phone)},
+        {"$setOnInsert": {"blocked": True, "reason": "EXPLICIT_STOP",
+            "property_id": doc["_id"], "session_id": session["session_id"],
+            "provider_message_id": parsed["provider_message_id"], "requested_at": stamp}}, upsert=True)
+    Config.get_captacion_collection(db).update_one({"_id": doc["_id"],
+        "gestion.assignment_cycle_id": _assignment_cycle(doc),
+        "gestion.ejecutivo_id": (doc.get("gestion") or {}).get("ejecutivo_id")},
+        {"$set": {"contact_restrictions.marketing_opt_out": True,
+                  "contact_restrictions.marketing_opt_out_source": "captacion_whatsapp",
+                  "contact_restrictions.marketing_opt_out_at": stamp}})
+    db[THREADS].update_one({"_id": row["_id"], "linked_at": row["linked_at"]},
+        {"$set": {"opt_out": True, "active": False}})
+
+
 def link(db, owner_id, property_id):
     user, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id)
+    if contact_opted_out(db, phone, doc):
+        raise Blocked("contacto_no_autoriza")
     if _conflict(db, session, phone):
         raise Blocked("contacto_con_otro_flujo")
     key = _thread_key(session, phone)
@@ -173,6 +209,7 @@ QA_PROPERTIES = "captacion_wa_qa_properties"
 QA_THREADS = "captacion_wa_qa_threads"
 QA_MESSAGES = "captacion_wa_qa_messages"
 QA_DISPATCHES = "captacion_wa_qa_dispatches"
+QA_SUPPRESSIONS = "captacion_wa_qa_suppressions"
 QA_TEXT = "Prueba t\u00e9cnica PROCASA. Por favor responde OK"
 
 
@@ -184,7 +221,7 @@ class _QACaptureDB:
     def __getitem__(self, name):
         return self.db[{
             Config.CAPTACION_COLLECTION_NAME: QA_PROPERTIES,
-            THREADS: QA_THREADS, MESSAGES: QA_MESSAGES, DISPATCHES: QA_DISPATCHES,
+            THREADS: QA_THREADS, MESSAGES: QA_MESSAGES, DISPATCHES: QA_DISPATCHES, SUPPRESSIONS: QA_SUPPRESSIONS,
         }.get(name, name)]
 
 
@@ -556,9 +593,8 @@ def capture_signed(db, session, phone, payload, lid=None):
             if attempt.get("state") != "accepted" or not attempt.get("management_registered"):
                 _register_management(db, session["user_id"], doc["_id"], attempt["_id"],
                                      _assignment_cycle(doc), attempt.get("result_at") or stamp)
-    if not parsed["from_me"] and re.fullmatch(r"(?:stop|baja|no me contact(?:e|en|es)(?: más)?|no me escrib(?:a|an|as)(?: más)?)\W*", parsed["content"].strip(), re.I):
-        db[THREADS].update_one({"_id": row["_id"], "linked_at": row["linked_at"]},
-                               {"$set": {"opt_out": True, "active": False}})
+    if not parsed["from_me"] and message.get("reply_classification") == "OPT_OUT":
+        _record_opt_out(db, row, doc, session, phone, parsed, stamp)
     if duplicate:
         _capture_diagnostic(session, "captacion_duplicate")
         return "captacion_duplicate"
@@ -656,7 +692,7 @@ def history(db, owner_id, property_id, before=None):
         return result
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
             "send_locked": bool(row.get("send_lock")),
-            "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out")
+            "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out") and not contact_opted_out(db, phone, doc)
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
             "before": cursor, "superseded": sorted(superseded), "messages": [display_message(m) for m in reversed(rows)]}
 
@@ -728,6 +764,8 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
         raise Blocked("solicitud_invalida")
     user, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id)
+    if contact_opted_out(db, phone, doc):
+        raise Blocked("contacto_no_autoriza")
     origin = _initial_origin(db, owner_id, doc, phone, message, request_id, pre_provider_check)
     key = _thread_key(session, phone)
     if session["session_id"] not in _enabled_session_ids():
@@ -775,6 +813,7 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
                 or current_session["session_id"] != session["session_id"]
                 or current_session["token"] != session["token"]
                 or current_user.get("telefono") != user.get("telefono")
+                or contact_opted_out(db, fresh_phone, fresh_doc)
                 or _conflict(db, session, phone)
                 or not db[THREADS].find_one({"_id": key, "active": True, "send_lock": dispatch_id,
                                              "opt_out": {"$ne": True}})):
@@ -852,7 +891,7 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
     key = _thread_key(session, phone)
     row = db[THREADS].find_one({"_id": key, "active": True, "opt_out": {"$ne": True}})
     if (not _same_thread(row, doc, session, phone) or row.get("send_lock")
-            or _conflict(db, session, phone)):
+            or contact_opted_out(db, phone, doc) or _conflict(db, session, phone)):
         raise Blocked("contingencia_no_autorizada")
     attempt = db[DISPATCHES].find_one({"_id": _hash(key, request_id)})
     if (not attempt or attempt.get("management_origin") == ORIGIN_CENTRAL or request_id.startswith("initial-")
@@ -874,7 +913,7 @@ def manual_fallback(db, owner_id, property_id, message, request_id):
     try:
         current_doc, current_phone = _property(db, property_id, owner_id)
         if (current_phone != phone or not _same_thread(row, current_doc, session, phone)
-                or _conflict(db, session, phone)):
+                or contact_opted_out(db, current_phone, current_doc) or _conflict(db, session, phone)):
             raise Blocked("contingencia_no_autorizada")
         consumed = db[DISPATCHES].update_one({"_id": attempt["_id"], "state": "manual_fallback"},
                                            {"$set": {"state": "manual_opened", "manual_opened_at": _now()}})

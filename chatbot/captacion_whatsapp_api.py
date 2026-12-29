@@ -23,20 +23,11 @@ async def _run(action, *args):
         raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
-@router.get("/captacion/mensajeria-inicial")
-async def view_captacion_initial_campaign(request: Request):
-    from webhook import get_current_user_doc, templates
+@router.get("/captacion/mensajeria-inicial", include_in_schema=False)
+async def retired_captacion_messaging_view():
+    # The operator UI lives exclusively in the local Yapo scraper.
     from fastapi.responses import RedirectResponse
-    from .captacion_initial_bridge import enabled as bridge_enabled
-    from .captacion_admin_test import allowed_actor as admin_test_allowed
-    user = await get_current_user_doc(request)
-    if not user:
-        return RedirectResponse(url="/?error=sesion_invalida")
-    if user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
-        raise HTTPException(status_code=403, detail="supervisor_requerido")
-    return templates.TemplateResponse(request, "captacion_initial_campaign.html", {
-        "request": request, "bridge_enabled": bridge_enabled(), "admin_test_enabled": admin_test_allowed(user),
-    }, headers={"Cache-Control": "no-store"})
+    return RedirectResponse(url="/captacion", status_code=303)
 
 
 @router.get("/api/captacion/campana-inicial/preview")
@@ -121,36 +112,36 @@ async def captacion_initial_campaign_bridge(request: Request):
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
-@router.get("/api/captacion/campana-inicial/admin-test")
-async def captacion_admin_test_status(request: Request):
-    from webhook import get_current_user_doc
+@router.post("/api/captacion/campana-inicial/admin-test-local", include_in_schema=False)
+async def captacion_admin_test_local(request: Request):
+    # Scoped server-to-server credential, never exposed in HTML or JS.
+    # The only permitted recipient is the configured active administrator.
+    import os
+    import re
+    from hmac import compare_digest
+    from bson import ObjectId
     from . import captacion_admin_test as probe
     from fastapi.responses import JSONResponse
-    user = await get_current_user_doc(request)
-    if not probe.allowed_actor(user):
-        raise HTTPException(status_code=403, detail="administrador_no_autorizado")
-    try:
-        data=await asyncio.to_thread(lambda:probe.status(get_db(),user))
-    except service.Blocked as exc:
-        raise HTTPException(status_code=409,detail=str(exc)) from None
-    except Exception:
-        raise HTTPException(status_code=503,detail="prueba_no_disponible") from None
-    return JSONResponse(data,headers={"Cache-Control":"no-store"})
-
-
-@router.post("/api/captacion/campana-inicial/admin-test")
-async def captacion_admin_test_send(request: Request):
-    from webhook import get_current_user_doc
-    from . import captacion_admin_test as probe
-    from fastapi.responses import JSONResponse
-    user = await get_current_user_doc(request)
-    if not probe.allowed_actor(user) or request.headers.get("origin")!="https://procasa-chatbot-yr8d.onrender.com":
+    expected=os.getenv("PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN", "")
+    auth=request.headers.get("authorization", "")
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{64}",expected) or not auth.startswith("Bearer ")
+            or len(auth)!=71 or not compare_digest(auth[7:],expected)):
+        raise HTTPException(status_code=403,detail="administrador_no_autorizado")
+    admin_id=probe._configured()
+    if not admin_id:
         raise HTTPException(status_code=403,detail="administrador_no_autorizado")
     data=await _campaign_json(request,4096)
-    if set(data)!={"executive_id","confirm"} or data["confirm"] is not True:
+    if (set(data)!={"executive_id","confirm"} or data["confirm"] is not True
+            or not isinstance(data["executive_id"],str) or not ObjectId.is_valid(data["executive_id"])):
         raise HTTPException(status_code=400,detail="confirmacion_requerida")
+    def run():
+        db=get_db()
+        actor=db["usuarios"].find_one({"_id":ObjectId(admin_id),"is_active":True,"rol":{"$in":list(probe.ROLES)}})
+        if not probe.allowed_actor(actor):
+            raise service.Blocked("administrador_no_autorizado")
+        return probe.send_test(db,actor,data["executive_id"])
     try:
-        result=await asyncio.to_thread(lambda:probe.send_test(get_db(),user,data["executive_id"]))
+        result=await asyncio.to_thread(run)
     except service.Blocked as exc:
         raise HTTPException(status_code=409,detail=str(exc)) from None
     except Exception:

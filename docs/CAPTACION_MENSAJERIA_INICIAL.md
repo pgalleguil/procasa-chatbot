@@ -44,7 +44,7 @@ El scraper genera un manifiesto `DRAFT_NOT_APPROVED` con fecha Santiago,
 `limit` (1–5), `start`, `end`, `interval` (30–3600 s), la lista ordenada de
 items con propiedad, ejecutivo, hash del teléfono, ciclo, texto y hash del
 texto, y SHA256 del JSON canónico. Un supervisor autenticado puede revisar el
-manifiesto en la página existente y aprobarlo solo tras verificar nuevamente
+manifiesto desde el flujo interno autorizado y aprobarlo solo tras verificar nuevamente
 el consentimiento, vigencia, clasificación, asignación, historial CRM y
 historial disponible de la API. No se utiliza el número de la oficina. La
 aprobación se limita a un lote por día y emite un token de alcance exclusivo
@@ -65,7 +65,7 @@ se comprueba mediante GET oficiales: si está truncado o deshabilitado, no se
 autoriza un primer contacto. No se exponen números ni tokens en logs.
 
 ## Prueba interna de administrador
-El panel del scraper abre la sección `#prueba-admin` del CRM autenticado.
+El panel local contiene el formulario y los resultados de prueba del administrador.
 Solo el supervisor cuyo ID se configura en `PROCASA_CAPTACION_ADMIN_TEST_USER_ID`
 puede elegir un ejecutivo activo y confirmar una prueba al propio teléfono
 registrado. No admite un número ni texto arbitrarios. Se verifica la sesión
@@ -80,3 +80,11 @@ usa las mismas reglas del panel local de respuestas. Un mensaje ajeno no
 se captura; los ecos etiquetados de la oficina no crean leads. No se
 modifican propiedades ni estados comerciales. El registro de aceptación no
 constituye confirmación de lectura; la respuesta verifica la recepción.
+
+## Interfaz exclusivamente local
+No existe una página ni un acceso de mensajería inicial en las vistas del CRM.
+El scraper contiene el formulario de prueba y la vista de resultados. La ruta
+servidor a servidor admin-test-local valida un token dedicado, la identidad
+del supervisor configurado y el ejecutivo activo; solamente envía al teléfono
+registrado del administrador. El secreto se conserva fuera del código y de la
+interfaz. No se habilita ninguna bandera de campaña.

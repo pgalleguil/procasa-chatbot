@@ -134,6 +134,9 @@ def send_test(db,actor,uid,*,now=None,post=None,session_check=None):
         if source2!=source or session2['session_id']!=session['session_id'] or session2['token']!=session['token']:
             raise wa.Blocked('sesion_modificada')
         state='delivery_unknown'
+        # Record the explicit provider attempt before any network I/O; the
+        # signed incoming event can arrive before the outbound echo.
+        db[JOBS].update_one({'_id':job_id},{'$set':{'provider_started_at':_now()}})
         response=(post or requests.post)(Config.WASENDER_BASE_URL.rstrip('/')+'/send-message',
             json={'to':normalize_whatsapp_recipient(target),'text':text},
             headers={'Authorization':'Bearer '+session2['token'],'Content-Type':'application/json'},
@@ -185,15 +188,43 @@ def _natural_job(db,session,phone,parsed,stamp,active,*,direct,mirrored):
     else:return None
     rows=list(db[JOBS].find({**active,**scope,
         'administrator_id':_configured(),
-        'state':{'$in':['accepted','accepted_without_provider_id','delivery_unknown']},
-        'outbound_captured':True}).limit(2))
+        'state':{'$in':['provider_attempt','accepted','accepted_without_provider_id','delivery_unknown']}}).limit(2))
     if len(rows)!=1:return None
     job=rows[0]
     sent=_utc(job.get('outbound_timestamp'))
-    if not sent or not sent<=stamp<sent+NATURAL_REPLY_WINDOW:return None
+    started=_utc(job.get('provider_started_at'))
+    # Legacy jobs have only an authenticated signed echo. New jobs may
+    # temporarily stage authenticated early replies after the actual attempt.
+    if sent and job.get('outbound_captured'):
+        if not sent<=stamp<sent+NATURAL_REPLY_WINDOW:return None
+    elif not started or not started.replace(microsecond=0)<=stamp<started+NATURAL_REPLY_WINDOW:
+        return None
     admin=db['usuarios'].find_one({'_id':ObjectId(job['administrator_id']),'is_active':True})
     if not allowed_actor(admin) or _phone(admin.get('telefono'))!=job['administrator_phone']:return None
     return job
+
+
+def _refresh_classification(db,job):
+    recent=list(db[MESSAGES].find({'job_id':job['_id'],'direction':'inbound'},
+        {'response':1,'timestamp':1}).sort([('timestamp',-1),('_id',-1)]).limit(30))
+    if recent:
+        category,_=classify_thread([{'content':m['response']} for m in recent])
+        db[JOBS].update_one({'_id':job['_id']},{'$set':{
+            'last_reply_at':recent[0]['timestamp'],'classification':category}})
+
+
+def _reconcile_early(db,job_id):
+    # Both the outbound echo and pending insert attempt reconciliation,
+    # so either arrival order survives. Pending events stay isolated until
+    # an exact signed outbound echo confirms the test conversation.
+    job=db[JOBS].find_one({'_id':job_id,'outbound_captured':True})
+    if not job:return
+    if job.get('state') not in ('provider_attempt','accepted','accepted_without_provider_id','delivery_unknown'):return
+    sent=_utc(job.get('outbound_timestamp'))
+    if not sent:return
+    db[MESSAGES].update_many({'job_id':job_id,'direction':'pending_inbound',
+        'timestamp':{'$gte':sent,'$lt':sent+NATURAL_REPLY_WINDOW}}, {'$set':{'direction':'inbound'}})
+    _refresh_classification(db,job)
 
 
 def ignore_office(db,phone,text,from_me,*,now=None):
@@ -274,15 +305,20 @@ def capture_signed(db,session,phone,payload,lid=None,*,now=None,parse=None):
     # This branch has already matched the authenticated session, exact
     # administrator and the unique tagged or confirmed short test window.
     # These authorized internal replies do not modify commercial records.
+    pending=bool(natural and not outbound and not job.get('outbound_captured'))
     row={'_id':wa._hash('admin-test-message',session['session_id'],provider_id),
-         'job_id':job['_id'],'direction':'outbound' if outbound else 'inbound',
+         'job_id':job['_id'],'direction':'outbound' if outbound else ('pending_inbound' if pending else 'inbound'),
          'timestamp':stamp,'provider_message_id':str(provider_id),'content':text}
     if not outbound:row.update(response=reply,classification=classify_reply(reply))
+    duplicate=False
     try:db[MESSAGES].insert_one(row)
-    except DuplicateKeyError:return 'captacion_admin_test_duplicate'
-    if outbound:db[JOBS].update_one({'_id':job['_id']},{'$set':{'outbound_captured':True,'outbound_timestamp':stamp}})
+    except DuplicateKeyError:duplicate=True
+    if outbound:
+        db[JOBS].update_one({'_id':job['_id']},{'$set':{'outbound_captured':True,'outbound_timestamp':stamp}})
+        _reconcile_early(db,job['_id'])
+    elif pending:
+        _reconcile_early(db,job['_id'])
     else:
-        recent=list(db[MESSAGES].find({'job_id':job['_id'],'direction':'inbound'},{'response':1}).sort('timestamp',-1).limit(30))
-        category,_=classify_thread([{'content':m['response']} for m in recent])
-        db[JOBS].update_one({'_id':job['_id']},{'$set':{'last_reply_at':stamp,'classification':category}})
-    return 'captacion_admin_test_stored'
+        _refresh_classification(db,job)
+    if duplicate:return 'captacion_admin_test_duplicate'
+    return 'captacion_admin_test_pending' if pending else 'captacion_admin_test_stored'

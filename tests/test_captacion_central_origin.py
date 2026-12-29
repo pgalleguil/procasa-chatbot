@@ -1,0 +1,116 @@
+"""Central first-contact origin is server-attested; no network or real DB."""
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import pytest, mongomock
+from bson import ObjectId
+import captacion_management as management
+from chatbot import captacion_initial_campaign as campaign, captacion_whatsapp as wa
+
+@pytest.fixture
+def scope(monkeypatch):
+    db=mongomock.MongoClient().test
+    owner=str(ObjectId());prop=ObjectId();phone='+56912345678';cycle='fixture-cycle'
+    session={'session_id':'123','user_id':owner,'token':'fixture'}
+    user={'_id':ObjectId(owner),'nombre':'Ejecutiva prueba','rol':'agente','telefono':'+56922222222'}
+    doc={'_id':prop,'gestion':{'ejecutivo_id':owner,'assignment_cycle_id':cycle,'estado':'NUEVO','estado_captacion':'NUEVO','ejecutivo_nombre':'Ejecutiva prueba'},
+         'classification':{'state':wa.VISIBLE_CLASSIFICATION_STATES[0]},'details':{'whatsapp_phone':phone}}
+    collection=db[wa.Config.CAPTACION_COLLECTION_NAME];collection.insert_one(doc)
+    monkeypatch.setattr(management,'_INDEXES_READY',False)
+    monkeypatch.setattr(management.Config,'get_captacion_collection',lambda d:collection)
+    monkeypatch.setattr(management,'recalculate_daily_metric',lambda *a,**k:{})
+    monkeypatch.setattr(management,'bump_captacion_kpi_revision',lambda *a:None)
+    import api_captacion,captacion_goals
+    monkeypatch.setattr(api_captacion,'_invalidate_detail_cache',lambda *a:None)
+    monkeypatch.setattr(api_captacion,'_invalidate_captacion_list_cache',lambda *a:None)
+    monkeypatch.setattr(captacion_goals,'clear_captacion_management_rows_cache',lambda *a:None)
+    monkeypatch.setattr(wa,'_session_for_user',lambda *_:(user,session))
+    monkeypatch.setattr(wa,'_property',lambda *a,**k:(collection.find_one({'_id':prop}),phone))
+    monkeypatch.setattr(wa,'_conflict',lambda *_:False)
+    monkeypatch.setenv('PROCASA_CAPTACION_WA_ENABLED','1')
+    monkeypatch.setenv('PROCASA_CAPTACION_WA_SEND_ENABLED','1')
+    from chatbot import crm_executive_outbound as outgoing, crm_executive_outbound_api as api
+    monkeypatch.setattr(outgoing,'_enabled_session_ids',lambda:{'123'})
+    monkeypatch.setattr(outgoing,'verify_provider_sender_identity',lambda *a,**k:None)
+    monkeypatch.setattr(api,'_session_status',lambda s:'connected')
+    now=datetime.now(timezone.utc)
+    key=wa._thread_key(session,phone)
+    db[wa.THREADS].insert_one({'_id':key,'property_id':prop,'executive_id':owner,'session_id':'123','phone':phone,
+                              'assignment_cycle_id':cycle,'active':True,'linked_at':now-timedelta(minutes=1)})
+    monkeypatch.setattr(wa,'link',lambda *a:{'status':'linked'})
+    reservation=campaign.reserve_slot(db,phone=phone,executive_id=owner,property_id=prop,
+        assignment_cycle_id=cycle,now=now,approved_batch_id='fixture-batch',text_sha256=wa._hash('Hola'))
+    request='initial-'+reservation['_id']
+    return SimpleNamespace(**locals())
+
+
+def test_central_request_cannot_be_forged_from_crm(scope):
+    f=scope
+    post=MagicMock()
+    with pytest.raises(wa.Blocked,match='origen_campana_no_autorizado'):
+        wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post)
+    with pytest.raises(wa.Blocked,match='origen_campana_no_autorizado'):
+        wa.send(f.db,f.owner,f.prop,'Distinto',f.request,post=post,pre_provider_check=lambda *a:True)
+    post.assert_not_called()
+    assert f.db[wa.DISPATCHES].count_documents({})==0
+
+
+def test_first_central_contact_no_manual_credit_and_later_manual_counts(scope):
+    f=scope
+    monkeypatch=f.monkeypatch
+    monkeypatch.setattr(wa,'_provider_message_id',lambda *_:'central-id')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    res=wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    assert res=={'status':'accepted','management_registered':True,'management_credited':False}
+    ledger=f.db[management.LEDGER_COLLECTION]
+    event=ledger.find_one()
+    assert event['event_type']=='central_initial_contact' and event['credited'] is False
+    assert event['actor_user_id']=='SYSTEM_CENTRAL_CAPTACION' and event['sending_executive_id']==f.owner
+    assert 'dedup_key' not in event
+    current=f.collection.find_one({'_id':f.prop})['gestion']
+    assert current['primer_whatsapp_origen']==wa.ORIGIN_CENTRAL
+    assert current['estado']=='En gestión'
+    assert 'fecha_ultima_gestion' not in current and 'first_valid_action_at' not in current
+    assert f.db[wa.MESSAGES].find_one({'from_me':True})['management_origin']==wa.ORIGIN_CENTRAL
+    # Replaying the verified projection does not add credit or events.
+    attempt=f.db[wa.DISPATCHES].find_one()
+    assert wa._register_management(f.db,f.owner,f.prop,attempt['_id'],f.cycle,f.now)=={'registered':True,'credited':False}
+    assert ledger.count_documents({})==1
+    # A subsequent genuine manual WhatsApp receives its own credit.
+    monkeypatch.setattr(wa,'_provider_message_id',lambda *_:'manual-id')
+    assert wa.send(f.db,f.owner,f.prop,'Seguimiento','manual-01',post=post)['management_credited'] is True
+    assert ledger.count_documents({'credited':True,'actor_user_id':f.owner})==1
+    assert f.collection.find_one({'_id':f.prop})['gestion']['primer_whatsapp_origen']==wa.ORIGIN_CENTRAL
+    history=wa.history(f.db,f.owner,f.prop)['messages']
+    assert [m['management_origin'] for m in history]==[wa.ORIGIN_CENTRAL,wa.ORIGIN_EXECUTIVE]
+
+
+def test_signed_echo_and_owner_reply_keep_origin_and_classification(scope):
+    f=scope;mp=f.monkeypatch
+    mp.setattr(wa,'_provider_message_id',lambda *_:'central-api')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    from chatbot import executive_pilot_webhook as parser
+    stamp=datetime.now(timezone.utc)-timedelta(milliseconds=100)
+    packet={'timestamp':stamp.isoformat(),'timestamp_source':'provider','provider_message_id':'central-echo','from_me':True,'content':'Hola'}
+    mp.setattr(parser,'_parse_message',lambda *_:packet)
+    assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_stored'
+    assert f.db[wa.MESSAGES].find_one({'provider_message_id':'central-echo'})['management_origin']==wa.ORIGIN_CENTRAL
+    packet.update(provider_message_id='owner-reply',from_me=False,content='Me interesa')
+    assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_stored'
+    assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_duplicate'
+    stored=f.db[wa.MESSAGES].find_one({'provider_message_id':'owner-reply'})
+    assert stored['reply_classification']=='OPPORTUNITY'
+    history=wa.history(f.db,f.owner,f.prop)['messages']
+    assert len(history)==2
+    assert next(m for m in history if m['from_me'])['management_origin']==wa.ORIGIN_CENTRAL
+    reply=next(m for m in history if not m['from_me'])
+    assert reply['reply_label']=='Oportunidad'
+    assert f.db[management.LEDGER_COLLECTION].count_documents({'credited':True})==0
+
+
+def test_existing_crm_conversation_labels_only():
+    html=Path('templates/captacion_detail.html').read_text(encoding='utf8')
+    assert 'Primer contacto centralizado' in html and 'item.reply_label' in html
+    assert not Path('templates/captacion_initial_campaign.html').exists()

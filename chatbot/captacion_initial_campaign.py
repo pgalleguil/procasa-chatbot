@@ -207,24 +207,47 @@ def _permission(db, doc, phone, now):
                 and len(str(p.get("evidence_reference") or "").strip()) >= 8)
 
 
-def _quality_reasons(db, doc, now):
+PENDING_ASSIGNMENT_METADATA = {
+    "classification_not_final_or_not_persisted", "no_auditable_final_decision",
+    "owner_probability_missing", "pipeline_incomplete",
+}
+REMOVED_AVAILABILITY = {"DESACTIVADO", "INACTIVO", "REMOVED", "AD_REMOVED", "EXPIRED",
+                        "VENDIDO", "ARRENDADO", "RETIRADO"}
+
+
+def _quality_reasons(db, doc, now, *, allow_pending_validation=False):
     reasons = []
     cls = doc.get("classification") or {}
     g = doc.get("gestion") or {}
     state = cls.get("state")
-    allowed = OWNER_STATES | ({"INCIERTO"} if doc.get("pipeline_complete") is True and cls.get("assignment_ready") is True else set())
+    allowed = OWNER_STATES | ({"INCIERTO"} if allow_pending_validation or
+        (doc.get("pipeline_complete") is True and cls.get("assignment_ready") is True) else set())
     if state not in allowed or cls.get("final_state", state) not in allowed:
         reasons.append("clasificacion_no_confirmada")
     identity = resolve_broker_identity(db, doc)
+    gate = can_assign_property(doc, {"broker_identity_match": identity})
+    gate_reasons = set(gate.get("assignment_block_reasons") or [])
+    hard_blocks = gate_reasons
+    unexplained_exclusion = bool(doc.get("exclude_from_assignment") or cls.get("exclude_from_assignment"))
+    if allow_pending_validation:
+        pending = bool(gate_reasons & PENDING_ASSIGNMENT_METADATA)
+        hard_blocks = gate_reasons - PENDING_ASSIGNMENT_METADATA
+        if pending and not g.get("exclude_from_assignment"):
+            hard_blocks.discard("explicitly_excluded")
+        unexplained_exclusion = unexplained_exclusion and not pending
     if (not identity.get("available") or identity.get("matched") or identity.get("conflict")
-            or not can_assign_property(doc, {"broker_identity_match": identity})["assignment_ready"]
-            or doc.get("exclude_from_assignment") or cls.get("exclude_from_assignment")):
+            or hard_blocks or g.get("exclude_from_assignment") or unexplained_exclusion
+            or (not gate.get("assignment_ready") and not gate_reasons)):
         reasons.append("bloqueo_clasificacion")
-    checked = utc(doc.get("availability_checked_at"))
-    max_age = timedelta(hours=Config.CAPTACION_DISTRIBUTION_AVAILABILITY_MAX_AGE_HOURS)
-    if (doc.get("availability_status") != "ACTIVO" or checked is None
-            or checked > now or now - checked > max_age):
-        reasons.append("vigencia_no_verificada")
+    if allow_pending_validation:
+        if str(doc.get("availability_status") or "").strip().upper() in REMOVED_AVAILABILITY:
+            reasons.append("propiedad_retirada")
+    else:
+        checked = utc(doc.get("availability_checked_at"))
+        max_age = timedelta(hours=Config.CAPTACION_DISTRIBUTION_AVAILABILITY_MAX_AGE_HOURS)
+        if (doc.get("availability_status") != "ACTIVO" or checked is None
+                or checked > now or now - checked > max_age):
+            reasons.append("vigencia_no_verificada")
     if not g.get("assignment_cycle_id"):
         reasons.append("ciclo_no_verificado")
     if ((doc.get("contact_restrictions") or {}).get("marketing_opt_out")
@@ -234,7 +257,7 @@ def _quality_reasons(db, doc, now):
 
 
 def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dispatch_id=None,
-              permissions_confirmed=False):
+              permissions_confirmed=False, allow_pending_validation=False):
     """Return a reason-coded internal preview; never contact the provider."""
     g = doc.get("gestion") or {}
     try:
@@ -252,7 +275,7 @@ def candidate(db, doc, owner_id, now, *, reserved_key=None, thread_key=None, dis
     prior = _contact_history(db, doc, phone, reserved_key=reserved_key, thread_key=thread_key, dispatch_id=dispatch_id)
     if prior:
         return None, [prior]
-    reasons = _quality_reasons(db, doc, now)
+    reasons = _quality_reasons(db, doc, now, allow_pending_validation=allow_pending_validation)
     if permissions_confirmed:
         # The supervisor confirmed existing consent for this exact batch.
         # A recorded withdrawal still blocks outreach.
@@ -405,7 +428,8 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
         raise wa.Blocked("ejecutivo_no_autorizado")
     doc = wa._lookup_property(db, property_id)
     phone, reasons = candidate(db, doc, owner_id, now,
-                               permissions_confirmed=approval.get("permissions_confirmed") is True)
+                               permissions_confirmed=approval.get("permissions_confirmed") is True,
+                               allow_pending_validation=approval.get("allow_pending_validation") is True)
     if (not phone or reasons or _hash_phone(phone) != approval["phone_hash"]
             or wa._assignment_cycle(doc) != approval["assignment_cycle_id"]):
         raise wa.Blocked("ficha_no_elegible")
@@ -439,7 +463,8 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
             return False
         current_phone, blocked = candidate(db, fresh_doc, owner_id, stamp,
             reserved_key=key, thread_key=thread_key, dispatch_id=dispatch_id,
-            permissions_confirmed=latest.get("permissions_confirmed") is True)
+            permissions_confirmed=latest.get("permissions_confirmed") is True,
+            allow_pending_validation=latest.get("allow_pending_validation") is True)
         return current_phone == phone and not blocked
 
     try:

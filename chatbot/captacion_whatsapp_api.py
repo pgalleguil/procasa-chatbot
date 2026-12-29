@@ -138,7 +138,7 @@ async def captacion_initial_campaign_approve_local(request: Request):
     try:
         if data.get("permissions_confirmed") is True:
             result = await asyncio.to_thread(lambda: bridge.approve_manifest(
-                get_db(), data["manifest"], actor_id, permissions_confirmed=True))
+                get_db(), data["manifest"], actor_id, permissions_confirmed=True, allow_pending_validation=True))
         else:
             result = await asyncio.to_thread(lambda: bridge.approve_manifest(get_db(), data["manifest"], actor_id))
     except service.Blocked as exc:

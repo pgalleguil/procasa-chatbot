@@ -181,8 +181,12 @@ def test_dispatch_disabled_by_default(db, monkeypatch):
     mock.assert_not_called()
 
 
-def test_dispatch_approved_exact_batch_reuses_crm_sender_once(db, monkeypatch):
-    uid, doc, phone = _approved_fixture(db, monkeypatch)
+@pytest.mark.parametrize("batch_confirmed", [False, True])
+def test_dispatch_approved_exact_batch_reuses_crm_sender_once(db, monkeypatch, batch_confirmed):
+    uid, doc, phone = _approved_fixture(db, monkeypatch, consent=not batch_confirmed)
+    if batch_confirmed:
+        db[campaign.APPROVALS].update_one({"_id":"batch-fixture"},
+            {"$set":{"items.0.permissions_confirmed":True}})
     calls=[]
     def sender(db_, owner, prop, text, request, *, pre_provider_check):
         assert owner==uid and str(prop)==str(doc["_id"])
@@ -217,9 +221,13 @@ def test_dispatch_requires_owner_opt_in_and_exact_text(db, monkeypatch):
     mock.assert_not_called()
 
 
+@pytest.mark.parametrize("batch_confirmed", [False, True])
 @pytest.mark.parametrize("change", ["revocation","prior_message","approval_changed","assignment"])
-def test_race_is_blocked_in_existing_sender_fence(db, monkeypatch, change):
+def test_race_is_blocked_in_existing_sender_fence(db, monkeypatch, change, batch_confirmed):
     uid, doc, phone=_approved_fixture(db,monkeypatch)
+    if batch_confirmed:
+        db[campaign.APPROVALS].update_one({"_id":"batch-fixture"},
+            {"$set":{"items.0.permissions_confirmed":True}})
     def sender(db_, owner, prop, text, request, *, pre_provider_check):
         fresh=copy.deepcopy(doc)
         if change=="revocation":

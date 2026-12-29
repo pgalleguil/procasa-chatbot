@@ -50,6 +50,29 @@ def test_no_consent_no_approval(setup):
     with pytest.raises(c.wa.Blocked,match='ficha_no_elegible'):approve(setup)
     assert not setup[0][c.APPROVALS].count_documents({})
 
+def test_existing_permissions_confirmed_for_exact_batch(setup):
+    db,uid,doc,phone,reviewer,plan=setup
+    db[c.PERMISSIONS].delete_many({})
+    result=b.approve_manifest(db,plan,reviewer,now=NOW,
+        history_check=lambda _:True,permissions_confirmed=True)
+    assert db[c.APPROVALS].find_one()['items'][0]['permissions_confirmed'] is True
+    assert db[c.PERMISSIONS].count_documents({})==0
+    sender=Mock(return_value={'status':'accepted'})
+    b.dispatch(db,result['batch_id'],result['token'],uid,str(doc['_id']),
+        now=NOW,history_check=lambda _:True,sender=sender)
+    assert sender.call_count==1
+
+def test_existing_permissions_confirmation_respects_withdrawal(setup):
+    db,uid,doc,phone,reviewer,plan=setup
+    result=b.approve_manifest(db,plan,reviewer,now=NOW,
+        history_check=lambda _:True,permissions_confirmed=True)
+    db[c.PERMISSIONS].update_one({'_id':c._hash_phone(phone)},
+        {'$set':{'revoked_at':NOW}})
+    sender=Mock()
+    assert b.dispatch(db,result['batch_id'],result['token'],uid,str(doc['_id']),now=NOW,
+        history_check=lambda _:True,sender=sender)['status']=='blocked'
+    sender.assert_not_called()
+
 def test_manifest_edit_blocked(setup):
     setup[-1]['items'][0]['text']='changed'
     with pytest.raises(c.wa.Blocked,match='lote_modificado'):approve(setup)
@@ -152,6 +175,10 @@ def test_separate_local_approval_token_and_explicit_confirmation(setup, monkeypa
     approve_call.assert_not_called()
     assert client.post(path,json=payload,headers=headers).status_code==200
     approve_call.assert_called_once_with(db,plan,reviewer)
+    approve_call.reset_mock()
+    assert client.post(path,json={**payload,'permissions_confirmed':False},headers=headers).status_code==400
+    assert client.post(path,json={**payload,'permissions_confirmed':True},headers=headers).status_code==200
+    approve_call.assert_called_once_with(db,plan,reviewer,permissions_confirmed=True)
     monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_LOCAL_TOKEN','a'*64)
     assert client.post(path,json=payload,headers=headers).status_code==403
     monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED')

@@ -1128,6 +1128,13 @@ def record_confirmed_whatsapp_management(db, *, property_doc, actor_user, dispat
                                              "captacion_priority": 1}})
     collection.update_one(scope, {"$max": {"gestion.fecha_ultima_gestion": now,
                                            "captacion_management_date": now}})
+    # Record the first WhatsApp origin separately from the first credited
+    # manual action. A central first contact is never overwritten by a later
+    # manual message within the same assignment cycle.
+    collection.update_one({**scope, "gestion.primer_whatsapp_cycle_id": {"$ne": cycle_id}},
+                          {"$set": {"gestion.primer_whatsapp_origen": "EXECUTIVE",
+                                     "gestion.primer_whatsapp_at": now,
+                                     "gestion.primer_whatsapp_cycle_id": cycle_id}})
     # Replaying an accepted dispatch can repair downstream projections after
     # a crash; the source and daily unique indexes prevent extra credit.
     if credited:
@@ -1140,6 +1147,76 @@ def record_confirmed_whatsapp_management(db, *, property_doc, actor_user, dispat
     _invalidate_captacion_list_cache()
     clear_captacion_management_rows_cache()
     return {"registered": True, "credited": credited}
+
+
+def record_central_initial_contact(db, *, property_doc, sending_user, dispatch_id, cycle_id, occurred_at, batch_id):
+    """Confirmed first contact by the central campaign: audit, never KPI credit.
+
+    The real sender's WhatsApp session is recorded separately from the actor.
+    Keep manual first-action dates and manual daily dedup keys untouched.
+    """
+    from captacion_kpis import KPI_PENDING_STATES, is_terminal_captacion_state
+    assigned = clean_id(sending_user.get("_id"))
+    prop = clean_id(property_doc.get("_id"))
+    gestion = property_doc.get("gestion") or {}
+    if (not assigned or not prop or not cycle_id or not dispatch_id or not batch_id
+            or clean_id(gestion.get("ejecutivo_id")) != assigned
+            or clean_id(gestion.get("assignment_cycle_id")) != cycle_id
+            or any(is_terminal_captacion_state(gestion.get(k)) for k in ("estado", "estado_captacion"))):
+        raise ValueError("captacion_central_assignment_changed")
+    ensure_management_indexes(db)
+    now = occurred_at if occurred_at.tzinfo else occurred_at.replace(tzinfo=timezone.utc)
+    local = localize(now, DEFAULT_TIMEZONE)
+    source_id = "captacion_wa:" + str(dispatch_id)
+    ledger = db[LEDGER_COLLECTION]
+    event = {
+        "event_id": source_id, "source_event_id": source_id,
+        "event_type": "central_initial_contact", "credited": False, "commercially_valid": False,
+        "property_id": prop, "assignment_cycle_id": cycle_id,
+        "actor_user_id": "SYSTEM_CENTRAL_CAPTACION", "actor_name_snapshot": "Captación centralizada",
+        "sending_executive_id": assigned, "sending_executive_name": sending_user.get("nombre") or "",
+        "action": "message", "channel": "wa", "result": "message_sent",
+        "contact_result": "message_sent", "contact_attempt": True, "contact_effective": False,
+        "occurred_at": now, "local_date": local.date().isoformat(), "timezone": DEFAULT_TIMEZONE,
+        "source_system": "captacion_automation", "management_origin": "CENTRAL_AUTOMATED",
+        "approved_batch_id": str(batch_id), "migration_version": LEDGER_VERSION,
+        "legacy_inferred": False, "created_at": now,
+        "notes": "Primer mensaje centralizado confirmado por proveedor; no acredita gestión del ejecutivo",
+        **_actor_assignment_context(property_doc, {"rol": "system"}),
+    }
+    try:
+        ledger.update_one({"source_event_id": source_id}, {"$setOnInsert": event}, upsert=True)
+    except DuplicateKeyError:
+        pass  # a concurrent retry may have inserted the exact source
+    stored = ledger.find_one({"source_event_id": source_id})
+    if (not stored or stored.get("event_type") != "central_initial_contact"
+            or stored.get("sending_executive_id") != assigned
+            or stored.get("property_id") != prop or stored.get("assignment_cycle_id") != cycle_id
+            or stored.get("approved_batch_id") != str(batch_id)):
+        raise ValueError("captacion_central_source_mismatch")
+    collection = Config.get_captacion_collection(db)
+    scope = {"_id": property_doc["_id"], "gestion.ejecutivo_id": gestion.get("ejecutivo_id"),
+             "gestion.assignment_cycle_id": gestion.get("assignment_cycle_id")}
+    pending = dict(scope, **{"gestion.estado": {"$in": list(KPI_PENDING_STATES)},
+                            "gestion.estado_captacion": {"$in": list(KPI_PENDING_STATES)}})
+    collection.update_one(pending, {"$set": {"gestion.estado": "En gestión",
+                                             "gestion.estado_captacion": "En gestión", "captacion_priority": 1}})
+    collection.update_one({**scope, "gestion.primer_whatsapp_cycle_id": {"$ne": cycle_id}},
+                          {"$set": {"gestion.primer_whatsapp_origen": "CENTRAL_AUTOMATED",
+                                     "gestion.primer_whatsapp_at": now,
+                                     "gestion.primer_whatsapp_cycle_id": cycle_id}})
+    collection.update_one(scope, {"$set": {"gestion.contacto_centralizado_cycle_id": cycle_id,
+        "gestion.contacto_centralizado_dispatch_id": str(dispatch_id),
+        "gestion.contacto_centralizado_batch_id": str(batch_id)},
+        "$max": {"gestion.contacto_centralizado_at": now}})
+    # No first_valid_action_at, management dedup_key, daily metric, or
+    # fecha_ultima_gestion is written for central sends.
+    from api_captacion import _invalidate_detail_cache, _invalidate_captacion_list_cache
+    from captacion_goals import clear_captacion_management_rows_cache
+    _invalidate_detail_cache(prop)
+    _invalidate_captacion_list_cache()
+    clear_captacion_management_rows_cache()
+    return {"registered": True, "credited": False}
 
 
 def _record_first_action_for_cycle(db, event: dict) -> None:

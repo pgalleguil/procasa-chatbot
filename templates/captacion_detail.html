@@ -2678,7 +2678,13 @@
                                 const header = document.createElement('span');
                                 header.className = 'chat-name-tag';
                                 const time = new Date(item.timestamp.endsWith('Z') || /[+-]\d\d:\d\d$/.test(item.timestamp) ? item.timestamp : item.timestamp + 'Z');
-                                header.textContent = item.from_me ? 'Ejecutivo' : 'Propietario';
+                                if (item.from_me) {
+                                    header.textContent = item.management_origin === 'CENTRAL_AUTOMATED'
+                                        ? 'Primer contacto centralizado'
+                                        : item.management_origin === 'EXECUTIVE' ? 'Ejecutivo' : 'WhatsApp ejecutivo';
+                                } else {
+                                    header.textContent = item.reply_label ? 'Propietario · ' + item.reply_label : 'Propietario';
+                                }
                                 const text = document.createElement('div');
                                 text.className = 'chat-message-text';
                                 text.textContent = item.content;

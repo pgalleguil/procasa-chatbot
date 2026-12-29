@@ -18,7 +18,7 @@ import requests
 from config import Config
 from . import captacion_whatsapp as wa
 from . import captacion_initial_campaign as campaign
-from .captacion_reply_classification import LABELS, classify_reply, classify_thread
+from .captacion_reply_classification import LABELS, classify_reply, classify_thread, reply_details
 from .phone_utils import normalize_phone_strict, has_real_phone
 from .whatsapp_client import normalize_whatsapp_recipient, _provider_message_id
 
@@ -71,7 +71,8 @@ def status(db,actor,*,now=None):
         replies=[]
         for m in db[MESSAGES].find({'job_id':j['_id'],'direction':'inbound'}).sort('timestamp',1).limit(30):
             replies.append({'text':m['response'],'classification':m['classification'],
-                'label':LABELS.get(m['classification'],m['classification']),
+                'label':m.get('classification_label') or reply_details(m['response'])['label'],
+                'detail':m.get('classification_detail') or reply_details(m['response'])['detail'],
                 'timestamp':_utc(m['timestamp']).isoformat()})
         rows.append({'job_id':j['_id'],'executive':j['executive_name'],'code':j['code'],
             'state':j['state'],'outbound_captured':j.get('outbound_captured',False),
@@ -309,7 +310,10 @@ def capture_signed(db,session,phone,payload,lid=None,*,now=None,parse=None):
     row={'_id':wa._hash('admin-test-message',session['session_id'],provider_id),
          'job_id':job['_id'],'direction':'outbound' if outbound else ('pending_inbound' if pending else 'inbound'),
          'timestamp':stamp,'provider_message_id':str(provider_id),'content':text}
-    if not outbound:row.update(response=reply,classification=classify_reply(reply))
+    if not outbound:
+        detail=reply_details(reply)
+        row.update(response=reply,classification=detail['category'],classification_detail=detail['detail'],
+                   classification_label=detail['label'],followup_requested=detail['followup_requested'])
     duplicate=False
     try:db[MESSAGES].insert_one(row)
     except DuplicateKeyError:duplicate=True

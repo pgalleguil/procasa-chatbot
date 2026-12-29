@@ -157,3 +157,22 @@ def test_durable_alias_with_13_links(flow,monkeypatch):
     f.event['data']['messages']['key']['id']='reply-after-restart'
     assert f.push(f.event).json()['status']=='captacion_stored'
     assert f.db[w.MESSAGES].count_documents({'from_me':False,'property_id':f.prop})==2
+
+
+def test_stage_one_detail_vacation_switch_and_stop_through_signed_webhook(flow):
+    f=flow
+    messages=f.event['data']['messages']
+    messages['messageBody']='No me escriban hasta la otra semana, estoy de vacaciones'
+    assert f.push(f.event).json()['status']=='captacion_stored'
+    saved=f.db[w.MESSAGES].find_one({'provider_message_id':'reply'})
+    assert saved['reply_classification']=='CONTACT_LATER' and saved['reply_detail']=='VACATION'
+    assert f.db[w.SUPPRESSIONS].count_documents({})==0
+    assert f.db[w.THREADS].find_one()['active'] is True
+    messages['key']['id']='switch';messages['messageBody']='Ya no la vendo, ahora la arriendo'
+    assert f.push(f.event).json()['status']=='captacion_stored'
+    assert f.db[w.MESSAGES].find_one({'provider_message_id':'switch'})['reply_detail']=='CHANGED_TO_RENT'
+    messages['key']['id']='stop';messages['messageBody']='No me escriban más'
+    assert f.push(f.event).json()['status']=='captacion_stored'
+    assert f.db[w.SUPPRESSIONS].count_documents({'blocked':True})==1
+    assert not f.db[w.THREADS].find_one()['active']
+    assert f.db[w.MESSAGES].count_documents({'from_me':False})==3

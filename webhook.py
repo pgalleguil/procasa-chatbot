@@ -4484,6 +4484,15 @@ async def webhook(
         return JSONResponse({"status": "invalid phone"}, status_code=200)
     phone = normalized_contact_phone
 
+    # Explicit administrator test marker: ignore only a matching signed
+    # mirrored office message or reply; never intercept unrelated chats.
+    if text.strip().upper().startswith("PRUEBA PROCASA "):
+        from chatbot.captacion_admin_test import ignore_office as _admin_test_ignore
+        from chatbot.storage import get_db as _admin_test_db
+        if Config.WASENDER_WEBHOOK_SECRET and await loop.run_in_executor(
+                _WEB_THREAD_POOL, lambda: _admin_test_ignore(_admin_test_db(), phone, text, from_me)):
+            return JSONResponse({"ok": True, "status": "captacion_admin_test_office_ignored"})
+
     # The Pablo test sender shares the office WhatsApp number. Suppress only
     # the explicitly registered, expiring QA message/OK delivery; normal
     # office, lead, and private-chat routing remain unchanged.

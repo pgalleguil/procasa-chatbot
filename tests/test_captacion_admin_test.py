@@ -1,0 +1,115 @@
+from datetime import datetime,timezone,timedelta
+from unittest.mock import Mock
+from bson import ObjectId
+import mongomock,pytest
+from chatbot import captacion_admin_test as p
+from chatbot import captacion_whatsapp as wa
+
+NOW=datetime.now(timezone.utc).replace(microsecond=0)
+@pytest.fixture
+def setup(monkeypatch):
+    db=mongomock.MongoClient().test
+    admin_id,uid=ObjectId(),ObjectId()
+    admin={'_id':admin_id,'rol':'supervisor','is_active':True,'telefono':'+56911111111'}
+    user={'_id':uid,'rol':'agente','is_active':True,'nombre':'Agente prueba','telefono':'+56922222222'}
+    db.usuarios.insert_many([admin,user])
+    db.captacion_team_memberships.insert_one({'user_id':str(uid),'enabled':True,'start_date':'2020-01-01','end_date':None})
+    monkeypatch.setenv('PROCASA_CAPTACION_ADMIN_TEST_USER_ID',str(admin_id))
+    monkeypatch.setattr(wa,'send_enabled',lambda:True)
+    monkeypatch.setattr(wa,'_conflict',lambda *a:False)
+    session={'session_id':'123456','user_id':str(uid),'user_oid':uid,'token':'fixture-only'}
+    def check(*a):return user,session,user['telefono']
+    response=Mock(status_code=200);response.json.return_value={'success':True,'data':{'msgId':'fixture-sent'}}
+    post=Mock(return_value=response)
+    return db,admin,str(uid),session,check,post
+def test_acceptance_fixed_admin_no_commercial_records(setup):
+    db,admin,uid,session,check,post=setup
+    result=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    assert result['state']=='accepted'
+    assert post.call_count==1 and post.call_args.kwargs['json']['to']==admin['telefono']
+    assert 'PRUEBA PROCASA' in post.call_args.kwargs['json']['text']
+    assert db.propiedades_captacion.count_documents({})==0 and db.leads.count_documents({})==0
+    assert db.captacion_whatsapp_messages.count_documents({})==0
+    with pytest.raises(wa.Blocked,match='prueba_diaria_ya_registrada'):
+        p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    assert post.call_count==1
+def test_wrong_admin_and_disabled(setup,monkeypatch):
+    db,admin,uid,session,check,post=setup
+    with pytest.raises(wa.Blocked):p.send_test(db,{**admin,'_id':ObjectId()},uid,now=NOW,post=post,session_check=check)
+    monkeypatch.setattr(wa,'send_enabled',lambda:False)
+    with pytest.raises(wa.Blocked):p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    post.assert_not_called()
+def test_timeout_consumes_only_test_slot(setup):
+    db,admin,uid,session,check,post=setup
+    post.side_effect=TimeoutError('synthetic')
+    assert p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)['state']=='delivery_unknown'
+    with pytest.raises(wa.Blocked):p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    assert post.call_count==1
+def msg(phone,text,mid,from_me=False,stamp=None):
+    return {'event':'messages.upsert','data':{'messages':{'key':{'id':mid,'fromMe':from_me,'remoteJid':phone.lstrip('+')+'@s.whatsapp.net'},
+             'message':{'conversation':text},'messageTimestamp':int((stamp or NOW+timedelta(seconds=1)).timestamp())}}}
+def test_signed_response_classification_persists_and_deduplicates(setup):
+    db,admin,uid,session,check,post=setup
+    result=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    job=db[p.JOBS].find_one()
+    later=NOW+timedelta(seconds=5)
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],job['text'],'fixture-sent',True),now=later)=='captacion_admin_test_stored'
+    reply='PRUEBA PROCASA '+result['code']+' Me interesa conversar'
+    packet=msg(admin['telefono'],reply,'fixture-reply')
+    assert p.capture_signed(db,session,admin['telefono'],packet,now=later)=='captacion_admin_test_stored'
+    assert p.capture_signed(db,session,admin['telefono'],packet,now=later)=='captacion_admin_test_duplicate'
+    data=p.status(db,admin,now=later)['jobs'][0]
+    assert data['outbound_captured'] and data['classification']=='OPPORTUNITY'
+    assert data['replies'][0]['text']=='Me interesa conversar'
+    assert len(data['replies'])==1 and db.leads.count_documents({})==0
+def test_private_wrong_code_wrong_session_and_expiry_never_stored(setup):
+    db,admin,uid,session,check,post=setup
+    r=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    later=NOW+timedelta(seconds=5)
+    for text in ('texto privado','PRUEBA PROCASA 0000000000 Soy corredor'):
+        assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],text,'private'),now=later) is None
+    assert p.capture_signed(db,{**session,'session_id':'other'},admin['telefono'],msg(admin['telefono'],'PRUEBA PROCASA '+r['code']+' Soy corredor','x'),now=later) is None
+    assert p.capture_signed(db,session,admin['telefono'],msg(admin['telefono'],'PRUEBA PROCASA '+r['code']+' Soy corredor','x'),now=NOW+timedelta(days=2)) is None
+    assert db[p.MESSAGES].count_documents({})==0
+def test_office_mirror_only_exact_tag(setup):
+    db,admin,uid,session,check,post=setup
+    r=p.send_test(db,admin,uid,now=NOW,post=post,session_check=check);job=db[p.JOBS].find_one()
+    later=NOW+timedelta(seconds=5)
+    assert p.ignore_office(db,job['executive_phone'],job['text'],False,now=later)
+    assert p.ignore_office(db,job['executive_phone'],'PRUEBA PROCASA '+r['code']+' Soy corredor',True,now=later)
+    assert not p.ignore_office(db,job['executive_phone'],'mensaje normal',False,now=later)
+    assert not p.ignore_office(db,'+56933333333',job['text'],False,now=later)
+def test_lid_requires_exact_reverse_identity(setup):
+    db,admin,uid,session,check,post=setup
+    p.send_test(db,admin,uid,now=NOW,post=post,session_check=check)
+    assert p.resolve_lid(db,session,'12345',now=NOW,reverse=lambda *_:'12345')==admin['telefono']
+    assert p.resolve_lid(db,session,'12345',now=NOW,reverse=lambda *_:'99999') is None
+def test_admin_scope_in_template():
+    from jinja2 import Environment,FileSystemLoader
+    t=Environment(loader=FileSystemLoader('templates')).get_template('captacion_initial_campaign.html')
+    assert 'id="adminTestSend"' not in t.render(bridge_enabled=False,admin_test_enabled=False)
+    assert 'id="adminTestSend"' in t.render(bridge_enabled=False,admin_test_enabled=True)
+
+def test_http_auth_and_explicit_confirm(setup,monkeypatch):
+    import sys,types
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from chatbot import captacion_whatsapp_api as api
+    db,admin,uid,*_=setup
+    # The authenticated CRM projection omits is_active; fresh DB validates it.
+    actor={'_id':admin['_id'],'rol':'supervisor'}
+    async def current(_):return actor
+    monkeypatch.setitem(sys.modules,'webhook',types.SimpleNamespace(get_current_user_doc=current))
+    monkeypatch.setattr(api,'get_db',lambda:db)
+    send=Mock(return_value={'state':'accepted','code':'FIXTURE'})
+    monkeypatch.setattr(p,'send_test',send)
+    app=FastAPI();app.include_router(api.router);client=TestClient(app)
+    path='/api/captacion/campana-inicial/admin-test'
+    assert client.get(path).status_code==200
+    assert client.post(path,json={'executive_id':uid,'confirm':True}).status_code==403
+    origin={'Origin':'https://procasa-chatbot-yr8d.onrender.com'}
+    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':False}).status_code==400
+    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':True,'phone':'arbitrary'}).status_code==400
+    send.assert_not_called()
+    assert client.post(path,headers=origin,json={'executive_id':uid,'confirm':True}).status_code==200
+    send.assert_called_once()

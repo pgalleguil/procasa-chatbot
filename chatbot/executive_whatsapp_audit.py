@@ -782,6 +782,9 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
                     if not phone:
                         from .captacion_whatsapp import qa_resolve_lid
                         phone = qa_resolve_lid(db, session, peer_lid)
+                    if not phone:
+                        from .captacion_admin_test import resolve_lid as resolve_admin_test_lid
+                        phone = resolve_admin_test_lid(db, session, peer_lid)
                 if phone:
                     lid = peer_lid
     finally:
@@ -801,6 +804,10 @@ def _handle_authorized(db, session: dict, payload: dict, *, write: bool) -> str:
             logger.warning("EXEC_E2E_PROBE session=%s stage=observation_error",
                            session["session_id"])
     if write:
+        from .captacion_admin_test import capture_signed as capture_admin_test
+        admin_result = capture_admin_test(db, session, phone, payload, lid)
+        if admin_result:
+            return admin_result
         from .captacion_whatsapp import qa_capture_signed
         qa_result = qa_capture_signed(db, session, phone, payload, lid)
         if qa_result:

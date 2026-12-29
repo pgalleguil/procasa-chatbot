@@ -28,13 +28,14 @@ async def view_captacion_initial_campaign(request: Request):
     from webhook import get_current_user_doc, templates
     from fastapi.responses import RedirectResponse
     from .captacion_initial_bridge import enabled as bridge_enabled
+    from .captacion_admin_test import allowed_actor as admin_test_allowed
     user = await get_current_user_doc(request)
     if not user:
         return RedirectResponse(url="/?error=sesion_invalida")
     if user.get("rol") not in CAPTACION_PRIVILEGED_ROLES:
         raise HTTPException(status_code=403, detail="supervisor_requerido")
     return templates.TemplateResponse(request, "captacion_initial_campaign.html", {
-        "request": request, "bridge_enabled": bridge_enabled(),
+        "request": request, "bridge_enabled": bridge_enabled(), "admin_test_enabled": admin_test_allowed(user),
     }, headers={"Cache-Control": "no-store"})
 
 
@@ -117,6 +118,43 @@ async def captacion_initial_campaign_bridge(request: Request):
     except Exception:
         raise HTTPException(status_code=503,detail="estado_entrega_no_verificado") from None
     from fastapi.responses import JSONResponse
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
+
+
+@router.get("/api/captacion/campana-inicial/admin-test")
+async def captacion_admin_test_status(request: Request):
+    from webhook import get_current_user_doc
+    from . import captacion_admin_test as probe
+    from fastapi.responses import JSONResponse
+    user = await get_current_user_doc(request)
+    if not probe.allowed_actor(user):
+        raise HTTPException(status_code=403, detail="administrador_no_autorizado")
+    try:
+        data=await asyncio.to_thread(lambda:probe.status(get_db(),user))
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=503,detail="prueba_no_disponible") from None
+    return JSONResponse(data,headers={"Cache-Control":"no-store"})
+
+
+@router.post("/api/captacion/campana-inicial/admin-test")
+async def captacion_admin_test_send(request: Request):
+    from webhook import get_current_user_doc
+    from . import captacion_admin_test as probe
+    from fastapi.responses import JSONResponse
+    user = await get_current_user_doc(request)
+    if not probe.allowed_actor(user) or request.headers.get("origin")!="https://procasa-chatbot-yr8d.onrender.com":
+        raise HTTPException(status_code=403,detail="administrador_no_autorizado")
+    data=await _campaign_json(request,4096)
+    if set(data)!={"executive_id","confirm"} or data["confirm"] is not True:
+        raise HTTPException(status_code=400,detail="confirmacion_requerida")
+    try:
+        result=await asyncio.to_thread(lambda:probe.send_test(get_db(),user,data["executive_id"]))
+    except service.Blocked as exc:
+        raise HTTPException(status_code=409,detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=503,detail="resultado_no_verificado") from None
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 

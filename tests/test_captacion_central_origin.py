@@ -101,12 +101,12 @@ def test_signed_echo_and_owner_reply_keep_origin_and_classification(scope):
     assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_stored'
     assert wa.capture_signed(f.db,f.session,f.phone,{})=='captacion_duplicate'
     stored=f.db[wa.MESSAGES].find_one({'provider_message_id':'owner-reply'})
-    assert stored['reply_classification']=='OPPORTUNITY'
+    assert stored['reply_classification']=='INITIAL_INTEREST'
     history=wa.history(f.db,f.owner,f.prop)['messages']
     assert len(history)==2
     assert next(m for m in history if m['from_me'])['management_origin']==wa.ORIGIN_CENTRAL
     reply=next(m for m in history if not m['from_me'])
-    assert reply['reply_label']=='Oportunidad'
+    assert reply['reply_label']=='Interés inicial'
     assert f.db[management.LEDGER_COLLECTION].count_documents({'credited':True})==0
 
 
@@ -176,4 +176,43 @@ def test_primary_intent_from_canonical_scope_and_durable_projection(scope):
     assert [x["reply_detail"] for x in current]==["SOLD","ACKNOWLEDGEMENT"]
     assert f.db[wa.MESSAGES].find_one({"_id":"courtesy"})["reply_detail"]=="REVIEW"
     assert f.db[management.LEDGER_COLLECTION].count_documents({})==0
+    assert f.db[wa.DISPATCHES].count_documents({})==0
+
+
+def test_context_is_scoped_and_visible_without_mutating_receipt(scope):
+    f=scope
+    fields=dict(thread_id=f.key,property_id=f.prop,executive_id=f.owner,
+                assignment_cycle_id=f.cycle,source="signed_webhook")
+    f.db[wa.MESSAGES].insert_many([
+        dict(fields,_id="out",from_me=True,content="¿Te gustaría conocer cómo trabajamos?",timestamp=f.now-timedelta(seconds=5)),
+        dict(fields,_id="wrong-cycle",from_me=True,content="¿Te envío una propuesta para vender tu casa?",timestamp=f.now-timedelta(seconds=3),assignment_cycle_id="old"),
+        dict(fields,_id="wrong-property",from_me=True,content="¿Te envío una propuesta para vender tu casa?",timestamp=f.now-timedelta(seconds=2),property_id=ObjectId()),
+        dict(fields,_id="in",from_me=False,content="Sí",timestamp=f.now,reply_classification="REVIEW"),
+    ])
+    result=wa.history(f.db,f.owner,f.prop)
+    summary=result["conversation_classification"]
+    assert summary["primary_intent"]=="INITIAL_INTEREST" and not summary["opportunity_qualified"]
+    reply=next(m for m in result["messages"] if not m["from_me"])
+    assert reply["reply_classification"]=="INITIAL_INTEREST" and reply["reply_label"]=="Interés inicial"
+    assert f.db[wa.MESSAGES].find_one({"_id":"in"})["reply_classification"]=="REVIEW"
+    assert f.db[wa.DISPATCHES].count_documents({})==0
+    assert f.db[management.LEDGER_COLLECTION].count_documents({})==0
+
+
+def test_late_outbound_context_reprojects_existing_reply(scope):
+    f=scope
+    fields=dict(thread_id=f.key,property_id=f.prop,executive_id=f.owner,
+                assignment_cycle_id=f.cycle,source="signed_webhook")
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id="in-late",from_me=False,
+        content="Sí",timestamp=f.now,reply_classification="REVIEW"))
+    row=f.db[wa.THREADS].find_one({"_id":f.key})
+    wa._refresh_reply_summary(f.db,row,f.doc)
+    before=f.db[wa.THREADS].find_one({"_id":f.key})["reply_summary_v2"]
+    assert before["primary_intent"]=="REVIEW" and before["outbound_message_count"]==0
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id="out-late",from_me=True,
+        content="¿Te gustaría conocer cómo trabajamos?",timestamp=f.now-timedelta(seconds=5)))
+    wa._refresh_reply_summary(f.db,row,f.doc)
+    after=f.db[wa.THREADS].find_one({"_id":f.key})["reply_summary_v2"]
+    assert after["primary_intent"]=="INITIAL_INTEREST" and after["outbound_message_count"]==1
+    assert f.db[wa.MESSAGES].find_one({"_id":"in-late"})["reply_classification"]=="REVIEW"
     assert f.db[wa.DISPATCHES].count_documents({})==0

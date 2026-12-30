@@ -543,6 +543,7 @@ def _reconcile_same_second(db, row, doc, session, phone, dispatch_id, outgoing_p
         message = {k: event[k] for k in ("_id","thread_id","property_id","executive_id","assignment_cycle_id","timestamp","content","provider_message_id")}
         message.update(from_me=False, source="signed_webhook", time_verification="quoted_outgoing",
             reply_classification=detail["category"], reply_detail=detail["detail"], reply_label=detail["label"],
+            reply_commercial_level=detail["commercial_level"], reply_opportunity_qualified=detail["opportunity_qualified"],
             reply_followup_requested=detail["followup_requested"], reply_review_required=detail["requires_review"])
         if event.get("media_marker"):
             message["media_marker"] = event["media_marker"]
@@ -677,7 +678,8 @@ def capture_signed(db, session, phone, payload, lid=None):
         from .captacion_reply_classification import reply_details
         detail = reply_details(parsed["content"], operation=doc.get("operacion"))
         message.update(reply_classification=detail["category"], reply_detail=detail["detail"],
-                       reply_label=detail["label"], reply_followup_requested=detail["followup_requested"],
+                       reply_label=detail["label"], reply_commercial_level=detail["commercial_level"],
+                       reply_opportunity_qualified=detail["opportunity_qualified"], reply_followup_requested=detail["followup_requested"],
                        reply_review_required=detail["requires_review"])
     duplicate = False
     try:
@@ -719,7 +721,12 @@ def capture_signed(db, session, phone, payload, lid=None):
                                      _assignment_cycle(doc), attempt.get("result_at") or stamp)
     if not parsed["from_me"] and message.get("reply_classification") == "OPT_OUT":
         _record_opt_out(db, row, doc, session, phone, parsed, stamp)
-    if not parsed["from_me"]:
+    # A signed outgoing echo may arrive after the owner reply. Refresh only
+    # the contextual projection if we now have prior text for an existing reply.
+    if not parsed["from_me"] or (not duplicate and db[MESSAGES].find_one({
+            "thread_id":row["_id"],"property_id":doc["_id"],
+            "executive_id":str(row["executive_id"]),"assignment_cycle_id":_assignment_cycle(doc),
+            "from_me":False,"source":"signed_webhook"},{"_id":1})):
         _refresh_reply_summary(db, row, doc)
     if duplicate:
         _capture_diagnostic(session, "captacion_duplicate")
@@ -784,7 +791,14 @@ def _conversation_summary(db, scope, *, operation=None, opt_out=False):
     from .captacion_reply_classification import conversation_details
     incoming = list(db[MESSAGES].find({**scope, "from_me": False, "source": "signed_webhook"},
         {"content": 1, "timestamp": 1}).sort([("timestamp", -1), ("_id", -1)]))
-    return conversation_details(incoming, operation=operation, opt_out=opt_out)
+    # Only same-cycle, authenticated outgoing context; no outside leads, and
+    # no contextual binding across equal/ambiguous provider timestamps.
+    outgoing=list(db[MESSAGES].find({**scope,"from_me":True,
+        "source":{"$in":["signed_webhook","api_receipt"]}},{"content":1,"timestamp":1})
+        .sort([("timestamp",-1),("_id",-1)]))
+    summary=conversation_details(incoming, operation=operation, opt_out=opt_out, outbound=outgoing)
+    summary["outbound_message_count"]=len(outgoing)
+    return summary
 
 
 def _refresh_reply_summary(db, row, doc):
@@ -806,8 +820,10 @@ def _refresh_reply_summary(db, row, doc):
             "assignment_cycle_id":scope["assignment_cycle_id"],"property_id":doc["_id"],
             "executive_id":scope["executive_id"],"active":True,
             "$or":[{"reply_summary_v2.assignment_cycle_id":{"$ne":scope["assignment_cycle_id"]}},
-                   {"reply_summary_v2.message_count":{"$lte":summary["message_count"]}},
-                   {"reply_summary_v2.message_count":{"$exists":False}}]},
+                   {"reply_summary_v2.version":{"$ne":3}},
+                   {"$and":[{"reply_summary_v2.message_count":{"$lte":summary["message_count"]}},
+                            {"$or":[{"reply_summary_v2.outbound_message_count":{"$lte":summary["outbound_message_count"]}},
+                                    {"reply_summary_v2.outbound_message_count":{"$exists":False}}]}]}]},
             {"$set":{"reply_summary_v2":summary}})
     except Exception:
         logger.exception("CAPTACION_CONTEXT_PROJECTION_FAILED")
@@ -856,8 +872,19 @@ def history(db, owner_id, property_id, before=None):
             result["reply_classification"] = detail["category"]
             result["reply_detail"] = detail["detail"]
             result["reply_label"] = detail["label"]
+            result["reply_commercial_level"] = detail["commercial_level"]
+            result["reply_opportunity_qualified"] = detail["opportunity_qualified"]
             result["reply_followup_requested"] = detail["followup_requested"]
             result["reply_review_required"] = detail["requires_review"]
+            if str(m["_id"])==conversation_classification.get("last_message_id"):
+                # The latest signed turn can be disambiguated by the prior
+                # verified outgoing question. Preserve original stored receipt.
+                result["reply_classification"]=conversation_classification["last_turn_intent"]
+                result["reply_detail"]=conversation_classification["last_turn_detail"]
+                result["reply_label"]=conversation_classification["last_turn_label"]
+                result["reply_commercial_level"]=conversation_classification["last_turn_commercial_level"]
+                result["reply_opportunity_qualified"]=bool(conversation_classification["opportunity_qualified"] and result["reply_commercial_level"]>=4)
+                result["reply_review_required"]=conversation_classification["last_turn_requires_review"]
         return result
     blocked_contact=bool(row.get("opt_out") or contact_opted_out(db,phone,doc))
     conversation_classification=_conversation_summary(db,scope,operation=doc.get("operacion"),

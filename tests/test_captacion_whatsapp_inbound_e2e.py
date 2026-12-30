@@ -215,4 +215,4 @@ def test_same_second_quote_before_echo_reconciles_once(flow):
     assert f.push(echo).json()['status']=='captacion_stored'
     assert f.db[w.PENDING_TIME].find_one()['state']=='RESOLVED'
     assert f.db[w.MESSAGES].count_documents({'provider_message_id':'early-reply','from_me':False})==1
-    assert f.db[w.MESSAGES].find_one({'provider_message_id':'early-reply'})['reply_classification']=='OPPORTUNITY'
+    assert f.db[w.MESSAGES].find_one({'provider_message_id':'early-reply'})['reply_classification']=='INITIAL_INTEREST'

@@ -8,8 +8,8 @@ from chatbot.captacion_reply_classification import conversation_details, reply_d
  (["Por el momento estamos vendiendo sin corredor, lo tendré presente"],"NOT_INTERESTED","SELF_SELLING_NOW","NOT_INTERESTED",False),
  (["La dueña es otra persona"],"REVIEW","THIRD_PARTY_CONTACT","REVIEW",True),
  (["El aviso es muy antiguo, no tengo nada ahí"],"WRONG_CONTACT","STALE_LISTING_CONTACT","WRONG_CONTACT",True),
- (["Me interesa","No me escriban más"],"OPT_OUT","OPT_OUT","OPPORTUNITY",False),
- (["Gracias","Me interesa"],"OPPORTUNITY","OPPORTUNITY","NO_SIGNAL",False),
+ (["Me interesa","No me escriban más"],"OPT_OUT","OPT_OUT","INITIAL_INTEREST",False),
+ (["Gracias","Me interesa"],"INITIAL_INTEREST","INITIAL_INTEREST","NO_SIGNAL",False),
  (["No me interesa","Me interesa"],"NOT_INTERESTED","NOT_INTERESTED","NOT_INTERESTED",False),
  (["Sigue disponible","Ya se vendió"],"OWNER_AVAILABLE","AVAILABILITY_ONLY","OWNER_AVAILABLE",False),
  (["Gracias por avisar","Quizás otra propiedad","Ya se vendió"],"UNAVAILABLE","SOLD","NO_SIGNAL",True),
@@ -39,7 +39,7 @@ def test_no_ownership_inference_or_callback_by_courtesy():
 
 def test_opportunity_is_not_downgraded_by_a_callback():
     result=conversation_details(["Llámame mañana","Me interesa"])
-    assert result["primary_intent"]=="OPPORTUNITY"
+    assert result["primary_intent"]=="INITIAL_INTEREST"
     assert result["last_turn_intent"]=="CONTACT_LATER"
     assert result["followup_requested"]
     assert conversation_details(["No me escriban hasta mañana","Me interesa"])["primary_intent"]=="CONTACT_LATER"
@@ -47,7 +47,7 @@ def test_opportunity_is_not_downgraded_by_a_callback():
 def test_generic_interest_cannot_reopen_sold_property():
     result=conversation_details(["Me interesa","Ya se vendió"])
     assert result["primary_detail"]=="SOLD" and result["requires_review"]
-    assert result["last_turn_intent"]=="OPPORTUNITY"
+    assert result["last_turn_intent"]=="INITIAL_INTEREST"
 
 def test_explicit_broker_correction_requires_review():
     result=conversation_details(["No soy corredor","Soy corredor"])
@@ -56,4 +56,4 @@ def test_explicit_broker_correction_requires_review():
 
 def test_explicit_new_availability_supersedes_old_sold_fact():
     result=conversation_details(["Me interesa","Sigue disponible","Ya se vendió"])
-    assert result["primary_intent"]=="OPPORTUNITY"
+    assert result["primary_intent"]=="INITIAL_INTEREST"

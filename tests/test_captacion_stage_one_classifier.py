@@ -28,7 +28,7 @@ from chatbot.captacion_reply_classification import reply_details,classify_reply
     ("No me interesa","NOT_INTERESTED","NOT_INTERESTED"),
     ("No me interesa por ahora","CONTACT_LATER","CONTACT_LATER"),
     ("La propiedad no está disponible","UNAVAILABLE","UNAVAILABLE"),
-    ("Me interesa, llámame mañana","OPPORTUNITY","INTEREST_FOLLOWUP"),
+    ("Me interesa, llámame mañana","INITIAL_INTEREST","INTEREST_FOLLOWUP"),
     ("Ya lo vendí, pero tengo otra propiedad","REVIEW","NEW_PROPERTY_REVIEW"),
     ("No se vendió y sigue disponible","OWNER_AVAILABLE","AVAILABILITY_ONLY"),
     ("Hola","NO_SIGNAL","ACKNOWLEDGEMENT"),

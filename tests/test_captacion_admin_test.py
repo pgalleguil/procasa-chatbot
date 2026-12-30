@@ -59,7 +59,7 @@ def test_signed_response_classification_persists_and_deduplicates(setup):
     assert p.capture_signed(db,session,admin['telefono'],packet,now=later)=='captacion_admin_test_stored'
     assert p.capture_signed(db,session,admin['telefono'],packet,now=later)=='captacion_admin_test_duplicate'
     data=p.status(db,admin,now=later)['jobs'][0]
-    assert data['outbound_captured'] and data['classification']=='OPPORTUNITY'
+    assert data['outbound_captured'] and data['classification']=='INITIAL_INTEREST'
     assert data['replies'][0]['text']=='Me interesa conversar'
     assert len(data['replies'])==1 and db.leads.count_documents({})==0
 def test_private_wrong_code_wrong_session_and_expiry_never_stored(setup):

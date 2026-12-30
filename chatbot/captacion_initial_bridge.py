@@ -110,7 +110,8 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     _require_enabled(); now = c.utc(now or _now()); local = now.astimezone(c.CHILE)
     if not ObjectId.is_valid(actor_id) or not db['usuarios'].find_one({'_id':ObjectId(actor_id),'is_active':True,'rol':{'$in':ROLES}}, {'_id':1}):
         raise wa.Blocked('supervisor_requerido')
-    if not isinstance(manifest, dict) or set(manifest) != {'state','local_date','items','limit','start','end','interval','sha256'}:
+    fields={'state','local_date','items','limit','start','end','interval','sha256'}
+    if not isinstance(manifest, dict) or set(manifest) not in (fields,fields|{'stopped_manifest_sha256'}):
         raise wa.Blocked('lote_invalido')
     plan = {k:v for k,v in manifest.items() if k!='sha256'}
     if manifest.get('sha256') != _digest(plan) or manifest['state'] != 'DRAFT_NOT_APPROVED' or manifest['local_date'] != local.date().isoformat():
@@ -121,6 +122,25 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
             or any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', x) for x in (start,end))
             or not '09:00' <= start < end <= '20:00' or local.weekday() >= 5 or local.strftime('%H:%M') >= end):
         raise wa.Blocked('horario_o_limite_invalido')
+    batch='initial-'+local.date().isoformat()
+    prior=db[c.APPROVALS].find_one({'_id':batch})
+    resuming='stopped_manifest_sha256' in manifest
+    pending={}
+    if resuming:
+        if (not prior or prior.get('state')!='STOPPED' or prior.get('revoked_at') is not None
+                or prior.get('manifest_sha256')!=manifest['stopped_manifest_sha256']
+                or permissions_confirmed is not True or prior.get('dispatch_claim')
+                or not c.utc(prior.get('expires_at')) or c.utc(prior.get('expires_at'))<=now):
+            raise wa.Blocked('lote_detenido_no_recuperable')
+        if cap>prior['limit'] or interval<prior['interval'] or start<prior['start'] or end>prior['end']:
+            raise wa.Blocked('horario_o_limite_invalido')
+        jobs=list(db[JOBS].find({'batch_id':batch},{'property_id':1,'state':1}))
+        if any(j.get('state')=='STARTED' for j in jobs):
+            raise wa.Blocked('envio_en_proceso')
+        attempted={str(j['property_id']) for j in jobs}
+        pending={i['property_id']:i for i in prior['items'] if i['property_id'] not in attempted}
+    elif prior:
+        raise wa.Blocked('lote_diario_ya_existe')
     items = manifest['items']; team = dict(c.current_team(db,local.date()))
     if not isinstance(items,list) or not 1 <= len(items) <= min(100, len(team)*cap):
         raise wa.Blocked('lote_invalido')
@@ -132,6 +152,12 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
         uid,pid = item['executive_id'],item['property_id']
         if not isinstance(uid,str) or not isinstance(pid,str) or uid not in team or not ObjectId.is_valid(pid) or pid in seen_ids:
             raise wa.Blocked('ficha_o_ejecutivo_invalido')
+        if resuming:
+            original=pending.get(pid)
+            if (not original or any(item[k]!=original.get(k) for k in
+                    ('property_id','executive_id','phone_hash','assignment_cycle_id'))
+                    or (allow_pending_validation is True and original.get('allow_pending_validation') is not True)):
+                raise wa.Blocked('ficha_no_pendiente_del_lote')
         text=item['text']; counts[uid]+=1
         if counts[uid] > cap or not isinstance(text,str) or not 1 <= len(text.strip()) <= 2000 or sha256(text.encode()).hexdigest()!=item['text_sha256']:
             raise wa.Blocked('mensaje_o_cupo_invalido')
@@ -156,17 +182,34 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
             approved[-1]['allow_pending_validation'] = True
     if not history_check(phones):
         raise wa.Blocked('historial_proveedor_incompleto_o_contacto_previo')
-    # Exactly one separately approved batch per local day. No re-approval or
-    # transfer of capacity, including after a stop or unknown result.
+    # A stopped lot can only be reapproved for its never-attempted original
+    # recipients, under a fresh exact text hash and explicit supervisor approval.
+    # Keep the same daily identity, reservations, job keys and throttle.
     expires=local.replace(hour=int(end[:2]),minute=int(end[3:]),second=0,microsecond=0).astimezone(timezone.utc)
-    batch='initial-'+local.date().isoformat(); token=secrets.token_urlsafe(32)
-    try:
-        db[c.APPROVALS].insert_one({'_id':batch,'state':'APPROVED','local_date':local.date().isoformat(),
+    token=secrets.token_urlsafe(32)
+    if resuming:
+        expires=min(expires,c.utc(prior['expires_at']))
+    values={'state':'APPROVED','local_date':local.date().isoformat(),
             'approved_at':now,'expires_at':expires,'approved_by':actor_id,'items':approved,
             'start':start,'end':end,'interval':interval,'limit':cap,'manifest_sha256':manifest['sha256'],
-            'bridge_token_sha256':sha256(token.encode()).hexdigest()})
-    except DuplicateKeyError:
-        raise wa.Blocked('lote_diario_ya_existe') from None
+            'bridge_token_sha256':sha256(token.encode()).hexdigest()}
+    if resuming:
+        archived={k:prior[k] for k in ('items','manifest_sha256','approved_by','approved_at','expires_at',
+                                      'start','end','interval','limit') if k in prior}
+        archived['state']='STOPPED'
+        # CAS also invalidates the old token. No mutation if a competing
+        # operator or an in-flight dispatch changed this approval.
+        if db[c.APPROVALS].update_one({'_id':batch,'state':'STOPPED','revoked_at':None,
+                'manifest_sha256':prior['manifest_sha256'],
+                'bridge_token_sha256':prior['bridge_token_sha256'],
+                'dispatch_claim':None},
+                {'$set':values,'$push':{'prior_approvals':archived}}).modified_count!=1:
+            raise wa.Blocked('lote_detenido_no_recuperable')
+    else:
+        try:
+            db[c.APPROVALS].insert_one({'_id':batch,**values})
+        except DuplicateKeyError:
+            raise wa.Blocked('lote_diario_ya_existe') from None
     return {'batch_id':batch,'token':token,'items':len(approved),'expires_at':expires.isoformat()}
 
 
@@ -185,7 +228,8 @@ def control(db, batch_id, token, action, *, now=None):
     now=c.utc(now or _now());row=_batch(db,batch_id,token,now)
     if action in ('pause','resume','stop'):
         prior,following={'pause':(['APPROVED'],'PAUSED'),'resume':(['PAUSED'],'APPROVED'),'stop':(['APPROVED','PAUSED'],'STOPPED')}[action]
-        db[c.APPROVALS].update_one({'_id':batch_id,'state':{'$in':prior}},{'$set':{'state':following}})
+        db[c.APPROVALS].update_one({'_id':batch_id,'state':{'$in':prior},
+            'bridge_token_sha256':row['bridge_token_sha256']},{'$set':{'state':following}})
         row=_batch(db,batch_id,token,now)
     elif action!='status':
         raise wa.Blocked('accion_invalida')
@@ -203,11 +247,16 @@ def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history
     item=c._approved_item(db,batch_id,uid,pid,now)
     key=_digest([batch_id,pid]);existing=db[JOBS].find_one({'_id':key})
     if existing:return {'status':existing['state'].lower()}
-    if db[c.APPROVALS].update_one({'_id':batch_id,'state':'APPROVED','$or':[{'next_send_at':{'$exists':False}},{'next_send_at':{'$lte':now}}]},
-        {'$set':{'next_send_at':now+timedelta(seconds=row['interval'])}}).modified_count!=1:
+    claim=secrets.token_hex(16)
+    if db[c.APPROVALS].update_one({'_id':batch_id,'state':'APPROVED',
+        'bridge_token_sha256':row['bridge_token_sha256'],'dispatch_claim':None,
+        '$or':[{'next_send_at':{'$exists':False}},{'next_send_at':{'$lte':now}}]},
+        {'$set':{'next_send_at':now+timedelta(seconds=row['interval']),'dispatch_claim':claim}}).modified_count!=1:
         return {'status':'wait_interval'}
     try:db[JOBS].insert_one({'_id':key,'batch_id':batch_id,'property_id':pid,'executive_id':uid,'state':'STARTED','created_at':now})
-    except DuplicateKeyError:return {'status':'already_started'}
+    except DuplicateKeyError:
+        db[c.APPROVALS].update_one({'_id':batch_id,'dispatch_claim':claim},{'$unset':{'dispatch_claim':''}})
+        return {'status':'already_started'}
     # Once a request begins, a crash/timeout can never trigger another provider
     # attempt. The central sender additionally reserves the phone/slot atomically.
     try:
@@ -223,4 +272,5 @@ def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history
     except wa.Blocked:state='BLOCKED'
     except Exception:state='DELIVERY_UNKNOWN'
     db[JOBS].update_one({'_id':key,'state':'STARTED'},{'$set':{'state':state,'result_at':_now()}})
+    db[c.APPROVALS].update_one({'_id':batch_id,'dispatch_claim':claim},{'$unset':{'dispatch_claim':''}})
     return {'status':state.lower()}

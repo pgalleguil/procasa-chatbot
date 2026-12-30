@@ -53,3 +53,19 @@ def test_list_filter_wired_through_pagination_and_visual():
     assert 'data-filter-param="origen_gestion"' in template
     assert 'item.management_origin in [\'centralizada\',\'ambas\']' in template
     assert 'item.management_origin in [\'ejecutivo\',\'ambas\']' in template
+
+
+def test_management_origin_tags_are_grouped_below_status():
+    from jinja2 import Environment
+    import re
+    root=Path(__file__).resolve().parents[1]
+    template=(root/"templates/captacion_list.html").read_text(encoding="utf8")
+    cell=re.search(r'<td class="text-center" data-label="Gestión">(.*?)</td>',template,re.S).group(1)
+    for origin,count in (("centralizada",1),("ejecutivo",1),("ambas",2),("sin_origen",0)):
+        html=Environment().from_string(cell).render(item={"estado":"EN GESTIÓN","management_origin":origin},current_management_origin="")
+        assert html.count('class="management-origin-tag ')==count
+        if count:
+            assert html.index('badge-custom') < html.index('class="management-origin-row"') < html.index('class="management-origin-tag ')
+        else:
+            assert 'class="management-origin-row"' not in html
+    assert re.search(r'\.management-origin-row\s*\{[^}]*display:\s*flex;[^}]*justify-content:\s*center;',template,re.S)

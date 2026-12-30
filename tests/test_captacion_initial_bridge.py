@@ -285,3 +285,94 @@ def test_stopped_reapproval_blocked_during_dispatch_claim(setup):
     db[c.APPROVALS].update_one({'_id':a['batch_id']},{'$set':{'dispatch_claim':'in-flight'}})
     with pytest.raises(c.wa.Blocked):
         b.approve_manifest(db,recovery_plan(plan),actor,now=NOW,history_check=lambda _:True,permissions_confirmed=True)
+
+
+@pytest.fixture
+def preprovider_blocked(setup,monkeypatch):
+    from types import SimpleNamespace
+    from chatbot import crm_executive_outbound as outgoing, crm_executive_outbound_api as api
+    db,uid,doc,phone,actor,plan=setup
+    wa=c.wa
+    session={'session_id':'123','user_id':uid,'token':'synthetic'}
+    user={'telefono':'+56900000000'}
+    monkeypatch.setattr(wa,'_session_for_user',lambda *_:(user,session))
+    monkeypatch.setattr(wa,'_conflict',lambda *_:False)
+    monkeypatch.setattr(outgoing,'_enabled_session_ids',lambda:{'123'})
+    monkeypatch.setattr(outgoing,'verify_provider_sender_identity',lambda *a,**k:None)
+    monkeypatch.setattr(api,'_session_status',lambda *_:'connected')
+    monkeypatch.setattr(wa,'_provider_message_id',lambda _:'synthetic-receipt')
+    monkeypatch.setattr(wa,'_register_management',lambda *a,**k:{'registered':True,'credited':False})
+    monkeypatch.setenv('PROCASA_CAPTACION_INITIAL_SEND_ENABLED','1')
+    initial=approve(setup)
+    provider=Mock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    def blocked_sender(db_,owner,prop,text,request,*,pre_provider_check):
+        def stop_fence(*args):
+            b.control(db,initial['batch_id'],initial['token'],'stop',now=NOW)
+            return pre_provider_check(*args)
+        return wa.send(db_,owner,prop,text,request,post=provider,pre_provider_check=stop_fence)
+    def initial_dispatch(db_,**kw):
+        return c.dispatch_approved(db_,**kw,clock=lambda:NOW,sender=blocked_sender)
+    assert b.dispatch(db,initial['batch_id'],initial['token'],uid,str(doc['_id']),now=NOW,
+        history_check=lambda _:True,sender=initial_dispatch)['status']=='blocked'
+    provider.assert_not_called()
+    assert db[wa.DISPATCHES].find_one()['state']=='blocked'
+    assert 'provider_started_at' not in db[wa.DISPATCHES].find_one()
+    revised=recovery_plan(plan)
+    revised['preprovider_recovery_sha256']=revised.pop('stopped_manifest_sha256')
+    revised.pop('sha256')
+    revised['sha256']=b._digest(revised)
+    return db,uid,doc,phone,actor,initial,revised,provider
+
+
+def test_preprovider_recovery_complete_same_slot_and_one_call(preprovider_blocked):
+    db,uid,doc,phone,actor,initial,revised,provider=preprovider_blocked
+    stamp=NOW+timedelta(seconds=31)
+    actual=b.approve_manifest(db,revised,actor,now=stamp,history_check=lambda _:True,permissions_confirmed=True)
+    assert actual['batch_id']==initial['batch_id']
+    assert b.control(db,actual['batch_id'],actual['token'],'status',now=stamp)['items'][0]['state']=='PENDING'
+    def sender(*args,**kwargs):
+        return c.wa.send(*args,**kwargs,post=provider)
+    def dispatch(db_,**kw):
+        return c.dispatch_approved(db_,**kw,clock=lambda:stamp,sender=sender)
+    result=b.dispatch(db,actual['batch_id'],actual['token'],uid,str(doc['_id']),now=stamp,
+        history_check=lambda _:True,sender=dispatch)
+    assert result['status']=='accepted'
+    assert provider.call_count==1
+    assert db[c.RESERVATIONS].count_documents({})==1
+    r=db[c.RESERVATIONS].find_one();assert r['state']=='ACCEPTED' and r['slot']==1 and r['prior_attempt']['state']=='BLOCKED'
+    d=db[c.wa.DISPATCHES].find_one();assert d['state']=='accepted' and d['prior_attempts'][0]['state']=='blocked'
+    assert 'provider_started_at' not in d['prior_attempts'][0] and 'provider_started_at' in d
+    assert db[b.JOBS].find_one()['prior_attempts'][0]['state']=='BLOCKED'
+    assert b.dispatch(db,actual['batch_id'],actual['token'],uid,str(doc['_id']),now=stamp,
+        history_check=lambda _:True,sender=dispatch)['status']=='accepted'
+    assert provider.call_count==1
+
+
+@pytest.mark.parametrize('change',['provider_started','rejected','thread_message','reservation_unknown','permission_revoked'])
+def test_preprovider_recovery_excludes_unsafe_cases(preprovider_blocked,change):
+    db,uid,doc,phone,actor,initial,revised,provider=preprovider_blocked
+    if change=='provider_started':db[c.wa.DISPATCHES].update_one({}, {'$set':{'provider_started_at':NOW}})
+    if change=='rejected':db[b.JOBS].update_one({}, {'$set':{'state':'REJECTED'}})
+    if change=='thread_message':db[c.wa.MESSAGES].insert_one({'thread_id':db[c.wa.THREADS].find_one()['_id']})
+    if change=='reservation_unknown':db[c.RESERVATIONS].update_one({}, {'$set':{'state':'DELIVERY_UNKNOWN'}})
+    if change=='permission_revoked':db[c.PERMISSIONS].update_one({}, {'$set':{'revoked_at':NOW}})
+    with pytest.raises(c.wa.Blocked):
+        b.approve_manifest(db,revised,actor,now=NOW+timedelta(seconds=31),history_check=lambda _:True,permissions_confirmed=True)
+    provider.assert_not_called()
+
+
+def test_provider_rejection_reason_persisted_on_first_real_attempt(setup,monkeypatch):
+    from types import SimpleNamespace
+    from chatbot import crm_executive_outbound as outgoing, crm_executive_outbound_api as api
+    db,uid,doc,phone,actor,plan=setup
+    wa=c.wa; session={'session_id':'123','user_id':uid,'token':'synthetic'}
+    monkeypatch.setattr(wa,'_session_for_user',lambda *_:({'telefono':'+56900000000'},session))
+    monkeypatch.setattr(wa,'_conflict',lambda *_:False)
+    monkeypatch.setattr(outgoing,'_enabled_session_ids',lambda:{'123'})
+    monkeypatch.setattr(outgoing,'verify_provider_sender_identity',lambda *a,**k:None)
+    monkeypatch.setattr(api,'_session_status',lambda *_:'connected')
+    provider=Mock(return_value=SimpleNamespace(status_code=429,json=lambda:{'success':False,'message':'Too many requests'}))
+    res=wa.send(db,uid,str(doc['_id']),'fixture','request-1',post=provider)
+    assert res['status']=='rejected'
+    record=db[wa.DISPATCHES].find_one()
+    assert record['provider_error_reason']=='rate_limit' and record['provider_http_status']==429

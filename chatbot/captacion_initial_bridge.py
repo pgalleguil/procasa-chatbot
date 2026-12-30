@@ -111,7 +111,7 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     if not ObjectId.is_valid(actor_id) or not db['usuarios'].find_one({'_id':ObjectId(actor_id),'is_active':True,'rol':{'$in':ROLES}}, {'_id':1}):
         raise wa.Blocked('supervisor_requerido')
     fields={'state','local_date','items','limit','start','end','interval','sha256'}
-    if not isinstance(manifest, dict) or set(manifest) not in (fields,fields|{'stopped_manifest_sha256'}):
+    if not isinstance(manifest, dict) or set(manifest) not in (fields,fields|{'stopped_manifest_sha256'},fields|{'preprovider_recovery_sha256'}):
         raise wa.Blocked('lote_invalido')
     plan = {k:v for k,v in manifest.items() if k!='sha256'}
     if manifest.get('sha256') != _digest(plan) or manifest['state'] != 'DRAFT_NOT_APPROVED' or manifest['local_date'] != local.date().isoformat():
@@ -125,8 +125,28 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     batch='initial-'+local.date().isoformat()
     prior=db[c.APPROVALS].find_one({'_id':batch})
     resuming='stopped_manifest_sha256' in manifest
+    recovering='preprovider_recovery_sha256' in manifest
     pending={}
-    if resuming:
+    if recovering:
+        if (not prior or prior.get('state') not in ('APPROVED','STOPPED') or prior.get('revoked_at') is not None
+                or prior.get('manifest_sha256')!=manifest['preprovider_recovery_sha256']
+                or permissions_confirmed is not True or prior.get('dispatch_claim')
+                or not c.utc(prior.get('expires_at')) or c.utc(prior['expires_at'])<=now):
+            raise wa.Blocked('recuperacion_no_verificada')
+        if cap!=prior['limit'] or interval<prior['interval'] or start<prior['start'] or end>prior['end']:
+            raise wa.Blocked('horario_o_limite_invalido')
+        jobs={j['property_id']:j for j in db[JOBS].find({'batch_id':batch})}
+        if any(j.get('state')=='STARTED' for j in jobs.values()) or any(
+                i['property_id'] not in jobs or i.get('preprovider_recovery')
+                for i in prior['items']):
+            raise wa.Blocked('lote_en_proceso')
+        originals=[*prior.get('prior_approvals',[]),prior]
+        for previous in originals:
+            for i in previous.get('items',[]):
+                job=jobs.get(i['property_id'],{})
+                if job.get('state')=='BLOCKED' and job.get('executive_id')==i.get('executive_id') and not job.get('preprovider_recovered') and not i.get('preprovider_recovery'):
+                    pending[i['property_id']]=i
+    elif resuming:
         if (not prior or prior.get('state')!='STOPPED' or prior.get('revoked_at') is not None
                 or prior.get('manifest_sha256')!=manifest['stopped_manifest_sha256']
                 or permissions_confirmed is not True or prior.get('dispatch_claim')
@@ -152,7 +172,7 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
         uid,pid = item['executive_id'],item['property_id']
         if not isinstance(uid,str) or not isinstance(pid,str) or uid not in team or not ObjectId.is_valid(pid) or pid in seen_ids:
             raise wa.Blocked('ficha_o_ejecutivo_invalido')
-        if resuming:
+        if resuming or recovering:
             original=pending.get(pid)
             if (not original or any(item[k]!=original.get(k) for k in
                     ('property_id','executive_id','phone_hash','assignment_cycle_id'))
@@ -161,7 +181,13 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
         text=item['text']; counts[uid]+=1
         if counts[uid] > cap or not isinstance(text,str) or not 1 <= len(text.strip()) <= 2000 or sha256(text.encode()).hexdigest()!=item['text_sha256']:
             raise wa.Blocked('mensaje_o_cupo_invalido')
-        doc=wa._lookup_property(db,pid); phone,reasons=c.candidate(db,doc,uid,now,
+        doc=wa._lookup_property(db,pid)
+        proof=c.preprovider_recovery_proof(db,batch,item) if recovering else None
+        if recovering and (not proof or proof[0]['text_sha256']!=original.get('text_sha256') or proof[0]['slot']>cap):raise wa.Blocked('recuperacion_no_verificada')
+        phone,reasons=c.candidate(db,doc,uid,now,
+            reserved_key=proof[0]['_id'] if proof else None,
+            thread_key=proof[1]['_id'] if proof else None,
+            dispatch_id=proof[2]['_id'] if proof else None,
             permissions_confirmed=permissions_confirmed is True,
             allow_pending_validation=allow_pending_validation is True)
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or wa._assignment_cycle(doc)!=item['assignment_cycle_id'] or phone in seen_phones:
@@ -172,10 +198,12 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
                 raise wa.Blocked("sesion_no_verificada")
             verified_users.add(uid)
         used=db[c.RESERVATIONS].count_documents({'executive_id':uid,'local_date':local.date().isoformat()})
-        if used+counts[uid] > cap:
+        if used+(0 if recovering else counts[uid]) > cap:
             raise wa.Blocked('cupo_agotado')
         seen_ids.add(pid);seen_phones.add(phone);phones.append(phone)
         approved.append({**item,'daily_limit':cap})
+        if recovering:
+            approved[-1].update(preprovider_recovery=True,recovery_dispatch_id=proof[2]['_id'])
         if permissions_confirmed is True:
             approved[-1]['permissions_confirmed'] = True
         if allow_pending_validation is True:
@@ -187,19 +215,19 @@ def approve_manifest(db, manifest, actor_id, *, now=None, history_check=provider
     # Keep the same daily identity, reservations, job keys and throttle.
     expires=local.replace(hour=int(end[:2]),minute=int(end[3:]),second=0,microsecond=0).astimezone(timezone.utc)
     token=secrets.token_urlsafe(32)
-    if resuming:
+    if resuming or recovering:
         expires=min(expires,c.utc(prior['expires_at']))
     values={'state':'APPROVED','local_date':local.date().isoformat(),
             'approved_at':now,'expires_at':expires,'approved_by':actor_id,'items':approved,
             'start':start,'end':end,'interval':interval,'limit':cap,'manifest_sha256':manifest['sha256'],
             'bridge_token_sha256':sha256(token.encode()).hexdigest()}
-    if resuming:
+    if resuming or recovering:
         archived={k:prior[k] for k in ('items','manifest_sha256','approved_by','approved_at','expires_at',
                                       'start','end','interval','limit') if k in prior}
-        archived['state']='STOPPED'
+        archived['state']=prior['state']
         # CAS also invalidates the old token. No mutation if a competing
         # operator or an in-flight dispatch changed this approval.
-        if db[c.APPROVALS].update_one({'_id':batch,'state':'STOPPED','revoked_at':None,
+        if db[c.APPROVALS].update_one({'_id':batch,'state':prior['state'],'revoked_at':None,
                 'manifest_sha256':prior['manifest_sha256'],
                 'bridge_token_sha256':prior['bridge_token_sha256'],
                 'dispatch_claim':None},
@@ -233,10 +261,15 @@ def control(db, batch_id, token, action, *, now=None):
         row=_batch(db,batch_id,token,now)
     elif action!='status':
         raise wa.Blocked('accion_invalida')
-    jobs={x['property_id']:x['state'] for x in db[JOBS].find({'batch_id':batch_id},{'property_id':1,'state':1})}
+    jobs={x['property_id']:x for x in db[JOBS].find({'batch_id':batch_id},{'property_id':1,'state':1,'preprovider_recovered':1})}
+    def job_state(i):
+        j=jobs.get(i['property_id'],{})
+        if i.get('preprovider_recovery') and j.get('state')=='BLOCKED' and not j.get('preprovider_recovered'):
+            return 'PENDING'
+        return j.get('state','PENDING')
     return {'state':row['state'],'manifest_sha256':row['manifest_sha256'],'local_date':row['local_date'],
             'interval':row['interval'],'items':[{'property_id':i['property_id'],'executive_id':i['executive_id'],
-               'state':jobs.get(i['property_id'],'PENDING')} for i in row['items']]}
+               'state':job_state(i)} for i in row['items']]}
 
 
 def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history_clear,sender=c.dispatch_approved,session_check=None):
@@ -246,21 +279,39 @@ def dispatch(db,batch_id,token,uid,pid,*,now=None,history_check=provider_history
     if not row['start']<=local<row['end'] or not c._business_window(now):raise wa.Blocked('fuera_horario')
     item=c._approved_item(db,batch_id,uid,pid,now)
     key=_digest([batch_id,pid]);existing=db[JOBS].find_one({'_id':key})
-    if existing:return {'status':existing['state'].lower()}
+    recovering=bool(item.get('preprovider_recovery') and existing and existing.get('state')=='BLOCKED'
+                    and not existing.get('preprovider_recovered'))
+    if existing and not recovering:return {'status':existing['state'].lower()}
+    if item.get('preprovider_recovery') and not recovering:raise wa.Blocked('recuperacion_no_verificada')
     claim=secrets.token_hex(16)
     if db[c.APPROVALS].update_one({'_id':batch_id,'state':'APPROVED',
         'bridge_token_sha256':row['bridge_token_sha256'],'dispatch_claim':None,
         '$or':[{'next_send_at':{'$exists':False}},{'next_send_at':{'$lte':now}}]},
         {'$set':{'next_send_at':now+timedelta(seconds=row['interval']),'dispatch_claim':claim}}).modified_count!=1:
         return {'status':'wait_interval'}
-    try:db[JOBS].insert_one({'_id':key,'batch_id':batch_id,'property_id':pid,'executive_id':uid,'state':'STARTED','created_at':now})
+    try:
+        if recovering:
+            audit={k:v for k,v in existing.items() if k!='_id'}
+            if db[JOBS].update_one({'_id':key,'state':'BLOCKED','preprovider_recovered':{'$exists':False}},
+                {'$set':{'state':'STARTED','created_at':now,'preprovider_recovered':True},
+                 '$push':{'prior_attempts':audit},'$unset':{'result_at':''}}).modified_count!=1:
+                raise DuplicateKeyError('recovery already claimed')
+        else:
+            db[JOBS].insert_one({'_id':key,'batch_id':batch_id,'property_id':pid,'executive_id':uid,'state':'STARTED','created_at':now})
     except DuplicateKeyError:
         db[c.APPROVALS].update_one({'_id':batch_id,'dispatch_claim':claim},{'$unset':{'dispatch_claim':''}})
         return {'status':'already_started'}
     # Once a request begins, a crash/timeout can never trigger another provider
     # attempt. The central sender additionally reserves the phone/slot atomically.
     try:
-        doc=wa._lookup_property(db,pid);phone,reasons=c.candidate(db,doc,uid,now,
+        doc=wa._lookup_property(db,pid)
+        proof=c.preprovider_recovery_proof(db,batch_id,item) if recovering else None
+        if recovering and (not proof or proof[2]['_id']!=item.get('recovery_dispatch_id')):
+            raise wa.Blocked('recuperacion_no_verificada')
+        phone,reasons=c.candidate(db,doc,uid,now,
+            reserved_key=proof[0]['_id'] if proof else None,
+            thread_key=proof[1]['_id'] if proof else None,
+            dispatch_id=proof[2]['_id'] if proof else None,
             permissions_confirmed=item.get("permissions_confirmed") is True,
             allow_pending_validation=item.get("allow_pending_validation") is True)
         if not phone or reasons or c._hash_phone(phone)!=item['phone_hash'] or not history_check([phone]):

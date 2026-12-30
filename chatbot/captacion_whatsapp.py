@@ -950,7 +950,10 @@ def _initial_origin(db, owner_id, doc, phone, message, request_id, pre_provider_
         "state": "RESERVED"})
     if not reserved or not reserved.get("approved_batch_id"):
         raise Blocked("origen_campana_no_autorizado")
-    return {"management_origin": ORIGIN_CENTRAL, "approved_batch_id": reserved["approved_batch_id"]}
+    origin={"management_origin": ORIGIN_CENTRAL, "approved_batch_id": reserved["approved_batch_id"]}
+    if reserved.get("preprovider_recovered") is True:
+        origin["preprovider_recovered"]=True
+    return origin
 
 
 def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provider_check=None):
@@ -978,7 +981,19 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
         raise Blocked("envio_no_autorizado")
     dispatch_id = _hash(key, request_id)
     existing = db[DISPATCHES].find_one({"_id": dispatch_id})
-    if existing:
+    recovering=False
+    if origin.get('preprovider_recovered') is True and not existing:
+        raise Blocked('recuperacion_no_verificada')
+    if existing and origin.get('preprovider_recovered') is True:
+        from . import captacion_initial_campaign as campaign
+        res=db[campaign.RESERVATIONS].find_one({'_id':campaign._hash_phone(phone),'state':'RESERVED',
+            'preprovider_recovered':True,'recovery_dispatch_id':dispatch_id,'text_sha256':_hash(message)})
+        recovering=bool(res and existing.get('state')=='blocked' and 'provider_started_at' not in existing
+            and not existing.get('provider_message_id') and not existing.get('prior_attempts')
+            and existing.get('content_sha256')==(res.get('prior_attempt') or {}).get('text_sha256')
+            and existing.get('approved_batch_id')==origin['approved_batch_id']
+            and existing.get('assignment_cycle_id')==_assignment_cycle(doc))
+    if existing and not recovering:
         if (existing.get("content_sha256") != _hash(message)
                 or existing.get("management_origin", ORIGIN_EXECUTIVE) != origin["management_origin"]):
             raise Blocked("solicitud_invalida")
@@ -1001,11 +1016,22 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
                                    {"$set": {"send_lock": dispatch_id}})
     if locked.modified_count != 1:
         raise Blocked("envio_pendiente_de_verificacion")
-    db[DISPATCHES].insert_one({"_id": dispatch_id, "thread_id": key, "state": "provider_attempt",
-                               "created_at": _now(), "content_sha256": _hash(message),
-                               "assignment_cycle_id": _assignment_cycle(doc), **origin})
+    attempt={"state":"provider_attempt","created_at":_now(),"content_sha256":_hash(message),
+             "assignment_cycle_id":_assignment_cycle(doc),**origin}
+    if recovering:
+        archived={k:v for k,v in existing.items() if k!="_id"}
+        if db[DISPATCHES].update_one({'_id':dispatch_id,'state':'blocked','provider_started_at':{'$exists':False},
+             'provider_message_id':None,'prior_attempts':{'$exists':False},'content_sha256':existing['content_sha256']},
+             {'$set':attempt,'$push':{'prior_attempts':archived},'$unset':{'result_at':'','block_reason':''}}).modified_count!=1:
+            db[THREADS].update_one({"_id":key,"send_lock":dispatch_id},{"$unset":{"send_lock":""}})
+            raise Blocked("recuperacion_no_verificada")
+    else:
+        db[DISPATCHES].insert_one({"_id":dispatch_id,"thread_id":key,**attempt})
     state = "blocked"
     pid = None
+    provider_reason=None
+    provider_http_status=None
+    block_reason=None
     try:
         current_user, current_session = _session_for_user(db, owner_id)
         fresh_doc, fresh_phone = _property(db, property_id, owner_id)
@@ -1044,15 +1070,21 @@ def send(db, owner_id, property_id, message, request_id, *, post=None, pre_provi
                 state = "accepted" if pid else "accepted_without_provider_id"
             elif response.status_code in (400, 401, 403, 404, 422, 429) and isinstance(body, dict) and body.get("success") is False:
                 reason = _provider_rejection_reason(response.status_code, body)
+                provider_reason=reason
+                provider_http_status=int(response.status_code)
                 state = ("manual_fallback" if reason == "session_disconnected" else
                          "recipient_not_registered" if reason == "recipient_not_registered" else "rejected")
-    except (Blocked, OutboundBlocked):
+    except (Blocked, OutboundBlocked) as exc:
         state = "blocked"
+        code=str(getattr(exc,'code',None) or exc)
+        if re.fullmatch(r'[a-z0-9_]{1,80}',code):block_reason=code
     except Exception:
         state = "delivery_unknown"
     result_at = _now()
-    db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {"state": state, "provider_message_id": pid,
-                                                              "result_at": result_at}})
+    result_fields={"state":state,"provider_message_id":pid,"result_at":result_at}
+    if provider_reason:result_fields.update(provider_error_reason=provider_reason,provider_http_status=provider_http_status)
+    if block_reason:result_fields['block_reason']=block_reason
+    db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set":result_fields})
     if state in ("accepted", "rejected", "blocked", "retry", "manual_fallback", "recipient_not_registered"):
         db[THREADS].update_one({"_id": key, "send_lock": dispatch_id}, {"$unset": {"send_lock": ""}})
     # Acceptance confirms an attempted management, not delivery/read/contact.

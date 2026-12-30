@@ -410,6 +410,28 @@ def _approved_item(db, batch_id, owner_id, property_id, now):
     return item
 
 
+def preprovider_recovery_proof(db, batch_id, item):
+    """Exact terminal reservation and dispatch with no provider call marker."""
+    key=item['phone_hash']; pid=item['property_id']; uid=item['executive_id']; cycle=item['assignment_cycle_id']
+    reserved=db[RESERVATIONS].find_one({'_id':key,'approved_batch_id':batch_id,'property_id':pid,
+        'executive_id':uid,'assignment_cycle_id':cycle,'state':'BLOCKED','preprovider_recovered':{'$exists':False}})
+    if not reserved or reserved.get('local_date')!=batch_id.removeprefix('initial-') or not isinstance(reserved.get('slot'),int) or not 1<=reserved['slot']<=LIMIT:return None
+    doc=wa._lookup_property(db,pid);phone=wa._phone(doc)
+    if _hash_phone(phone)!=key or wa._assignment_cycle(doc)!=cycle:return None
+    thread=db[wa.THREADS].find_one({'property_id':doc['_id'],'executive_id':uid,'assignment_cycle_id':cycle,
+        'phone':phone,'active':True,'opt_out':{'$ne':True},'send_lock':{'$exists':False}})
+    if not thread:return None
+    dispatch_id=wa._hash(thread['_id'],'initial-'+key)
+    old=db[wa.DISPATCHES].find_one({'_id':dispatch_id,'thread_id':thread['_id'],'state':'blocked',
+        'assignment_cycle_id':cycle,'approved_batch_id':batch_id,'management_origin':wa.ORIGIN_CENTRAL,
+        'provider_started_at':{'$exists':False},'provider_message_id':None,
+        'result_at':{'$exists':True},'prior_attempts':{'$exists':False},
+        'content_sha256':reserved['text_sha256']})
+    if not old or db[wa.MESSAGES].find_one({'thread_id':thread['_id']},{'_id':1}):return None
+    if db[wa.DISPATCHES].count_documents({'thread_id':thread['_id']})!=1:return None
+    return reserved,thread,old
+
+
 def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender=None):
     """Disabled-by-default internal adapter; no public route or scheduler.
 
@@ -427,7 +449,14 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
     if owner_id not in dict(current_team(db, now.astimezone(CHILE).date())):
         raise wa.Blocked("ejecutivo_no_autorizado")
     doc = wa._lookup_property(db, property_id)
+    recovery=approval.get("preprovider_recovery") is True
+    proof=preprovider_recovery_proof(db,batch_id,approval) if recovery else None
+    if recovery and not proof:raise wa.Blocked("recuperacion_no_verificada")
+    if proof and proof[2]['_id']!=approval.get('recovery_dispatch_id'):raise wa.Blocked("recuperacion_no_verificada")
     phone, reasons = candidate(db, doc, owner_id, now,
+                               reserved_key=proof[0]['_id'] if proof else None,
+                               thread_key=proof[1]['_id'] if proof else None,
+                               dispatch_id=proof[2]['_id'] if proof else None,
                                permissions_confirmed=approval.get("permissions_confirmed") is True,
                                allow_pending_validation=approval.get("allow_pending_validation") is True)
     if (not phone or reasons or _hash_phone(phone) != approval["phone_hash"]
@@ -435,9 +464,21 @@ def dispatch_approved(db, *, batch_id, owner_id, property_id, clock=None, sender
         raise wa.Blocked("ficha_no_elegible")
     # Prove current property and sender identity/cycle using existing service.
     wa._property(db, property_id, owner_id)
-    reserved = reserve_slot(db, phone=phone, executive_id=owner_id,
-        property_id=property_id, assignment_cycle_id=approval["assignment_cycle_id"],
-        now=now, approved_batch_id=batch_id, text_sha256=approval["text_sha256"], max_slots=approval.get("daily_limit", LIMIT))
+    if recovery:
+        old_res,old_thread,old_dispatch=proof
+        if db[RESERVATIONS].count_documents({'executive_id':owner_id,'local_date':old_res['local_date']})>approval.get("daily_limit",LIMIT):
+            raise wa.Blocked("cupo_agotado")
+        audit={k:old_res[k] for k in ('state','created_at','result_at','text_sha256') if k in old_res}
+        update={'state':'RESERVED','text_sha256':approval['text_sha256'],'preprovider_recovered':True,
+                'recovery_dispatch_id':old_dispatch['_id'],'recovery_at':now,'prior_attempt':audit}
+        if db[RESERVATIONS].update_one({'_id':old_res['_id'],'state':'BLOCKED','preprovider_recovered':{'$exists':False},
+            'text_sha256':old_res['text_sha256']},{'$set':update}).modified_count!=1:
+            raise wa.Blocked("recuperacion_no_verificada")
+        reserved=db[RESERVATIONS].find_one({'_id':old_res['_id'],'state':'RESERVED','preprovider_recovered':True})
+    else:
+        reserved = reserve_slot(db, phone=phone, executive_id=owner_id,
+            property_id=property_id, assignment_cycle_id=approval["assignment_cycle_id"],
+            now=now, approved_batch_id=batch_id, text_sha256=approval["text_sha256"], max_slots=approval.get("daily_limit", LIMIT))
     if not reserved:
         return {"status": "cupo_o_contacto_reservado"}
     key = reserved["_id"]

@@ -4666,6 +4666,9 @@
                                     {% endif %}
                                     </div>
                                     {% endif %}
+                                    {% if item.central_reply_label and item.management_origin in ['centralizada','ambas'] %}
+                                    <div class="small text-secondary mt-1">{{ item.central_reply_label }}</div>
+                                    {% endif %}
                                     {% if item.management_origin == 'sin_origen' and current_management_origin == 'sin_origen' %}
                                     <div class="small text-secondary">Sin origen verificado</div>
                                     {% endif %}

@@ -553,6 +553,7 @@ def _reconcile_same_second(db, row, doc, session, phone, dispatch_id, outgoing_p
                 continue
         if detail["category"] == "OPT_OUT":
             _record_opt_out(db, row, fresh, session, phone, event, event["timestamp"])
+        _refresh_reply_summary(db, row, fresh)
         pending_collection.update_one({"_id": event["_id"], "state": "PENDING_TIME_REVIEW"},
             {"$set": {"state": "RESOLVED", "resolved_at": _now(), "proof": "quoted_outgoing"}})
 
@@ -718,6 +719,8 @@ def capture_signed(db, session, phone, payload, lid=None):
                                      _assignment_cycle(doc), attempt.get("result_at") or stamp)
     if not parsed["from_me"] and message.get("reply_classification") == "OPT_OUT":
         _record_opt_out(db, row, doc, session, phone, parsed, stamp)
+    if not parsed["from_me"]:
+        _refresh_reply_summary(db, row, doc)
     if duplicate:
         _capture_diagnostic(session, "captacion_duplicate")
         return "captacion_duplicate"
@@ -775,6 +778,41 @@ def _superseded_receipts(db, scope, session_id, rows):
     return superseded
 
 
+def _conversation_summary(db, scope, *, operation=None, opt_out=False):
+    """Read canonical signed owner turns in this exact assignment. Independent of
+    message pagination, provider retries and CRM management credit."""
+    from .captacion_reply_classification import conversation_details
+    incoming = list(db[MESSAGES].find({**scope, "from_me": False, "source": "signed_webhook"},
+        {"content": 1, "timestamp": 1}).sort([("timestamp", -1), ("_id", -1)]))
+    return conversation_details(incoming, operation=operation, opt_out=opt_out)
+
+
+def _refresh_reply_summary(db, row, doc):
+    """Best-effort durable projection; the read endpoint always recomputes it.
+    A concurrent older snapshot cannot replace one with more signed messages.
+    Never mutate fichas, approvals, suppression or management counters here.
+    """
+    try:
+        scope={"thread_id":row["_id"],"property_id":doc["_id"],
+               "executive_id":str(row["executive_id"]),"assignment_cycle_id":_assignment_cycle(doc)}
+        fresh=db[THREADS].find_one({"_id":row["_id"],"linked_at":row["linked_at"],
+            "assignment_cycle_id":scope["assignment_cycle_id"],"property_id":doc["_id"],
+            "executive_id":scope["executive_id"],"active":True})
+        if not fresh:
+            return
+        summary=_conversation_summary(db,scope,operation=doc.get("operacion"),opt_out=bool(fresh.get("opt_out")))
+        summary["assignment_cycle_id"]=scope["assignment_cycle_id"]
+        db[THREADS].update_one({"_id":row["_id"],"linked_at":row["linked_at"],
+            "assignment_cycle_id":scope["assignment_cycle_id"],"property_id":doc["_id"],
+            "executive_id":scope["executive_id"],"active":True,
+            "$or":[{"reply_summary_v2.assignment_cycle_id":{"$ne":scope["assignment_cycle_id"]}},
+                   {"reply_summary_v2.message_count":{"$lte":summary["message_count"]}},
+                   {"reply_summary_v2.message_count":{"$exists":False}}]},
+            {"$set":{"reply_summary_v2":summary}})
+    except Exception:
+        logger.exception("CAPTACION_CONTEXT_PROJECTION_FAILED")
+
+
 def history(db, owner_id, property_id, before=None):
     _, session = _session_for_user(db, owner_id)
     doc, phone = _property(db, property_id, owner_id, active=False)
@@ -813,15 +851,21 @@ def history(db, owner_id, property_id, before=None):
             result["management_origin"] = origin
         else:
             detail = reply_details(m["content"], operation=doc.get("operacion"))
-            result["reply_classification"] = m.get("reply_classification") if m.get("reply_detail") else detail["category"]
-            result["reply_detail"] = m.get("reply_detail") or detail["detail"]
-            result["reply_label"] = m.get("reply_label") or detail["label"]
-            result["reply_followup_requested"] = m.get("reply_followup_requested", detail["followup_requested"])
-            result["reply_review_required"] = m.get("reply_review_required", detail["requires_review"])
+            # Read-through reclassification upgrades historic display without
+            # overwriting the signed message's original classification receipt.
+            result["reply_classification"] = detail["category"]
+            result["reply_detail"] = detail["detail"]
+            result["reply_label"] = detail["label"]
+            result["reply_followup_requested"] = detail["followup_requested"]
+            result["reply_review_required"] = detail["requires_review"]
         return result
+    blocked_contact=bool(row.get("opt_out") or contact_opted_out(db,phone,doc))
+    conversation_classification=_conversation_summary(db,scope,operation=doc.get("operacion"),
+        opt_out=blocked_contact)
     return {"enabled": True, "linked": bool(row.get("active")), "opt_out": bool(row.get("opt_out")),
+            "conversation_classification": conversation_classification,
             "send_locked": bool(row.get("send_lock")),
-            "can_send": bool(send_enabled() and row.get("active") and not row.get("opt_out") and not contact_opted_out(db, phone, doc)
+            "can_send": bool(send_enabled() and row.get("active") and not blocked_contact
                              and not row.get("send_lock") and session["session_id"] in _enabled_session_ids()),
             "before": cursor, "superseded": sorted(superseded), "pending_temporal": pending_temporal,
             "messages": [display_message(m) for m in reversed(rows)]}

@@ -152,3 +152,28 @@ def test_qa_suppression_namespace_is_isolated(scope):
     isolated[wa.SUPPRESSIONS].insert_one({'_id':'fixture','blocked':True})
     assert f.db[wa.SUPPRESSIONS].count_documents({})==0
     assert f.db[wa.QA_SUPPRESSIONS].count_documents({})==1
+
+def test_primary_intent_from_canonical_scope_and_durable_projection(scope):
+    f=scope
+    fields=dict(thread_id=f.key,property_id=f.prop,executive_id=f.owner,
+                assignment_cycle_id=f.cycle,source="signed_webhook",from_me=False)
+    f.db[wa.MESSAGES].insert_many([
+        dict(fields,_id="sold",content="Ya se vendió",timestamp=f.now-timedelta(seconds=2),reply_classification="UNAVAILABLE",reply_detail="SOLD"),
+        dict(fields,_id="courtesy",content="Gracias por preguntar",timestamp=f.now,reply_classification="REVIEW",reply_detail="REVIEW"),
+        dict(fields,_id="old-cycle",content="Me interesa",timestamp=f.now+timedelta(seconds=1),assignment_cycle_id="otro"),
+        dict(fields,_id="different-property",content="Me interesa",timestamp=f.now+timedelta(seconds=2),property_id=ObjectId()),
+    ])
+    row=f.db[wa.THREADS].find_one({"_id":f.key})
+    wa._refresh_reply_summary(f.db,row,f.doc)
+    saved=f.db[wa.THREADS].find_one({"_id":f.key})["reply_summary_v2"]
+    assert saved["primary_detail"]=="SOLD" and saved["last_turn_intent"]=="NO_SIGNAL"
+    assert saved["message_count"]==2 and saved["primary_message_id"]=="sold"
+    for before in (None,"courtesy"):
+        data=wa.history(f.db,f.owner,f.prop,before=before)
+        assert data["conversation_classification"]["primary_detail"]=="SOLD"
+        assert data["conversation_classification"]["last_message_id"]=="courtesy"
+    current=wa.history(f.db,f.owner,f.prop)["messages"]
+    assert [x["reply_detail"] for x in current]==["SOLD","ACKNOWLEDGEMENT"]
+    assert f.db[wa.MESSAGES].find_one({"_id":"courtesy"})["reply_detail"]=="REVIEW"
+    assert f.db[management.LEDGER_COLLECTION].count_documents({})==0
+    assert f.db[wa.DISPATCHES].count_documents({})==0

@@ -1394,7 +1394,7 @@
                             <button type="button" class="btn btn-sm btn-outline-secondary" id="capWaRefresh" aria-label="Actualizar conversación"><i class="fa-solid fa-rotate me-1"></i> Actualizar</button>
                         </div>
                         <div class="small text-secondary mb-3">WhatsApp · Mensajes del ejecutivo y del propietario</div>
-                        <button type="button" hidden class="btn btn-sm btn-outline-secondary mb-2" id="capEarlier">Ver mensajes anteriores</button><div id="capWaHistory" class="chat-scroll-custom" style="min-height:160px;max-height:480px;overflow-y:auto" aria-live="polite"></div>
+                        <p id="capWaPrimaryIntent" class="small mb-2" hidden aria-live="polite"></p><button type="button" hidden class="btn btn-sm btn-outline-secondary mb-2" id="capEarlier">Ver mensajes anteriores</button><div id="capWaHistory" class="chat-scroll-custom" style="min-height:160px;max-height:480px;overflow-y:auto" aria-live="polite"></div>
                         <p id="capWaStatus" class="small text-secondary mt-2 mb-0" role="status">Cargando conversación…</p>
                     </section>
 
@@ -2628,6 +2628,7 @@
                     const modal = document.getElementById('commModal');
                     const list = document.getElementById('capWaHistory');
                     const status = document.getElementById('capWaStatus');
+                    const primaryIntent = document.getElementById('capWaPrimaryIntent');
                     const modalStatus = document.getElementById('capWaModalStatus');
                     const button = document.getElementById('btnSendComm');
                     const draft = document.getElementById('commMessage');
@@ -2653,10 +2654,16 @@
                             if (seq !== version) return;
                             if (!response.ok || !data.enabled) {
                                 list.replaceChildren(); preview.replaceChildren(); earlier.hidden = true;
+                                primaryIntent.hidden = true; primaryIntent.textContent = '';
                                 notice(data.detail === 'guardar_telefono_primero' ? 'Guarda el teléfono para iniciar la conversación.' :
                                     'WhatsApp no disponible: verifica el teléfono guardado, la asignación y la sesión.');
                                 return;
                             }
+                            const summary = data.conversation_classification;
+                            primaryIntent.hidden = !summary || !summary.message_count;
+                            primaryIntent.textContent = primaryIntent.hidden ? '' :
+                                'Estado de la conversación: ' + summary.primary_label +
+                                (summary.requires_review && summary.primary_intent !== 'REVIEW' ? ' · Requiere revisión' : '');
                             const height = list.scrollHeight, top = list.scrollTop;
                             const stick = height - top - list.clientHeight < 35;
                             if (!older && (!quiet || !expanded)) { list.replaceChildren(); expanded = false; }

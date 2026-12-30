@@ -607,14 +607,16 @@ def test_missing_historical_data_keeps_shared_template_without_inventing_signals
 def test_private_portal_access_materialization_is_idempotent(monkeypatch):
     monkeypatch.setenv("OWNER_CAMPAIGN_PRODUCTION_TOKEN_SECRET", "local-test-secret")
     db = make_test_db()
+    # Signing validates against the real UTC clock: exercise fresh, non-expired test tokens.
+    test_now = datetime.now(timezone.utc).replace(microsecond=0)
     first = campaign.materialize_portal_accesses(
         db, campaign_id=CAMPAIGN, base_url="https://www.procasa.cl", source="EMAIL",
-        now=datetime(2026, 10, 1, tzinfo=timezone.utc), persist=True,
+        now=test_now, persist=True,
     )
     issued_before = db[campaign.LEDGER_COLLECTION].find_one({"_id": f"{CAMPAIGN}:{CODE}"})["portal_access"]["issued_at"]
     second = campaign.materialize_portal_accesses(
         db, campaign_id=CAMPAIGN, base_url="https://www.procasa.cl", source="EMAIL",
-        now=datetime(2026, 10, 2, tzinfo=timezone.utc), persist=True,
+        now=test_now + timedelta(days=1), persist=True,
     )
     assert first["records"][0]["private_url"] == second["records"][0]["private_url"]
     assert second["counts"]["created"] == 0
@@ -626,13 +628,15 @@ def test_private_portal_access_materialization_is_idempotent(monkeypatch):
 def test_email_and_whatsapp_share_one_access_identity(monkeypatch):
     monkeypatch.setenv("OWNER_CAMPAIGN_PRODUCTION_TOKEN_SECRET", "local-test-secret")
     db = make_test_db()
+    # Signing validates against the real UTC clock: exercise fresh, non-expired test tokens.
+    test_now = datetime.now(timezone.utc).replace(microsecond=0)
     email = campaign.materialize_portal_accesses(
         db, campaign_id=CAMPAIGN, base_url="https://www.procasa.cl",
-        source="EMAIL", now=datetime(2026, 10, 1, tzinfo=timezone.utc), persist=True,
+        source="EMAIL", now=test_now, persist=True,
     )
     whatsapp = campaign.materialize_portal_accesses(
         db, campaign_id=CAMPAIGN, base_url="https://www.procasa.cl",
-        source="WHATSAPP", now=datetime(2026, 10, 2, tzinfo=timezone.utc), persist=True,
+        source="WHATSAPP", now=test_now + timedelta(days=1), persist=True,
     )
     email_url = email["records"][0]["private_url"]
     whatsapp_url = whatsapp["records"][0]["private_url"]
@@ -644,11 +648,11 @@ def test_email_and_whatsapp_share_one_access_identity(monkeypatch):
     assert "email" not in stored["portal_access"] and "whatsapp" not in stored["portal_access"]
     email_resolved = campaign.get_or_create_portal_url(
         db, stored, base_url="https://www.procasa.cl", source="EMAIL",
-        now=datetime(2026, 10, 3, tzinfo=timezone.utc),
+        now=test_now + timedelta(days=2),
     )
     whatsapp_resolved = campaign.get_or_create_portal_url(
         db, stored, base_url="https://www.procasa.cl", source="WHATSAPP",
-        now=datetime(2026, 10, 3, tzinfo=timezone.utc),
+        now=test_now + timedelta(days=2),
     )
     assert urlsplit(email_resolved).path == urlsplit(whatsapp_resolved).path
 

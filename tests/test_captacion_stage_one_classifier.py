@@ -31,7 +31,7 @@ from chatbot.captacion_reply_classification import reply_details,classify_reply
     ("Me interesa, llámame mañana","OPPORTUNITY","INTEREST_FOLLOWUP"),
     ("Ya lo vendí, pero tengo otra propiedad","REVIEW","NEW_PROPERTY_REVIEW"),
     ("No se vendió y sigue disponible","OWNER_AVAILABLE","AVAILABILITY_ONLY"),
-    ("Hola","REVIEW","REVIEW"),
+    ("Hola","NO_SIGNAL","ACKNOWLEDGEMENT"),
 ])
 def test_first_reply_specific_reason(text,category,detail):
     result=reply_details(text)

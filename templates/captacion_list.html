@@ -3051,9 +3051,12 @@
             align-items: end;
         }
 
+        .management-origin-row {
+            display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 6px;
+        }
         .management-origin-tag {
             display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-            margin: 4px 2px 0; padding: 2px 7px; border: 1px solid;
+            margin: 0; padding: 2px 7px; border: 1px solid;
             border-radius: 999px; font-size: .72rem; font-weight: 600; white-space: nowrap;
         }
         .management-origin-central { color: #c4b5fd; background: rgba(139,92,246,.13); border-color: rgba(167,139,250,.45); }
@@ -4653,11 +4656,15 @@
                             </td>
                             <td class="text-center" data-label="Gestión">
                                 <div class="mobile-cell-value"><span class="badge-custom badge-{{ item.estado|lower }}">{{ item.estado }}</span>
+                                    {% if item.management_origin in ['centralizada','ejecutivo','ambas'] %}
+                                    <div class="management-origin-row">
                                     {% if item.management_origin in ['centralizada','ambas'] %}
                                     <div class="management-origin-tag management-origin-central" title="Primer contacto centralizado, no acredita gestión personal"><i class="fa-solid fa-robot" aria-hidden="true"></i> Centralizada</div>
                                     {% endif %}
                                     {% if item.management_origin in ['ejecutivo','ambas'] %}
                                     <div class="management-origin-tag management-origin-executive" title="Gestión acreditada o WhatsApp personal del ejecutivo en la asignación actual"><i class="fa-solid fa-user" aria-hidden="true"></i> Ejecutivo</div>
+                                    {% endif %}
+                                    </div>
                                     {% endif %}
                                     {% if item.management_origin == 'sin_origen' and current_management_origin == 'sin_origen' %}
                                     <div class="small text-secondary">Sin origen verificado</div>

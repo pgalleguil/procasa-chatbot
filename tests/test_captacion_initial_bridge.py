@@ -228,3 +228,60 @@ def test_separate_local_approval_token_and_explicit_confirmation(setup, monkeypa
     assert client.post(path,json=payload,headers=headers).status_code==403
     monkeypatch.delenv('PROCASA_CAPTACION_INITIAL_BRIDGE_ENABLED')
     assert client.post(path,json=payload,headers=headers).status_code==403
+
+
+def recovery_plan(plan, **changes):
+    import copy
+    revised=copy.deepcopy(plan)
+    previous=revised.pop('sha256')
+    revised['stopped_manifest_sha256']=previous
+    text='Mensaje corregido de prueba'
+    revised['items'][0].update(text=text,text_sha256=sha256(text.encode()).hexdigest(),**changes)
+    revised['sha256']=b._digest(revised)
+    return revised
+
+
+def test_stopped_reapproval_preserves_daily_identity_and_rotates_token(setup):
+    db,uid,doc,phone,actor,plan=setup
+    a=approve(setup)
+    b.control(db,a['batch_id'],a['token'],'stop',now=NOW)
+    revised=recovery_plan(plan)
+    with pytest.raises(c.wa.Blocked):b.approve_manifest(db,revised,actor,now=NOW,history_check=lambda _:True)
+    resumed=b.approve_manifest(db,revised,actor,now=NOW,history_check=lambda _:True,permissions_confirmed=True)
+    assert resumed['batch_id']==a['batch_id'] and resumed['token']!=a['token']
+    row=db[c.APPROVALS].find_one()
+    assert row['prior_approvals'][0]['items'][0]['text']==plan['items'][0]['text']
+    assert row['items'][0]['text']==revised['items'][0]['text']
+    with pytest.raises(c.wa.Blocked,match='lote_no_autorizado'):
+        b.control(db,a['batch_id'],a['token'],'resume',now=NOW)
+    sender=Mock(return_value={'status':'accepted'})
+    b.dispatch(db,resumed['batch_id'],resumed['token'],uid,str(doc['_id']),now=NOW,history_check=lambda _:True,sender=sender)
+    assert sender.call_count==1 and not db[c.APPROVALS].find_one().get('dispatch_claim')
+
+
+@pytest.mark.parametrize('state',['ACCEPTED','BLOCKED','DELIVERY_UNKNOWN','STARTED'])
+def test_stopped_reapproval_never_retries_attempted(setup,state):
+    db,uid,doc,phone,actor,plan=setup
+    a=approve(setup)
+    b.control(db,a['batch_id'],a['token'],'stop',now=NOW)
+    db[b.JOBS].insert_one({'batch_id':a['batch_id'],'property_id':str(doc['_id']),'state':state})
+    with pytest.raises(c.wa.Blocked):
+        b.approve_manifest(db,recovery_plan(plan),actor,now=NOW,history_check=lambda _:True,permissions_confirmed=True)
+    assert db[c.APPROVALS].find_one()['state']=='STOPPED'
+
+
+@pytest.mark.parametrize('changes',[{'property_id':str(ObjectId())},{'phone_hash':'different'},{'assignment_cycle_id':'different'}])
+def test_stopped_reapproval_never_transfers_identity(setup,changes):
+    db,uid,doc,phone,actor,plan=setup
+    a=approve(setup)
+    b.control(db,a['batch_id'],a['token'],'stop',now=NOW)
+    with pytest.raises(c.wa.Blocked):
+        b.approve_manifest(db,recovery_plan(plan,**changes),actor,now=NOW,history_check=lambda _:True,permissions_confirmed=True)
+
+
+def test_stopped_reapproval_blocked_during_dispatch_claim(setup):
+    db,uid,doc,phone,actor,plan=setup
+    a=approve(setup);b.control(db,a['batch_id'],a['token'],'stop',now=NOW)
+    db[c.APPROVALS].update_one({'_id':a['batch_id']},{'$set':{'dispatch_claim':'in-flight'}})
+    with pytest.raises(c.wa.Blocked):
+        b.approve_manifest(db,recovery_plan(plan),actor,now=NOW,history_check=lambda _:True,permissions_confirmed=True)

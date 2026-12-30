@@ -99,6 +99,28 @@ def _property(db, property_id, owner_id, *, active=True):
     return doc, _phone(doc)
 
 
+def _property_for_inbound(db, property_id, owner_id):
+    try:
+        return _property(db, property_id, owner_id)
+    except Blocked as exc:
+        if str(exc)!="captacion_no_elegible":raise
+        doc,phone=_property(db,property_id,owner_id,active=False)
+        g=doc.get("gestion") or {}; marker=g.get("respuesta_centralizada") or {}
+        if (marker.get("source")==ORIGIN_CENTRAL and marker.get("assignment_cycle_id")==_assignment_cycle(doc)
+            and marker.get("applied_state")==g.get("estado")==g.get("estado_captacion")
+            and is_terminal_captacion_state(g.get("estado"))):
+            return doc,phone
+        raise
+
+
+def _sync_central_reply(db,row):
+    try:
+        from .captacion_reply_status import central_reply_projection
+        central_reply_projection(db,row,apply=True)
+    except Exception:
+        logger.exception("CAPTACION_CENTRAL_REPLY_STATE_FAILED")
+
+
 def _session_for_user(db, owner_id):
     from .executive_whatsapp_audit import _session
     if not enabled() or not ObjectId.is_valid(str(owner_id)):
@@ -353,7 +375,7 @@ def resolve_linked_lid(db, session, lid):
     if len(alias_rows) == 1:
         row = alias_rows[0]
         try:
-            doc, phone = _property(db, row["property_id"], session["user_id"])
+            doc, phone = _property_for_inbound(db, row["property_id"], session["user_id"])
             if (row["_id"] == _thread_key(session, phone)
                     and _same_thread(row, doc, session, phone)
                     and not _conflict(db, session, phone)):
@@ -375,7 +397,7 @@ def resolve_linked_lid(db, session, lid):
     candidates = []
     for row in rows:
         try:
-            doc, phone = _property(db, row["property_id"], session["user_id"])
+            doc, phone = _property_for_inbound(db, row["property_id"], session["user_id"])
         except (Blocked, KeyError):
             continue
         if (row.get("_id") == _thread_key(session, phone)
@@ -530,7 +552,7 @@ def _reconcile_same_second(db, row, doc, session, phone, dispatch_id, outgoing_p
     if not candidates:
         return
     try:
-        fresh, current_phone = _property(db, doc["_id"], session["user_id"])
+        fresh, current_phone = _property_for_inbound(db, doc["_id"], session["user_id"])
         if current_phone != phone or not _same_thread(row, fresh, session, phone) or _conflict(db, session, phone):
             return
     except Blocked:
@@ -568,7 +590,7 @@ def capture_signed(db, session, phone, payload, lid=None):
         return None
     try:
         _, current_session = _session_for_user(db, session["user_id"])
-        doc, current_phone = _property(db, row["property_id"], session["user_id"])
+        doc, current_phone = _property_for_inbound(db, row["property_id"], session["user_id"])
         if (current_session["session_id"] != session["session_id"] or current_phone != phone
                 or not _same_thread(row, doc, session, phone) or _conflict(db, session, phone)):
             _capture_diagnostic(session, "captacion_link_conflict")
@@ -654,7 +676,7 @@ def capture_signed(db, session, phone, payload, lid=None):
     # Recheck the active link immediately before storing. Deterministic unique
     # _id deduplicates provider retries without growing the property document.
     try:
-        latest, latest_phone = _property(db, row["property_id"], session["user_id"])
+        latest, latest_phone = _property_for_inbound(db, row["property_id"], session["user_id"])
         if latest_phone != phone or not _same_thread(row, latest, session, phone):
             return None
     except Blocked:
@@ -827,6 +849,9 @@ def _refresh_reply_summary(db, row, doc):
             {"$set":{"reply_summary_v2":summary}})
     except Exception:
         logger.exception("CAPTACION_CONTEXT_PROJECTION_FAILED")
+    finally:
+        if (doc.get("gestion") or {}).get("contacto_centralizado_dispatch_id"):
+            _sync_central_reply(db,row)
 
 
 def history(db, owner_id, property_id, before=None):
@@ -913,7 +938,7 @@ def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occur
         if _assignment_cycle(doc) != cycle_id:
             raise Blocked("ciclo_asignacion_modificado")
         user, _ = _session_for_user(db, owner_id)
-        attempt = db[DISPATCHES].find_one({"_id": dispatch_id}, {"management_origin": 1, "approved_batch_id": 1})
+        attempt = db[DISPATCHES].find_one({"_id": dispatch_id}, {"management_origin": 1, "approved_batch_id": 1, "thread_id": 1})
         if attempt and attempt.get("management_origin") == ORIGIN_CENTRAL:
             result = record_central_initial_contact(
                 db, property_doc=doc, sending_user=user, dispatch_id=dispatch_id,
@@ -927,6 +952,8 @@ def _register_management(db, owner_id, property_id, dispatch_id, cycle_id, occur
         db[DISPATCHES].update_one({"_id": dispatch_id}, {"$set": {
             "management_registered": True, "management_credited": bool(result["credited"]),
         }})
+        if attempt and attempt.get("management_origin") == ORIGIN_CENTRAL and attempt.get("thread_id"):
+            _sync_central_reply(db, db[THREADS].find_one({"_id": attempt["thread_id"]}))
         return result
     except Exception:
         logger.exception("CAPTACION_WA_MANAGEMENT_REGISTRATION_FAILED dispatch=%s", dispatch_id)

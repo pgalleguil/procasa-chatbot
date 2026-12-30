@@ -216,3 +216,90 @@ def test_late_outbound_context_reprojects_existing_reply(scope):
     assert after["primary_intent"]=="INITIAL_INTEREST" and after["outbound_message_count"]==1
     assert f.db[wa.MESSAGES].find_one({"_id":"in-late"})["reply_classification"]=="REVIEW"
     assert f.db[wa.DISPATCHES].count_documents({})==0
+
+
+@pytest.mark.parametrize("text,expected,detail",[
+    ("Ya se vendió", "Propiedad no disponible", "SOLD"),
+    ("Muchas gracias un abrazo ya desistimos de vender 😌🙏", "Propiedad no disponible", "WITHDRAWN"),
+    ("Ya no está disponible. Gracias", "Propiedad no disponible", "UNAVAILABLE"),
+    ("Por el momento estamos vendiendo sin corredor, lo tendré presente", "No interesado", "SELF_SELLING_NOW"),
+    ("Soy corredor", "Corredor", "BROKER"),
+    ("Me interesa", "Contacto exitoso", "INITIAL_INTEREST"),
+    ("La dueña es la Sra Norma", "En gestión", "THIRD_PARTY_CONTACT"),
+    ("No me escriban hasta la otra semana", "En gestión", "NEXT_WEEK"),
+])
+def test_central_reply_projects_state_without_credit(scope,text,expected,detail):
+    f=scope
+    from chatbot.captacion_reply_status import central_reply_projection
+    f.monkeypatch.setattr(wa,'_provider_message_id',lambda *_:'central-id')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    attempt=f.db[wa.DISPATCHES].find_one();start=attempt['provider_started_at']
+    fields=dict(thread_id=f.key,property_id=f.prop,executive_id=f.owner,assignment_cycle_id=f.cycle,from_me=False,source='signed_webhook')
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id='reply',content=text,timestamp=start+timedelta(seconds=2)))
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id='courtesy',content='Gracias',timestamp=start+timedelta(seconds=3)))
+    row=f.db[wa.THREADS].find_one({'_id':f.key})
+    plan=central_reply_projection(f.db,row);assert plan['after']==expected and plan['detail']==detail
+    assert f.collection.find_one({'_id':f.prop})['gestion']['estado']=='En gestión'
+    wa._refresh_reply_summary(f.db,row,f.collection.find_one({'_id':f.prop}))
+    current=f.collection.find_one({'_id':f.prop})['gestion']
+    assert current['estado']==current['estado_captacion']==expected
+    assert current['respuesta_centralizada']['primary_detail']==detail and current['respuesta_centralizada']['credited'] is False
+    assert 'fecha_ultima_gestion' not in current and 'first_valid_action_at' not in current
+    assert f.db[management.LEDGER_COLLECTION].count_documents({'credited':True})==0
+    assert central_reply_projection(f.db,row,apply=True)['changed'] is False
+    # An explicit later executive change must never be overwritten.
+    f.collection.update_one({'_id':f.prop},{'$set':{'gestion.estado':'Reunión agendada','gestion.estado_captacion':'Reunión agendada','gestion.first_valid_action_at':start}})
+    assert central_reply_projection(f.db,row,apply=True) is None
+    assert f.collection.find_one({'_id':f.prop})['gestion']['estado']=='Reunión agendada'
+
+
+def test_central_status_only_accepted_and_post_send(scope):
+    f=scope
+    from chatbot.captacion_reply_status import central_reply_projection
+    f.monkeypatch.setattr(wa,'_provider_message_id',lambda *_:'central-id')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    attempt=f.db[wa.DISPATCHES].find_one();start=attempt['provider_started_at']
+    row=f.db[wa.THREADS].find_one({'_id':f.key})
+    fields=dict(thread_id=f.key,property_id=f.prop,executive_id=f.owner,assignment_cycle_id=f.cycle,from_me=False,source='signed_webhook')
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id='old',content='Ya se vendió',timestamp=start-timedelta(seconds=10)))
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id='wrong-cycle',content='Soy corredor',timestamp=start+timedelta(seconds=1),assignment_cycle_id='old'))
+    assert central_reply_projection(f.db,row,apply=True) is None
+    f.db[wa.MESSAGES].insert_one(dict(fields,_id='new',content='Ya se vendió',timestamp=start+timedelta(seconds=2)))
+    f.db[wa.DISPATCHES].update_one({'_id':attempt['_id']},{'$set':{'state':'rejected'}})
+    assert central_reply_projection(f.db,row,apply=True) is None
+    assert f.collection.find_one({'_id':f.prop})['gestion']['estado']=='En gestión'
+
+
+def test_automatic_terminal_allows_receive_but_not_send(monkeypatch):
+    owner=str(ObjectId());prop=ObjectId();phone='+56912345678';cycle='current'
+    doc={'_id':prop,'gestion':{'ejecutivo_id':owner,'assignment_cycle_id':cycle,'estado':'Propiedad no disponible','estado_captacion':'Propiedad no disponible',
+        'respuesta_centralizada':{'source':'CENTRAL_AUTOMATED','assignment_cycle_id':cycle,'applied_state':'Propiedad no disponible'}}}
+    def lookup(db,property_id,owner_id,active=True):
+        if active:raise wa.Blocked('captacion_no_elegible')
+        return doc,phone
+    monkeypatch.setattr(wa,'_property',lookup)
+    assert wa._property_for_inbound({},prop,owner)==(doc,phone)
+    with pytest.raises(wa.Blocked):wa._property({},prop,owner)
+    doc['gestion']['respuesta_centralizada']['assignment_cycle_id']='old'
+    with pytest.raises(wa.Blocked):wa._property_for_inbound({},prop,owner)
+
+
+
+def test_central_stop_syncs_even_if_thread_closed(scope):
+    f=scope
+    f.monkeypatch.setattr(wa,'_provider_message_id',lambda *_:'central-id')
+    post=MagicMock(return_value=SimpleNamespace(status_code=200,json=lambda:{'success':True}))
+    wa.send(f.db,f.owner,f.prop,'Hola',f.request,post=post,pre_provider_check=lambda *a:True)
+    attempt=f.db[wa.DISPATCHES].find_one();stamp=attempt['provider_started_at']+timedelta(seconds=2)
+    row=f.db[wa.THREADS].find_one({'_id':f.key});doc=f.collection.find_one({'_id':f.prop})
+    f.db[wa.MESSAGES].insert_one(dict(_id='stop',thread_id=f.key,property_id=f.prop,executive_id=f.owner,
+        assignment_cycle_id=f.cycle,from_me=False,source='signed_webhook',content='No me escriban más',timestamp=stamp))
+    wa._record_opt_out(f.db,row,doc,f.session,f.phone,{'provider_message_id':'stop-id'},stamp)
+    wa._refresh_reply_summary(f.db,row,doc)
+    current=f.collection.find_one({'_id':f.prop})
+    assert current['gestion']['estado']=='No interesado' and current['gestion']['respuesta_centralizada']['primary_intent']=='OPT_OUT'
+    assert current['contact_restrictions']['marketing_opt_out'] is True
+    assert not f.db[wa.THREADS].find_one({'_id':f.key})['active']
+    assert f.db[management.LEDGER_COLLECTION].count_documents({'credited':True})==0

@@ -875,7 +875,51 @@ def _captacion_filter_catalogs(coll, db, query, facet_conditions, *,
     return result
 
 
-def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None, demand_filter=None):
+CAPTACION_MANAGEMENT_ORIGIN_LABELS = {
+    "centralizada": "Solo centralizada",
+    "ejecutivo": "Solo ejecutivo",
+    "ambas": "Centralizada y ejecutivo",
+    "sin_origen": "Sin origen verificado",
+}
+
+
+def _captacion_management_origin_parts():
+    """Only current-cycle evidence. Never infer origin from state or intent count."""
+    cycle={"gestion.assignment_cycle_id":{"$type":"string","$nin":[None,""]}}
+    def current(field):
+        return {"$expr":{"$eq":[{"$ifNull":[f"$gestion.{field}",None]},
+                               {"$ifNull":["$gestion.assignment_cycle_id",""]}]}}
+    def first_wa(origin):
+        return {"$and":[cycle,{"gestion.primer_whatsapp_origen":origin},
+                         {"gestion.primer_whatsapp_at":{"$type":"date"}},current("primer_whatsapp_cycle_id")]}
+    central={"$or":[{"$and":[cycle,{"gestion.contacto_centralizado_at":{"$type":"date"}},
+                                     current("contacto_centralizado_cycle_id")]},first_wa("CENTRAL_AUTOMATED")]}
+    executive={"$or":[{"$and":[cycle,{"gestion.first_valid_action_at":{"$type":"date"}}]},first_wa("EXECUTIVE")]}
+    return central,executive
+
+
+def captacion_management_origin_query(value):
+    central,executive=_captacion_management_origin_parts()
+    if value=="centralizada":return {"$and":[central,{"$nor":[executive]}]}
+    if value=="ejecutivo":return {"$and":[executive,{"$nor":[central]}]}
+    if value=="ambas":return {"$and":[central,executive]}
+    if value=="sin_origen":return {"$nor":[central,executive]}
+    return None
+
+
+def captacion_management_origin_label(doc):
+    g=doc.get("gestion") or {}
+    cycle=g.get("assignment_cycle_id")
+    if not isinstance(cycle,str) or not cycle:return "sin_origen"
+    first=isinstance(g.get("primer_whatsapp_at"),datetime) and g.get("primer_whatsapp_cycle_id")==cycle
+    central=(isinstance(g.get("contacto_centralizado_at"),datetime) and g.get("contacto_centralizado_cycle_id")==cycle) or (
+        first and g.get("primer_whatsapp_origen")=="CENTRAL_AUTOMATED")
+    executive=isinstance(g.get("first_valid_action_at"),datetime) or (
+        first and g.get("primer_whatsapp_origen")=="EXECUTIVE")
+    return "ambas" if central and executive else "centralizada" if central else "ejecutivo" if executive else "sin_origen"
+
+
+def get_captacion_list(user_role="agente", user_name="", user_id="", user_email="", page=1, limit=10, comuna_filter=None, status_filter=None, executive_filter=None, operacion_filter=None, telefono_filter=None, portal_filter=None, property_type_filter=None, classification_filter=None, price_currency=None, price_min=None, price_max=None, sort_by=None, sort_dir="desc", order_filter=None, gestion_date=None, gestion_week_start=None, perf_context=None, return_portals=False, extraction_filter=None, filter_catalogs=None, operational_cards=None, queue_filter=None, demand_filter=None, management_origin_filter=None):
     _l_start = _perf_time.perf_counter()
     db = get_db()
     coll = get_captacion_collection(db)
@@ -1104,6 +1148,10 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
     if demand_filter in LABELS:
         add_condition({"_id": {"$in": matching_ids(coll, query, demand_data, demand_filter)}})
 
+    origin_condition=captacion_management_origin_query(management_origin_filter)
+    if origin_condition:
+        add_condition(origin_condition)
+
     # Catálogos cruzados: misma visibilidad, RBAC y filtros de la consulta;
     # cada faceta excluye exclusivamente su propio criterio.
     catalogs = _captacion_filter_catalogs(
@@ -1238,6 +1286,13 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
         "gestion.asignacion_comuna_slug": 1,
         "gestion.intent_count": 1,
         "gestion.fecha_ultima_gestion": 1,
+        "gestion.assignment_cycle_id": 1,
+        "gestion.first_valid_action_at": 1,
+        "gestion.primer_whatsapp_origen": 1,
+        "gestion.primer_whatsapp_at": 1,
+        "gestion.primer_whatsapp_cycle_id": 1,
+        "gestion.contacto_centralizado_at": 1,
+        "gestion.contacto_centralizado_cycle_id": 1,
         "classification.state": 1,
         "classification.effective_state": 1,
         "classification.final": 1,
@@ -1423,6 +1478,7 @@ def get_captacion_list(user_role="agente", user_name="", user_id="", user_email=
             "is_new_yapo_cohort": is_new_yapo,
             "uf_m2": uf_m2_val,
             "estado": gestion.get("estado", "NUEVO"),
+            "management_origin": captacion_management_origin_label(doc),
             "ejecutivo": gestion.get("ejecutivo_asignado") or "Sin asignar",
             "ejecutivo_id": gestion.get("ejecutivo_id"),
             "score_captacion": norm["score_captacion"],

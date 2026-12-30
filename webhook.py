@@ -4839,6 +4839,7 @@ async def view_captaciones(
     extraccion: str = Query(None),
     cola: str = Query(None),
     demanda: str = Query(None),
+    origen_gestion: str = Query(None),
     orden: str = Query(None),
     meta_semana: str = Query(None),
     gestion_fecha: str = Query(None),
@@ -4917,6 +4918,8 @@ async def view_captaciones(
     
     from captacion_demanda import LABELS as demand_labels
     current_demanda = demanda if demanda in demand_labels else ""
+    from api_captacion import CAPTACION_MANAGEMENT_ORIGIN_LABELS
+    current_management_origin = origen_gestion if origen_gestion in CAPTACION_MANAGEMENT_ORIGIN_LABELS else ""
     current_extraccion = extraccion if extraccion in ("nueva", "anterior", "todos") else "nueva"
     from captacion_operational import QUEUE_LABELS
     current_queue = cola if cola in QUEUE_LABELS else ""
@@ -4998,6 +5001,7 @@ async def view_captaciones(
                 classification_filter=classification,
                 extraction_filter=current_extraccion,
                 demand_filter=current_demanda,
+                management_origin_filter=current_management_origin,
                 price_currency=selected_price_currency,
                 price_min=monto_desde,
                 price_max=monto_hasta,
@@ -5147,6 +5151,7 @@ async def view_captaciones(
             "extraccion": current_extraccion,
             "cola": current_queue,
             "demanda": current_demanda,
+            "origen_gestion": current_management_origin,
             "moneda": selected_price_currency if (monto_desde or monto_hasta) else "",
             "monto_desde": monto_desde or "",
             "monto_hasta": monto_hasta or "",
@@ -5441,6 +5446,8 @@ async def view_captaciones(
         "current_portal": current_portal,
         "current_extraccion": current_extraccion,
         "current_demanda": current_demanda, "demand_labels": demand_labels,
+        "current_management_origin": current_management_origin,
+        "management_origin_labels": CAPTACION_MANAGEMENT_ORIGIN_LABELS,
         "available_portals": available_portals,
         "available_property_types": available_property_types,
         "current_order": current_order,
